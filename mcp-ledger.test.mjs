@@ -49,9 +49,9 @@ test('工具清单只有四个只读工具，没有写操作', async () => {
   for (const word of ['write', 'op', 'upsert', 'trade', 'holding', 'account']) {
     assert.ok(!names.includes(word), '不应暴露写工具: ' + word)
   }
-  // state 的参数透出在 schema 里：full / accounts / include（明细按需，工具数不变=4）
+  // state 的参数透出在 schema 里：full / accounts / include（明细按需）+ fresh / wait（读刷新，工具数不变=4）
   const state = tools.find((t) => t.name === 'state')
-  assert.deepEqual(Object.keys(state.inputSchema.properties).sort(), ['accounts', 'full', 'include'])
+  assert.deepEqual(Object.keys(state.inputSchema.properties).sort(), ['accounts', 'fresh', 'full', 'include', 'wait'])
   assert.deepEqual(state.inputSchema.properties.include.items.enum.sort(), ['history', 'instruments', 'trades'])
 })
 

@@ -4,6 +4,13 @@
 // /portfolio/api/state|summary|analysis 在返回本地账本前，对 lastSuccessAt 超过
 // maxAge（默认 60 分钟）的启用来源，复用 sync 服务现成的单来源同步 sync(id)
 // 拉一次持仓快照；digest 只触发不等待（后台刷新）。
+//
+// 等待策略「两者可配」：
+// - 默认秒回（wait=false）：读入口立即返回本地账本 + freshness/refreshed（refreshed
+//   列出后台触发拉取的来源，freshness 为拉取前口径），拉取在后台异步完成并落盘；
+// - 显式等（wait=true）：HTTP ?fresh=1（或 ?wait=1）/ MCP fresh:true 时等拉取完成
+//   （总上限 timeoutMs=20s）再返回刷新后口径；
+// - 全局默认翻转：环境变量 DSH_WEALTH_REFRESH_WAIT_DEFAULT='1' 把未显式要求的默认改成「等」。
 // 这不是定时器：没有读就没有拉取，且受最小间隔与限流退避约束，
 // 不会把任何来源变成高频轮询；定时同步（auto-sync）完全不变。
 //
@@ -24,30 +31,49 @@ export const DEFAULT_MIN_GAP_MINUTES = 5
 // 等待全部拉取的总上限；到点后不再等（已在跑的拉取继续在后台收尾并照常落盘），
 // 读请求照常返回本地数据。
 export const DEFAULT_REFRESH_TIMEOUT_MS = 20_000
+// 读入口默认是否等待拉取完成：默认 false=「秒回」（立即返回本地账本，后台异步拉）。
+// 需要新鲜口径时由请求显式要求（HTTP ?fresh=1 / MCP fresh:true），或用环境变量
+// DSH_WEALTH_REFRESH_WAIT_DEFAULT=1 把全局默认翻转为「等」。
+export const DEFAULT_WAIT = false
 
 const positiveMinutes = (raw, fallback) => {
   const value = Number(raw)
   return Number.isFinite(value) && value > 0 ? value : fallback
 }
 
-/** 环境变量 → 配置（毫秒）；缺失/非法回落默认值。 */
+// '0'/'1'、'false'/'true' 等宽松解析；缺失/非法回落默认值。
+const boolEnv = (raw, fallback) => {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback
+  const value = String(raw).trim().toLowerCase()
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true
+  if (['0', 'false', 'no', 'off'].includes(value)) return false
+  return fallback
+}
+
+/** 环境变量 → 配置（毫秒）；缺失/非法回落默认值。waitDefault 为读入口未显式要求时的默认等待口径。 */
 export function refreshConfigFromEnv(env = process.env) {
   return {
     maxAgeMs: positiveMinutes(env.DSH_WEALTH_REFRESH_MAX_AGE_MINUTES, DEFAULT_MAX_AGE_MINUTES) * MINUTE,
     minGapMs: positiveMinutes(env.DSH_WEALTH_REFRESH_MIN_GAP_MINUTES, DEFAULT_MIN_GAP_MINUTES) * MINUTE,
+    waitDefault: boolEnv(env.DSH_WEALTH_REFRESH_WAIT_DEFAULT, DEFAULT_WAIT),
   }
 }
 
 /**
  * 创建读前刷新器。sync 是 createSyncService 返回的同步服务；拉取直接复用它的
  * sync(id)（内部已有 inFlight 去重、单次超时、凭据续期与错误脱敏），这里不另写抓取逻辑。
- * 显式传入的 maxAgeMs/minGapMs 优先于环境变量，环境变量优先于内置默认。
+ * 显式传入的 maxAgeMs/minGapMs/waitDefault 优先于环境变量，环境变量优先于内置默认。
  */
-export function createReadRefresher({ sync, now = Date.now, maxAgeMs, minGapMs, timeoutMs = DEFAULT_REFRESH_TIMEOUT_MS, env = process.env } = {}) {
+export function createReadRefresher({ sync, now = Date.now, maxAgeMs, minGapMs, waitDefault, timeoutMs = DEFAULT_REFRESH_TIMEOUT_MS, env = process.env } = {}) {
   if (!sync || typeof sync.sync !== 'function' || typeof sync.list !== 'function') throw new Error('createReadRefresher 需要一个 createSyncService 返回的同步服务实例')
   const config = () => {
     const fromEnv = refreshConfigFromEnv(env)
-    return { maxAgeMs: maxAgeMs ?? fromEnv.maxAgeMs, minGapMs: minGapMs ?? fromEnv.minGapMs }
+    return {
+      maxAgeMs: maxAgeMs ?? fromEnv.maxAgeMs,
+      minGapMs: minGapMs ?? fromEnv.minGapMs,
+      // 显式传入的 waitDefault 优先于环境变量，环境变量优先于内置默认（秒回）。
+      waitDefault: waitDefault ?? fromEnv.waitDefault,
+    }
   }
   const staleOf = (source, at, limit) => {
     const success = Date.parse(source.lastSuccessAt || '')
@@ -59,13 +85,16 @@ export function createReadRefresher({ sync, now = Date.now, maxAgeMs, minGapMs, 
   }))
 
   /**
-   * 读前刷新。wait=true（state/summary/analysis）：等全部拉取完成（总上限 timeoutMs），
-   * 返回刷新后的最新 freshness；wait=false（digest）：只触发后台拉取，立即返回。
+   * 读前刷新。wait 缺省时取配置里的 waitDefault（环境变量 DSH_WEALTH_REFRESH_WAIT_DEFAULT，
+   * 内置默认 false=秒回）；请求显式带 wait（HTTP ?fresh=1 / MCP fresh:true）时以请求为准。
+   * wait=true：等全部拉取完成（总上限 timeoutMs），返回刷新后的最新 freshness。
+   * wait=false：只触发后台拉取，立即返回（freshness 为拉取前口径、refreshed 列出触发来源）。
    * refreshed 列出本次真正触发过拉取的来源 id（拉取失败也在其中，失败见 freshness 的 stale/lastStatus）。
    * @returns {Promise<{freshness: Array<{id,name,lastSuccessAt,lastStatus,stale}>, refreshed: string[]}>}
    */
-  async function ensureFresh({ wait = true } = {}) {
-    const { maxAgeMs: limit, minGapMs: gap } = config()
+  async function ensureFresh({ wait } = {}) {
+    const { maxAgeMs: limit, minGapMs: gap, waitDefault: dflt } = config()
+    const shouldWait = wait === undefined ? dflt : !!wait
     const at = now()
     const sources = sync.list().sources.filter((s) => s.enabled !== false)
     const freshness = snapshotFreshness(sources, at, limit)
@@ -84,7 +113,7 @@ export function createReadRefresher({ sync, now = Date.now, maxAgeMs, minGapMs, 
     if (!due.length) return { freshness, refreshed }
     // ④ 失败不抛：runSync 已把失败原因脱敏写回来源记录（lastStatus/lastError）。
     const pulls = due.map((s) => sync.sync(s.id).catch(() => ({})))
-    if (!wait) {
+    if (!shouldWait) {
       for (const pull of pulls) pull.catch(() => {}) // 后台继续；绝不产生未处理拒绝
       return { freshness, refreshed }
     }
