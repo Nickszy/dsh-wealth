@@ -3,6 +3,7 @@
 import { summarize } from './store.mjs'
 import { forecast } from './forecast.mjs'
 import { billSummary } from './bills.mjs'
+import { reconcileSummary } from './reconcile.mjs'
 
 const DAY = 86400000
 const round2 = (n) => Number(n.toFixed(2))
@@ -14,7 +15,7 @@ const addDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * DAY).t
  * 返回 { date, baseCurrency, netWorth, totalValue, snapshotChange, upcoming,
  *        bills, quality, lines, text }。
  */
-export function buildDigest(db, { today = new Date(), horizonDays = 7 } = {}) {
+export function buildDigest(db, { today = new Date(), horizonDays = 7, sources = [] } = {}) {
   const todayISO = (today instanceof Date ? today : new Date(today)).toISOString().slice(0, 10)
   const summary = summarize(db)
   const base = summary.baseCurrency
@@ -38,6 +39,8 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7 } = {}) {
     excluded: summary.excludedCount || 0,
     uncategorized: bills.uncategorized || 0,
   }
+  const reconciliation = reconcileSummary(db, { sources })
+  const mismatchedAccounts = reconciliation.accounts.filter((account) => account.status === 'mismatch')
   const lines = []
   const netWorth = round2(assets - liabilities)
   lines.push('净资产 ' + fmt(netWorth) + ' ' + base + (snapshotChange !== null ? '，较上次快照 ' + (snapshotChange >= 0 ? '+' : '') + fmt(snapshotChange) : '，尚无对比快照'))
@@ -49,13 +52,16 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7 } = {}) {
   else if (nearBudget.length) lines.push('接近预算：' + nearBudget.map((b) => b.label + ' 已用 ' + b.pct + '%').join('、'))
   if (quality.uncategorized) lines.push('还有 ' + quality.uncategorized + ' 笔生活流水未归类')
   if (quality.priceWarnings || quality.excluded) lines.push('数据提示：' + quality.priceWarnings + ' 项价格或汇率需要核对' + (quality.excluded ? '，' + quality.excluded + ' 条持仓暂未计入' : ''))
+  if (mismatchedAccounts.length) lines.push('对账提示：' + mismatchedAccounts.map((account) => account.name + '（' + account.checks.filter((check) => check.status === 'mismatch').map((check) => check.possibleCauses.map((cause) => cause.label).join('、')).filter(Boolean).join('；') + '）').join('、') + ' 与来源对不上，可在分析页查看区间')
   return {
     date: todayISO, baseCurrency: base,
     netWorth, totalValue: summary.totalValueBase, snapshotChange,
     upcoming,
     bills: { out: bills.totals.out, in: bills.totals.in, net: bills.totals.net, count: bills.totals.count, uncategorized: bills.uncategorized },
     budgets: bills.budgetStatus || [],
-    quality, lines,
+    quality: { ...quality, reconciliation: reconciliation.summary },
+    reconciliation,
+    lines,
     text: lines.join('；') + '。',
   }
 }
