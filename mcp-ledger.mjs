@@ -9,6 +9,8 @@
 // summary / analysis / digest. Since refresh-on-read, each read first refreshes stale
 // sources through the same hook as the HTTP routes (router.refresh) and the responses
 // gain freshness/refreshed alongside the unchanged ledger/summary/analysis fields.
+// Default is fast: return the local ledger at once and pull stale sources in the
+// background; pass { fresh: true } (alias { wait: true }) to wait for the pull to finish.
 import { readFileSync } from 'node:fs'
 import { load, summarize } from './store.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
@@ -20,11 +22,15 @@ const VERSION = (() => {
 
 const DEFAULT_PROTOCOL = '2025-06-18'
 
+// 三个读工具的「显式等刷新」入参：fresh（或 wait）为 true 时读前刷新会等拉取完成再返回最新口径；
+// 默认 false=秒回（立即返回本地账本，后台异步拉）。digest 始终后台、不等待，故不加此入参。
+const FRESH_PROP = { fresh: { type: 'boolean', description: 'true=等读前刷新拉取完成再返回最新口径（最多 20s）；默认 false=秒回、后台拉取' }, wait: { type: 'boolean', description: 'fresh 的别名，二者取其一即可' } }
+
 const TOOLS = [
-  { name: 'state', description: '完整账本 + 汇总 + 分析（与 /portfolio/api/state 的 ledger/summary/analysis 字段一致，只读）', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: 'summary', description: '按基准币种计价的持仓/资产汇总（与 api/state 的 summary 一致，只读）', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: 'analysis', description: '组合分析（TWR/XIRR/回撤/资金流等）；accounts 可限定账户范围（与 api/analysis 一致，只读）', inputSchema: { type: 'object', properties: { accounts: { type: 'array', items: { type: 'string' } } }, additionalProperties: false } },
-  { name: 'digest', description: '每日摘要：净资产、近期账单、数据提醒；days 1-30 默认 7（与 api/digest 一致，只读）', inputSchema: { type: 'object', properties: { days: { type: 'integer' } }, additionalProperties: false } },
+  { name: 'state', description: '完整账本 + 汇总 + 分析（与 /portfolio/api/state 的 ledger/summary/analysis 字段一致，只读）；默认秒回，fresh=true 时等刷新完成', inputSchema: { type: 'object', properties: { ...FRESH_PROP }, additionalProperties: false } },
+  { name: 'summary', description: '按基准币种计价的持仓/资产汇总（与 api/state 的 summary 一致，只读）；默认秒回，fresh=true 时等刷新完成', inputSchema: { type: 'object', properties: { ...FRESH_PROP }, additionalProperties: false } },
+  { name: 'analysis', description: '组合分析（TWR/XIRR/回撤/资金流等）；accounts 可限定账户范围（与 api/analysis 一致，只读）；默认秒回，fresh=true 时等刷新完成', inputSchema: { type: 'object', properties: { accounts: { type: 'array', items: { type: 'string' } }, ...FRESH_PROP }, additionalProperties: false } },
+  { name: 'digest', description: '每日摘要：净资产、近期账单、数据提醒；days 1-30 默认 7（与 api/digest 一致，只读）；始终后台刷新、不等待', inputSchema: { type: 'object', properties: { days: { type: 'integer' } }, additionalProperties: false } },
 ]
 
 function readBody(req, limit = 1_000_000) {
@@ -46,19 +52,27 @@ async function readRefresh(router, wait) {
   try { return (await router?.refresh?.ensureFresh?.({ wait })) || NO_REFRESH } catch { return NO_REFRESH }
 }
 
+// 三读工具的可选入参：fresh（或 wait）为 true 时显式等拉取完成；缺省交给 refresh 默认（秒回）。
+// 返回 undefined 表示「未显式要求」，让 ensureFresh 走配置默认（含 DSH_WEALTH_REFRESH_WAIT_DEFAULT）。
+function freshArg(args = {}) {
+  const raw = args.fresh !== undefined ? args.fresh : args.wait
+  if (raw === undefined || raw === null) return undefined
+  return raw === true || String(raw).trim().toLowerCase() === 'true' || raw === 1 || String(raw).trim() === '1'
+}
+
 async function runTool(router, name, args = {}) {
   if (name === 'state') {
-    const r = await readRefresh(router, true)
+    const r = await readRefresh(router, freshArg(args))
     const db = load()
     return { version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'summary') {
-    const r = await readRefresh(router, true)
+    const r = await readRefresh(router, freshArg(args))
     return { summary: summarize(load()), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'analysis') {
     const ids = Array.isArray(args.accounts) ? args.accounts.map((s) => String(s).trim()).filter(Boolean) : []
-    const r = await readRefresh(router, true)
+    const r = await readRefresh(router, freshArg(args))
     const db = load()
     return { accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: r.freshness, refreshed: r.refreshed }
   }

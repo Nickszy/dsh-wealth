@@ -139,16 +139,26 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
   - **React 加载方式**：用仓库已 vendored 的 UMD（`brand/vendor/react.js` 10.8 KB + `react-dom.js` 132 KB，约 143 KB 原文件、浏览器缓存）由 `GET /app/vendor/*` 原样提供；页面里用一段极简 `window.__ModuleLoader__ = { load }` shim 把 `client.js` 的 factory 以全局 `React` 跑起来，再用 `ReactDOM.createRoot(...).render(...)` 挂载。无新依赖、无构建步骤。唯一对 `client.js` 的处理是一处外科式替换：在对齐的锚点上注入 `window.__WealthApp = PortfolioPage`（插件路径不变）。
   - **令牌获取方案**：令牌**只提交一次**到 `POST /app/session`（放在请求体，不进 URL、不进日志、不进浏览器存储），服务端校验后下发一个 **httpOnly + SameSite=Strict 的短时会话 Cookie**（`wealth_session`，默认 7 天，进程内存持有，重启即失效）。之后所有 `GET/POST /portfolio/api/*` 由浏览器凭这个 Cookie 访问；`Authorization: Bearer <token>` 路径照旧可用（CLI 等非浏览器客户端）。比“把令牌塞进 localStorage 明文”更安全：令牌不落浏览器存储，Cookie 脚本不可读。
 - **同步归服务**：界面不自带同步定时器，只读写自己的账户数据；同步仍由服务（`auto-sync`）负责。
-- **读前刷新（refresh-on-read）**：通过只读 MCP（`state` / `summary` / `analysis` / `digest`）或 `/portfolio/api/state`、`summary`、`analysis` 读数据时，若某启用来源距上次成功拉取超过 **60 分钟**，服务先复用该来源既有的单来源同步拉一次持仓快照，再返回本地账本；`digest` 只在后台触发刷新、不等待。约束：同一来源 **5 分钟**内不重复拉；上次失败含 **429 / 限流** 的来源不提前拉（与定时同步的退避同口径）；授权失效的来源等重新授权；拉取失败或总等待超 **20 秒**照常返回本地数据，绝不阻断读。响应新增 `freshness`（每个启用来源的 `{id, name, lastSuccessAt, lastStatus, stale}`）与 `refreshed`（本次拉过的来源 id），既有字段语义不变（`digest` 自带的 `freshness` 汇总保持原样，只追加 `refreshed`）。两个阈值可用环境变量覆盖：`DSH_WEALTH_REFRESH_MAX_AGE_MINUTES`（默认 60）、`DSH_WEALTH_REFRESH_MIN_GAP_MINUTES`（默认 5）。它由「有人来读」触发，不是定时器，不会把来源变成高频轮询；后台定时同步照旧。**CLI 的 `state`/`summary` 保持直接读文件**：它是零依赖的离线读入口，且服务运行时是唯一写入方，CLI 自行联网写账本会与服务冲突——需要新数据的脚本请走服务 HTTP/MCP，或显式 `node cli.mjs sync`。
+- **读前刷新（refresh-on-read）**：通过只读 MCP（`state` / `summary` / `analysis` / `digest`）或 `/portfolio/api/state`、`summary`、`analysis` 读数据时，若某启用来源距上次成功拉取超过 **60 分钟**，服务会复用该来源既有的单来源同步拉一次持仓快照。**默认秒回**：立即返回本地账本，过期的来源在后台异步拉取并落盘；需要新鲜口径时**显式等**（见下节「读刷新的等待方式」）。约束：同一来源 **5 分钟**内不重复拉；上次失败含 **429 / 限流** 的来源不提前拉（与定时同步的退避同口径）；授权失效的来源等重新授权；拉取失败或总等待超 **20 秒**照常返回本地数据，绝不阻断读。响应新增 `freshness`（每个启用来源的 `{id, name, lastSuccessAt, lastStatus, stale}`）与 `refreshed`（本次拉过的来源 id），既有字段语义不变（`digest` 自带的 `freshness` 汇总保持原样，只追加 `refreshed`）。阈值可用环境变量覆盖：`DSH_WEALTH_REFRESH_MAX_AGE_MINUTES`（默认 60）、`DSH_WEALTH_REFRESH_MIN_GAP_MINUTES`（默认 5）。它由「有人来读」触发，不是定时器，不会把来源变成高频轮询；后台定时同步照旧。**CLI 的 `state`/`summary` 保持直接读文件**：它是零依赖的离线读入口，且服务运行时是唯一写入方，CLI 自行联网写账本会与服务冲突——需要新数据的脚本请走服务 HTTP/MCP，或显式 `node cli.mjs sync`。
 - **只有一个写入方**：服务运行时它持有账本的跨进程写锁，是唯一写入方；CLI 的写操作和 `sync` 探测到服务就转发过去，服务不在才自己拿锁写。两个进程并发写永远不会静默丢账（要么都落盘，要么明确报错）。
 - **插件变薄壳**：服务在跑时，插件的 `/portfolio/api/*` 整段代理给服务（界面 URL 不变），插件自己的定时同步随之让位、不再写账；服务不在时才回落到进程内旧路径，且每个写请求先拿跨进程锁。端口被非本服务进程占用时明确拒绝写入，避免起第二个写入方。
 - **装成常驻**：Windows 用计划任务或 `HKCU\...\Run` 登录自启，macOS 用 `launchd`，Linux 用 `systemd --user`。命令和设计取舍见 [docs/SERVICE-DESIGN.md](docs/SERVICE-DESIGN.md)。
+
+#### 读刷新的等待方式（默认秒回，需要时显式等）
+
+读数据时「拉一次券商」这步本身是异步的，因此等待与否由两个开关控制，默认不等待：
+
+- **默认秒回**（`wait=false`）：`/portfolio/api/state`、`summary`、`analysis` 与 MCP 的 `state`/`summary`/`analysis` 立即返回本地账本 + `freshness`/`refreshed`——`refreshed` 列出本次在**后台**触发拉取的来源，`freshness` 为**拉取前**口径（`stale` 仍按本地数据的年龄判定）。后台拉取完成后照常落盘，下次读即是最新。`digest` 始终后台刷新、不等待。
+- **显式等**（`wait=true`）：需要「读到的就是最新」时——
+  - HTTP：在读端点加查询参数 `?fresh=1`（或等价的 `?wait=1`），服务会等本次拉取完成（总上限仍 **20 秒**）再按刷新后的口径返回（成功则 `stale=false`）；`?fresh=0` / `?wait=0` 可显式强制秒回。
+  - MCP：给 `state` / `summary` / `analysis` 传可选入参 `{ "fresh": true }`（或等价的 `{ "wait": true }`），语义同上。`digest` 无此入参，始终不等待。
+- **全局默认可整体翻转**：环境变量 `DSH_WEALTH_REFRESH_WAIT_DEFAULT`——`0`（默认）= 秒回，`1` = 等。它只决定「请求没显式带 `fresh` 参数时」的默认值；请求显式带的 `fresh` / `wait` 永远优先于它。三档优先级：请求参数 > `DSH_WEALTH_REFRESH_WAIT_DEFAULT` > 内置默认（秒回）。
 
 > 已交付：核与服务、CLI 转发、插件代理。只读 MCP 入口随后单独提 PR。
 
 ### 只读 MCP（给 agent 用）
 
-服务在跑时，`/mcp` 提供一个只读 MCP：工具只有 `state` / `summary` / `analysis` / `digest`，字段与 `/portfolio/api/state` 等一致，不含任何写操作，凭同一 `service.token`。两种接法二选一：
+服务在跑时，`/mcp` 提供一个只读 MCP：工具只有 `state` / `summary` / `analysis` / `digest`，字段与 `/portfolio/api/state` 等一致，不含任何写操作，凭同一 `service.token`。`state` / `summary` / `analysis` 默认秒回（后台异步拉），需要最新口径时传 `{ "fresh": true }`（或 `{ "wait": true }`）显式等待刷新完成；`digest` 始终后台刷新、不等待。两种接法二选一：
 
 **A. 直接 HTTP（推荐，无需额外进程）** —— 只支持 stdio 的客户端请用 B：
 
