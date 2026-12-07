@@ -105,6 +105,26 @@ test('服务在：插件把写请求代理给服务，插件本地账本不被�
   }
 })
 
+test('共享数据目录（真实令牌路径）：插件代理不复制令牌也能写入，口令读的是 service DATA_DIR 的 service.token', async () => {
+  // 部署里插件与服务共用同一个 DATA_DIR（默认 ~/.dsh/data/dsh-portfolio）。这里让服务
+  // 直接跑在插件同一个目录上，且不复制任何令牌——用来锁死「readServiceToken 读的是服务
+  // 真实数据目录」，避免像测试分目录那样靠复制令牌掩盖 401。
+  const { child, port } = await startServiceProcess(pluginDir)
+  const prevPort = process.env.DSH_WEALTH_PORT
+  process.env.DSH_WEALTH_PORT = String(port)
+  try {
+    const r = await drive({ method: 'POST', path: 'op', body: { op: 'account.upsert', name: '共享目录账户', currency: 'CNY' } })
+    assert.equal(r.status, 200, '代理应带对令牌成功写入（不是 401）：' + r.text)
+    const ledger = pluginLedger()
+    assert.ok(ledger.accounts.some((a) => a.name === '共享目录账户'), '写应落到服务那份（共享）账本')
+    // 服务持有写锁 → 插件没有在本地另起写入方
+    assert.equal(JSON.parse(readFileSync(join(pluginDir, 'ledger.write.lock'), 'utf8')).owner, 'service')
+  } finally {
+    child.kill('SIGKILL')
+    if (prevPort === undefined) delete process.env.DSH_WEALTH_PORT; else process.env.DSH_WEALTH_PORT = prevPort
+  }
+})
+
 test('服务端口被别的进程占用：明确拒绝写，不偷偷起第二个写入方', async () => {
   const { createServer } = await import('node:http')
   const foreign = createServer((_req, res) => { res.writeHead(404, { 'content-type': 'text/plain' }); res.end('not the service') })
