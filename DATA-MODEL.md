@@ -295,3 +295,23 @@ cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花
 - v1（现状存储）：字段不变——本模型 v2 是**命名与映射契约**，不改 ledger.json 结构。
 - 未来若新增实体（如独立 cashAccounts、多腿公司行为），先改 `model.mjs` 注册表 +
   本文档 §0 表格，再动 store，`version` 字段递增并写迁移。
+
+### 7.1 对账单批次元数据（0.9.13，增量、无需迁移）
+
+券商账单文件回补时，`historyBatches[]` 的批次记录可多一个**可选** `statement` 字段，保存账单
+自带的期初/期末余额与持仓，供对账报告（§6 `quality.reconciliation`）比对使用：
+
+```jsonc
+"statement": {
+  "provider": "futu | longbridge",
+  "statementType": "annual | monthly | statement",
+  "openingBalance": [{ "currency": "HKD", "amount": 9649 }],   // 来源原币，仅作对账参考
+  "closingBalance": [{ "currency": "HKD", "amount": 9699.2 }],
+  "openingPositions": [{ "symbol": "00700", "name": "腾讯控股", "currency": "HKD", "qty": 50, "marketValue": 205 }],
+  "closingPositions": [{ "symbol": "00700", "name": "腾讯控股", "currency": "HKD", "qty": 50, "costPrice": 300 }]
+}
+```
+
+- 纯增量：老批次没有该字段时对账报告按「无账单余额」处理，不报错、不回填。
+- **元数据不是持仓**：账单里的期初/期末持仓只留痕，绝不写 `holdings`（铁律一不变）。
+- 金额全部原币照录、缺失保持 `null`（铁律二）；不参与持仓求和，不做换汇。

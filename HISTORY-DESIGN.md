@@ -69,6 +69,34 @@ IB 可后续独立接入 Activity Flex：用户自行创建查询及令牌，不
 - [长桥历史成交](https://open.longportapp.com/docs/trade/execution/history_executions) / [当日成交](https://open.longportapp.com/docs/trade/execution/today_executions) / [订单详情](https://open.longportapp.com/docs/trade/order/order_detail)
 - [IB Flex 配置](https://www.ibkrguides.com/clientportal/performanceandstatements/flex3.htm) / [限速与错误](https://www.ibkrguides.com/clientportal/performanceandstatements/flex3error.htm) / [可用历史](https://www.ibkrguides.com/clientportal/performanceandstatements/flex.htm) / [成交字段](https://ibkrguides.com/reportingreference/reportguide/tradesfq.htm)
 
+## 对账单导入（券商官方账单文件，0.9.13）
+
+在原有「交易记录」表 / IB CSV 之外，支持三家券商的官方对账单文件。仍走同一预览→确认→
+归档流程与去重规则（§去重与冲突），`readHistoryFile` 只解析，不读账本、不联网。新增行沿用
+规范化字段（date/time/kind/originalType/symbol/name/market/currency/qty/price/grossAmount/
+cashAmount/fee/externalId/note/sheet/row）；账单的期初/期末余额与持仓另存为批次元数据
+（见 DATA-MODEL §7），供对账使用，**绝不回放为持仓**。
+
+| 格式 | 识别方式 | 归档内容 | 不覆盖 / 已知边界 |
+|---|---|---|---|
+| 富途年度账单 `.xlsx` | 含工作表 `证券-交易流水` | `证券-交易流水`（证券/股票成交，`变动金额` 带符号作 cashAmount、`总费用` 作 fee）；`证券-资金进出`（出入金按金额正负→deposit/withdrawal，公司行动→dividend，月度利息扣除/融券利息→interest，税局登记费→tax，货币基金申赎→other+告警，未知类型→other+告警）；`证券-资产进出`（股份转入/转出→security_in/out，期权 EXP/ASS 跳过+告警）；`证券-持仓总览`+`证券-资金总览` 的期初/期末 → `statement` 元数据 | 期权与货币基金品类不归档；无逐笔成交编号（弱键去重）；市场列缺失时保持 null |
+| 富途證券月結單 `.pdf` | 文件头 `%PDF-` + 文本层段落 | `交易-股票和股票期權`（方向行 買入開倉/賣出平倉/賣出開倉/買入平倉，`*` 为强平；代码/名称取自成交行前缀）、`資金進出`（增加/減少 + 类型关键词，同年度账单映射）、`資產組合摘要` 的 資產淨值 → 期初/期末余额 | 期权成交跳过+告警；逐笔费用由 `|净额|−毛额` 精确差额得出；期末概览持仓、資產進出 暂不解析；文本层依赖嵌入字体的 ToUnicode 映射（见下） |
+| 长桥对账单 `.json` / `.csv` / `.xlsx` | JSON 含 `stock_trades/corps/interests/…` 段；CSV/XLSX 用同名段落布局 | `stock_trades`（BUY/SELL，`clear_amount` 带符号、费用为 `|净额|−毛额`）、`corps`→dividend、`interests`→interest、`account_balance_changes`（出金/入金关键词定向，股息提示→dividend，内部腾挪 biz_code 跳过+告警，未知→other+告警）、`equity_holdings`→期末持仓、`asset`→期末余额 | `fund_trades`（货币基金）不归档+告警；`LIPOALDR` 等内部资金不进现金流；结单币种留空时按 `CODE.MARKET` 后缀或 `@CCY` 标签恢复（结单自身口径，非按代码推断金额单位） |
+
+- **PDF 依赖选择**：现有依赖只有 XLSX 解析，读 PDF 文本层需要新增一个库。选用 `unpdf`
+  （纯 JS 打包的 pdf.js，无原生编译），`npm` 解压体积约 3 MB，且只在真的上传 PDF 时才
+  `import`（懒加载），插件冷启动不受影响。评估过 `pdfjs-dist`（解压约 37 MB，偏重）、
+  `pdf-parse`（依赖 `@napi-rs/canvas` 原生二进制）、`pdf-text-extract`（需要 poppler 可执行
+  文件）——都不合适。PDF 解析到的文本仍按上面的段落/正则映射，金额全程来自文件显式字段。
+- **样本来源**：仓库提交的测试夹具全部是**合成样本**（`statement-fixtures.mjs` 用代码构造
+  的 XLSX/PDF/CSV 与明显虚构的金额、代码、备注），格式结构依据公开仓库
+  [BH-M87/futu-statement-skill](https://github.com/BH-M87/futu-statement-skill) 与
+  [BH-M87/longbridge-statement-skill](https://github.com/BH-M87/longbridge-statement-skill)
+  （均 MIT；只借方法，未复制代码）。不读取、不提交任何真实账单或凭据。
+- **尚未覆盖**：老虎证券对账单暂未实现（未找到可核实的公开字段结构，等负责人提供脱敏样本）；
+  富途 PDF 的期末概览持仓、多页/长报表的分页拼接、期权行权到期事件暂未归档。PDF/CSV/XLSX
+  的真实导出布局仍需用负责人手里的脱敏样本再核对一遍。
+
 ## API
 
 - GET `/portfolio/api/history/capabilities`：当前账户的接口可用性、原因及文件限制，不含凭据。

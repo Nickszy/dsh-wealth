@@ -1976,7 +1976,7 @@ window.__ModuleLoader__.load({
         reset(); setFile(null); setText(''); setSheet(''); setWorkbook(null)
         const version = generation.current, current = () => mounted.current && generation.current === version
         if (picked.size > maxBytes) { setError('文件超过 ' + (maxBytes / 1024 / 1024).toFixed(1) + ' MiB，请拆分后导入'); return }
-        if (!/\.(xlsx|csv|tsv|txt)$/i.test(picked.name)) { setError('请选择 XLSX、CSV 或 TSV 文件'); return }
+        if (!/\.(xlsx|csv|tsv|txt|pdf|json)$/i.test(picked.name)) { setError('请选择 XLSX、CSV、TSV 或券商对账单 PDF/JSON 文件'); return }
         setWorking('read')
         try {
           const bytes = new Uint8Array(await picked.arrayBuffer()); if (!current()) return
@@ -2041,9 +2041,9 @@ window.__ModuleLoader__.load({
           h('div', { style: { display: 'flex', gap: 10, marginTop: 18, flexWrap: 'wrap' } }, h('button', { style: T.btn(t, method === 'file'), disabled: frozen, 'aria-pressed': method === 'file', onClick: () => { if (!committing.current) { reset(); setMethod('file') } } }, '文件回补'), h('button', { style: T.btn(t, method === 'api'), disabled: frozen || !apiAvailable, title: capability?.description || '先选择支持历史 API 的已有账户', 'aria-pressed': method === 'api', onClick: () => { reset(); setMethod('api') } }, 'API 回补')),
           h('p', { style: { color: t.sub, fontSize: 12 } }, !caps ? '正在读取各账户回补能力…' : capability?.description || '此账户没有可用历史 API，可用券商导出文件补充历史流水。'),
           method === 'file' ? h('div', null,
-            h('p', { style: { color: t.sub, fontSize: 12 } }, '支持 XLSX / CSV / TSV，最大 ' + (maxBytes / 1024 / 1024).toFixed(1) + ' MiB' + (caps?.limits?.maxRows ? '、' + caps.limits.maxRows + ' 行' : '') + '。日期均留空时读取全部可用流水。XLSX 优先选择「交易记录」；持仓和已平仓汇总不作为流水导入。源文件保持原样。'),
+            h('p', { style: { color: t.sub, fontSize: 12 } }, '支持 XLSX / CSV / TSV 与券商对账单（富途年度账单 xlsx、富途月結單 PDF、长桥对账单 JSON/CSV/XLSX），最大 ' + (maxBytes / 1024 / 1024).toFixed(1) + ' MiB' + (caps?.limits?.maxRows ? '、' + caps.limits.maxRows + ' 行' : '') + '。日期均留空时读取全部可用流水。XLSX 优先选择「交易记录」；持仓和已平仓汇总不作为流水导入。源文件保持原样。'),
             h('div', { style: { display: 'flex', alignItems: 'end', gap: 12, flexWrap: 'wrap', marginBottom: 12 } },
-              h('button', { style: T.btn(t, false), disabled: frozen, onClick: () => fileInput.current?.click() }, working === 'read' ? '正在读取…' : '选择 XLSX / CSV / TSV'), h('input', { ref: fileInput, type: 'file', accept: '.xlsx,.csv,.tsv,.txt', disabled: frozen, style: { display: 'none' }, onChange: chooseFile }),
+              h('button', { style: T.btn(t, false), disabled: frozen, onClick: () => fileInput.current?.click() }, working === 'read' ? '正在读取…' : '选择账单文件'), h('input', { ref: fileInput, type: 'file', accept: '.xlsx,.csv,.tsv,.txt,.pdf,.json', disabled: frozen, style: { display: 'none' }, onChange: chooseFile }),
               file ? h('span', { style: { fontSize: 12, color: t.sub } }, file.fileName, ' · ', Math.ceil(file.size / 1024), ' KiB') : null,
               h('label', { style: { minWidth: 190 } }, h('span', { style: T.label(t) }, '文件缺少币种列时使用'), h('select', { value: currency, disabled: frozen, onChange: change(setCurrency), style: T.input(t), 'aria-label': '历史回补默认币种' }, [['','请选择（不自动推断）'],['CNY','CNY 人民币'],['HKD','HKD 港币'],['USD','USD 美元'],['CNH','CNH 离岸人民币']].map(([v, label]) => h('option', { key: v, value: v }, label)))),
               (workbook?.sheets || []).length > 1 ? h('label', null, h('span', { style: T.label(t) }, '交易工作表'), h('select', { value: sheet, disabled: frozen, onChange: change(setSheet), style: T.input(t), 'aria-label': '历史回补工作表' }, workbook.sheets.map(name => h('option', { key: name, value: name, disabled: summarySheet(name) }, name + (summarySheet(name) ? '（汇总，不导入）' : ''))))) : null),
