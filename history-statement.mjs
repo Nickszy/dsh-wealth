@@ -236,8 +236,9 @@ export async function futuAnnualWorkbook(bytes, metadata, readSheet, { defaultCu
       statement[target] ||= []; statement[target].push({ currency: currencyOf(cellAt(record, overview.indexOf('币种'))) || null, amount })
     }
   }
-  if (out.rows.length > MAX_ROWS) errors.push(issue(0, '证券-交易流水', null, `最多允许 ${MAX_ROWS} 条历史记录 / row limit`))
-  return { rows: out.rows, errors, warnings, sheets: sheetNames, selectedSheet: '证券-交易流水', ignoredSheets: sheetNames.filter((name) => name !== '证券-交易流水'), statement }
+  if (out.rows.length > MAX_ROWS) out.errors.push(issue(0, '证券-交易流水', null, `最多允许 ${MAX_ROWS} 条历史记录 / row limit`))
+  // 逐行诊断在 out.sink 里，必须并回结果，否则行的错误/告警会被静默丢弃。
+  return { rows: out.rows, errors: [...errors, ...out.errors], warnings: [...warnings, ...out.warnings], sheets: sheetNames, selectedSheet: '证券-交易流水', ignoredSheets: sheetNames.filter((name) => name !== '证券-交易流水'), statement }
 }
 
 // ---- 富途證券月結單 PDF（文本层） ----

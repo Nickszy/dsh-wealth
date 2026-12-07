@@ -56,6 +56,16 @@ test('Futu annual xlsx: missing required columns is an explicit error, not a sil
   assert.ok(r.errors.some((e) => /缺少列/.test(e.message)))
 })
 
+test('Futu annual xlsx: a bad statement row surfaces its row-level error instead of vanishing', async () => {
+  const sheets = [['证券-交易流水', [
+    ['品类', '成交时间', '代码名称', '方向', '币种', '数量/面值', '价格', '成交金额', '总费用', '变动金额'],
+    ['证券', '2026-02-30 09:30:00', '00700 腾讯控股', '买入开仓', 'HKD', 100, 3.5, 350, 1, -351],
+  ]]]
+  const r = await readHistoryFile({ fileBase64: workbook(sheets), fileName: 'futu-annual.xlsx' })
+  assert.equal(r.rows.length, 0)
+  assert.ok(r.errors.some((e) => e.field === 'date' && e.row === 2))
+})
+
 test('Futu monthly statement text layer: trades, cash flows, NAV and option skip', () => {
   const text = [
     '富途證券 2025年1月 月結單（示例）',
