@@ -358,6 +358,17 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
   // 先用 sync 现成的单来源同步拉一次快照；digest 只触发不等待。见 refresh-on-read.mjs。
   // 多用户下每个 router 各自的 sync 只看到「该用户目录」的来源，因此新鲜度也按用户隔离。
   const refresh = createReadRefresher({ sync, ...(config.refreshOptions || {}) })
+  // 读入口是否等待拉取：请求带 ?fresh=1（或 ?wait=1）→ true（等拉取完成再返回最新口径）；
+  // 不带 → undefined（交给 refresh 的默认，即秒回，或 DSH_WEALTH_REFRESH_WAIT_DEFAULT=1 时等）。
+  // ?fresh=0 / ?wait=0 可显式强制秒回（覆盖全局默认）。
+  const readFreshParam = (url) => {
+    const raw = url.searchParams.get('fresh') ?? url.searchParams.get('wait')
+    if (raw === null) return undefined
+    const v = String(raw).trim().toLowerCase()
+    if (['1', 'true', 'yes', 'on'].includes(v)) return true
+    if (['0', 'false', 'no', 'off'].includes(v)) return false
+    return undefined
+  }
   // 复星开通流程的依赖注入点：线上用 fosun-client.mjs 的真实实现，
   // 路由级测试换成假网关跑完「绑定 → APIKeyCheck → 握手 → 入库」整条路径。
   const fosunApi = { fosunTicketCreate, checkFosunApiKey, verifyFosunCredentials, generateFosunClientKey, fosunClientKeyFromPrivate, ...config.fosunOptions }
@@ -640,8 +651,9 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
     try {
       if (path === 'api/state' || path === 'api/summary') {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
-        // 读前刷新：过期的来源先拉一次快照再读（受最小间隔/限流约束；失败不抛，照常返回本地数据）。
-        const readRefresh = await refresh.ensureFresh()
+        // 读前刷新：默认秒回——过期的来源在后台触发拉取，立即返回本地账本（freshness 为拉取前口径、
+        // refreshed 列出触发来源）；带 ?fresh=1 时才等拉取完成再返回最新口径（总上限 20s，失败不抛）。
+        const readRefresh = await refresh.ensureFresh({ wait: readFreshParam(url) })
         const db = load()
         // 跨用户读视图：附上「授给我且生效中」的账户片段（只读裁剪），并逐条记审计。
         const dbSummary = summarize(db)
@@ -708,8 +720,8 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
       if (path === 'api/analysis') {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
         const ids = String(url.searchParams.get('accounts') || '').split(',').map(s => s.trim()).filter(Boolean)
-        // 读前刷新：与 api/state 同一钩子、同一 freshness 口径。
-        const readRefresh = await refresh.ensureFresh()
+        // 读前刷新：与 api/state 同一钩子、同一 freshness 口径；默认秒回，?fresh=1 时等拉取完成。
+        const readRefresh = await refresh.ensureFresh({ wait: readFreshParam(url) })
         const db = load()
         const shared = buildShared(ownerId)
         send(res, 200, { ok: true, accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed, ...(shared.length ? { shared } : {}) })

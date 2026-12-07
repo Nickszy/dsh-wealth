@@ -72,8 +72,17 @@ test('refreshConfigFromEnv：环境变量可覆盖，缺失/非法回落默认�
   const base = refreshConfigFromEnv({})
   assert.equal(base.maxAgeMs, DEFAULT_MAX_AGE_MINUTES * MINUTE)
   assert.equal(base.minGapMs, DEFAULT_MIN_GAP_MINUTES * MINUTE)
-  assert.deepEqual(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_MAX_AGE_MINUTES: '15', DSH_WEALTH_REFRESH_MIN_GAP_MINUTES: '2' }), { maxAgeMs: 15 * MINUTE, minGapMs: 2 * MINUTE })
+  assert.equal(base.waitDefault, false, '默认秒回（waitDefault=false）')
+  assert.deepEqual(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_MAX_AGE_MINUTES: '15', DSH_WEALTH_REFRESH_MIN_GAP_MINUTES: '2' }), { maxAgeMs: 15 * MINUTE, minGapMs: 2 * MINUTE, waitDefault: false })
   assert.deepEqual(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_MAX_AGE_MINUTES: 'abc', DSH_WEALTH_REFRESH_MIN_GAP_MINUTES: '0' }), base, '非法值回落默认')
+})
+
+test('DSH_WEALTH_REFRESH_WAIT_DEFAULT：1 翻转为等、0 保持秒回、非法回落默认', () => {
+  assert.equal(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_WAIT_DEFAULT: '1' }).waitDefault, true)
+  assert.equal(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_WAIT_DEFAULT: 'true' }).waitDefault, true)
+  assert.equal(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_WAIT_DEFAULT: '0' }).waitDefault, false)
+  assert.equal(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_WAIT_DEFAULT: 'off' }).waitDefault, false)
+  assert.equal(refreshConfigFromEnv({ DSH_WEALTH_REFRESH_WAIT_DEFAULT: 'maybe' }).waitDefault, false, '非法值回落内置默认 false')
 })
 
 test('超阈值的来源读前拉一次；未超阈值的不拉；freshness 反映刷新后的状态', async () => {
@@ -84,7 +93,7 @@ test('超阈值的来源读前拉一次；未超阈值的不拉；freshness 反�
   const b = f.add({ name: '来源B', accountId: 'b' })
   await f.service.sync(b.id) // T30：B 上次成功
   f.advance(31 * MINUTE) // T61：A 距上次成功 61 分钟（过期），B 31 分钟（新鲜）
-  const r = await f.refresher().ensureFresh()
+  const r = await f.refresher().ensureFresh({ wait: true })
   assert.equal(f.pulls(), 3, '两次种子同步 + 只补拉过期的 A')
   assert.deepEqual(r.refreshed, [a.id])
   const byId = new Map(r.freshness.map((x) => [x.id, x]))
@@ -92,7 +101,7 @@ test('超阈值的来源读前拉一次；未超阈值的不拉；freshness 反�
   assert.equal(byId.get(b.id).stale, false, '31 分钟的 B 未超阈值')
   assert.equal(byId.get(b.id).lastSuccessAt, new Date(f.clock() - 31 * MINUTE).toISOString())
   assert.deepEqual(Object.keys(byId.get(a.id)).sort(), ['id', 'lastStatus', 'lastSuccessAt', 'name', 'stale'])
-  const again = await f.refresher().ensureFresh()
+  const again = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(again.refreshed, [], '刚刷新过（未超阈值）的来源不再拉')
   assert.equal(f.pulls(), 3)
 })
@@ -102,12 +111,12 @@ test('距上次尝试不足 minGap 的过期来源不重复拉；过了间隔才
   const a = f.add()
   // 从未成功 + 1 分钟前刚试过：过期，但还在最小间隔内。
   f.patchRecord({ lastStatus: 'error', lastError: '连接超时', lastAttemptAt: new Date(f.clock() - 1 * MINUTE).toISOString(), lastSuccessAt: null })
-  const r1 = await f.refresher().ensureFresh()
+  const r1 = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r1.refreshed, [], 'minGap 内不重复拉')
   assert.equal(f.pulls(), 0)
   assert.equal(r1.freshness[0].stale, true, '不拉不影响过期判定')
   f.advance(5 * MINUTE)
-  const r2 = await f.refresher().ensureFresh()
+  const r2 = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r2.refreshed, [a.id], '过了最小间隔才拉')
   assert.equal(f.pulls(), 1)
   assert.equal(r2.freshness[0].stale, false, '这次拉取成功了')
@@ -122,13 +131,13 @@ test('限流（429/限流字样）的来源不提前拉，即使已过期且过�
     lastSuccessAt: new Date(f.clock() - 120 * MINUTE).toISOString(),
     lastAttemptAt: new Date(f.clock() - 60 * MINUTE).toISOString(),
   })
-  const r = await f.refresher().ensureFresh()
+  const r = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r.refreshed, [], '限流来源不因「有人来读」而提前拉')
   assert.equal(f.pulls(), 1, '只有种子那一次')
   assert.equal(r.freshness[0].stale, true)
   // 「限流」中文措辞同口径（与 sync.mjs tick 的退避例外共用同一正则）
   f.patchRecord({ lastError: '来源限流，已暂停自动重试' })
-  const r2 = await f.refresher().ensureFresh()
+  const r2 = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r2.refreshed, [])
   assert.equal(f.pulls(), 1)
 })
@@ -142,7 +151,7 @@ test('授权失效（needsReauth）的来源不提前拉，与定时同步同一
     lastSuccessAt: new Date(f.clock() - 120 * MINUTE).toISOString(),
     lastAttemptAt: new Date(f.clock() - 60 * MINUTE).toISOString(),
   })
-  const r = await f.refresher().ensureFresh()
+  const r = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r.refreshed, [])
   assert.equal(f.pulls(), 1)
 })
@@ -150,7 +159,7 @@ test('授权失效（needsReauth）的来源不提前拉，与定时同步同一
 test('停用的来源不进入 freshness，也不拉取', async () => {
   const f = setup()
   f.add({ enabled: false })
-  const r = await f.refresher().ensureFresh()
+  const r = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r.freshness, [])
   assert.deepEqual(r.refreshed, [])
   assert.equal(f.pulls(), 0)
@@ -159,13 +168,13 @@ test('停用的来源不进入 freshness，也不拉取', async () => {
 test('拉取失败不抛错：照常返回，来源标 stale 与 lastStatus=error；随后受 minGap 约束', async () => {
   const f = setup({ fetchSnapshot: async () => { throw new Error('HTTP 503 Service Unavailable') } })
   const a = f.add()
-  const r = await f.refresher().ensureFresh()
+  const r = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r.refreshed, [a.id], '拉过的来源 id 仍在 refreshed 里')
   assert.equal(r.freshness[0].stale, true, '失败后仍标 stale')
   assert.equal(r.freshness[0].lastStatus, 'error')
   assert.equal(r.freshness[0].lastSuccessAt, null)
   assert.equal(f.record().lastError, 'HTTP 503 Service Unavailable', '失败原因写回来源记录（复用 sync 服务行为）')
-  const r2 = await f.refresher().ensureFresh()
+  const r2 = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r2.refreshed, [], '失败尝试同样进入最小间隔，不连打')
   assert.equal(f.pulls(), 1)
 })
@@ -174,7 +183,7 @@ test('总超时：拉取卡住时读不再等，照常返回；拉取随后在�
   const f = setup({ fetchSnapshot: async () => { await new Promise((resolve) => { const t = setTimeout(resolve, 300); t.unref?.() }); return snapshot() } })
   const a = f.add()
   const startedAt = Date.now()
-  const r = await f.refresher({ timeoutMs: 20 }).ensureFresh()
+  const r = await f.refresher({ timeoutMs: 20 }).ensureFresh({ wait: true })
   const elapsed = Date.now() - startedAt
   assert.ok(elapsed < 150, '在总超时附近返回，而不是等拉取完成（实际 ' + elapsed + 'ms）')
   assert.deepEqual(r.refreshed, [a.id])
@@ -189,11 +198,11 @@ test('环境变量生效：maxAge=1 分钟时 30 分钟前的数据算过期并�
   const a = f.add()
   await f.service.sync(a.id)
   f.advance(30 * MINUTE)
-  const r1 = await f.refresher().ensureFresh()
+  const r1 = await f.refresher().ensureFresh({ wait: true })
   assert.deepEqual(r1.refreshed, [], '默认 60 分钟阈值下 30 分钟是新鲜的')
   // maxAgeMs/minGapMs 显式传 undefined 时才让位给环境变量（?? 的语义）。
   const aggressive = f.refresher({ maxAgeMs: undefined, env: { DSH_WEALTH_REFRESH_MAX_AGE_MINUTES: '1' } })
-  const r2 = await aggressive.ensureFresh()
+  const r2 = await aggressive.ensureFresh({ wait: true })
   assert.deepEqual(r2.refreshed, [a.id], '环境变量把阈值压到 1 分钟后同一份数据过期')
   assert.equal(f.pulls(), 2)
 })
@@ -209,6 +218,61 @@ test('digest 后台模式（wait:false）：立即返回触发的来源 id，拉
   assert.equal(r.freshness[0].stale, true, '返回的是触发时的口径')
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(f.record().lastStatus, 'ok', '后台拉取照常落盘')
+})
+
+// ---------- 默认秒回 / 显式等 / 环境变量默认翻转 的单元口径 ----------
+
+const slowSnapshot = (ms) => async () => { await new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.() }); return snapshot() }
+
+test('默认（无 wait）秒回：慢拉取不阻塞，立即返回并列出触发来源、freshness 为拉取前口径', async () => {
+  const f = setup({ fetchSnapshot: slowSnapshot(300) })
+  const a = f.add()
+  f.patchRecord({ lastSuccessAt: null, lastStatus: 'never' }) // 从未成功 → 过期
+  const startedAt = Date.now()
+  const r = await f.refresher().ensureFresh() // 不带 wait → 默认秒回
+  const elapsed = Date.now() - startedAt
+  assert.ok(elapsed < 150, '默认秒回，不等慢拉取（实际 ' + elapsed + 'ms）')
+  assert.deepEqual(r.refreshed, [a.id], '触发来源在 refreshed 里')
+  assert.equal(r.freshness[0].stale, true, 'freshness 为拉取前口径（stale=true）')
+  await new Promise((resolve) => setTimeout(resolve, 400)) // 让后台拉取收尾
+  assert.equal(f.record().lastStatus, 'ok', '后台拉取随后落盘')
+  await f.service.dispose()
+})
+
+test('显式 wait:true 会等拉取完成，返回刷新后口径（stale 变 false）', async () => {
+  const f = setup({ fetchSnapshot: slowSnapshot(80) })
+  const a = f.add()
+  f.patchRecord({ lastSuccessAt: null, lastStatus: 'never' })
+  const r = await f.refresher().ensureFresh({ wait: true })
+  assert.deepEqual(r.refreshed, [a.id])
+  assert.equal(r.freshness[0].stale, false, '等待拉取完成后 stale=false')
+  assert.equal(f.record().lastStatus, 'ok')
+  await f.service.dispose()
+})
+
+test('DSH_WEALTH_REFRESH_WAIT_DEFAULT=1：不带 wait 也等（全局默认翻转）', async () => {
+  const f = setup({ fetchSnapshot: slowSnapshot(80) })
+  const a = f.add()
+  f.patchRecord({ lastSuccessAt: null, lastStatus: 'never' })
+  const r = await f.refresher({ env: { DSH_WEALTH_REFRESH_WAIT_DEFAULT: '1' } }).ensureFresh()
+  assert.deepEqual(r.refreshed, [a.id])
+  assert.equal(r.freshness[0].stale, false, '默认翻转为等，返回刷新后口径')
+  assert.equal(f.record().lastStatus, 'ok')
+  await f.service.dispose()
+})
+
+test('显式 wait:false 覆盖 DSH_WEALTH_REFRESH_WAIT_DEFAULT=1（请求优先于全局默认）', async () => {
+  const f = setup({ fetchSnapshot: slowSnapshot(300) })
+  const a = f.add()
+  f.patchRecord({ lastSuccessAt: null, lastStatus: 'never' })
+  const startedAt = Date.now()
+  const r = await f.refresher({ env: { DSH_WEALTH_REFRESH_WAIT_DEFAULT: '1' } }).ensureFresh({ wait: false })
+  assert.ok(Date.now() - startedAt < 150, '显式 wait:false 仍秒回（覆盖全局默认）')
+  assert.deepEqual(r.refreshed, [a.id])
+  assert.equal(r.freshness[0].stale, true)
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  assert.equal(f.record().lastStatus, 'ok')
+  await f.service.dispose()
 })
 
 // ---------- 集成：真实服务（HTTP 读入口 + MCP 工具清单） ----------
@@ -238,6 +302,16 @@ async function call(path, { method = 'GET', token, body } = {}) {
   if (body !== undefined) headers['content-type'] = 'application/json'
   const response = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
   return { status: response.status, data: await response.json().catch(() => null) }
+}
+
+// 轮询等待异步条件成立（例如后台拉取落盘）；超时返回 false，交给断言报错。
+async function waitFor(predicate, { timeoutMs = 3000, intervalMs = 40 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try { if (await predicate()) return true } catch { /* 文件可能正在重写，重试 */ }
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+  return false
 }
 
 // 直改 sources.json 模拟「数据变旧 / 上次尝试 / 限流」：服务每次都重新读文件，立即生效。
@@ -290,44 +364,79 @@ test('api/state：新鲜时不拉，返回 freshness/refreshed 且 refreshed 为
   assert.equal(snapshotPulls, 1)
 })
 
-test('api/state：来源过期时先拉一次再读，refreshed 列出来源 id', async () => {
+test('api/state?fresh=1：来源过期时等待拉取完成再读，stale 变 false', async () => {
   ageSource({ ageMinutes: 61 })
-  const state = await call('/portfolio/api/state', { token: service.token })
+  const state = await call('/portfolio/api/state?fresh=1', { token: service.token })
   assert.equal(state.status, 200)
   assert.equal(snapshotPulls, 2, '读前刷新拉了一次')
   assert.deepEqual(state.data.refreshed, [state.data.freshness[0].id])
-  assert.equal(state.data.freshness[0].stale, false, '刷新成功后不再过期')
+  assert.equal(state.data.freshness[0].stale, false, '显式等刷新完成后不再过期')
 })
 
-test('api/state：刚尝试过（minGap 内）的过期来源不重复拉', async () => {
-  ageSource({ ageMinutes: 61, attemptMinutes: 0.1 }) // 上次尝试就在刚才（那次读前刷新）
-  const state = await call('/portfolio/api/state', { token: service.token })
-  assert.equal(snapshotPulls, 2, 'minGap 内不重复拉')
+test('api/summary?fresh=1 与 api/analysis?fresh=1 同样显式等刷新完成；?wait=1 与 ?fresh=1 等价', async () => {
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const s = await call('/portfolio/api/summary?fresh=1', { token: service.token })
+  assert.equal(s.status, 200)
+  assert.equal(s.data.freshness[0].stale, false, 'summary 等刷新后 stale=false')
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const a = await call('/portfolio/api/analysis?fresh=1', { token: service.token })
+  assert.equal(a.status, 200)
+  assert.equal(a.data.freshness[0].stale, false, 'analysis 等刷新后 stale=false')
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const w = await call('/portfolio/api/state?wait=1', { token: service.token })
+  assert.equal(w.data.freshness[0].stale, false, '?wait=1 与 ?fresh=1 等价')
+})
+
+test('api/state：默认秒回（不带 fresh）——过期来源后台触发拉取，立即返回、refreshed 列出触发来源、stale 仍 true', async () => {
+  // 摆旧：距今 61 分钟 > maxAge、且上次尝试在 10 分钟前（过了 minGap）→ 会真的在后台触发一次拉取。
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const before = snapshotPulls
+  const startedAt = Date.now()
+  const state = await call('/portfolio/api/state', { token: service.token }) // 不带 fresh
+  const elapsed = Date.now() - startedAt
+  assert.equal(state.status, 200)
+  assert.ok(elapsed < 1000, '默认秒回，不等 20s 拉取（实际 ' + elapsed + 'ms）')
+  assert.equal(state.data.refreshed.length, 1, 'refreshed 列出后台触发拉取的来源')
+  assert.equal(state.data.freshness[0].stale, true, '返回的是拉取前口径（stale 仍为 true）')
+  // 后台拉取最终落盘：轮询 sources.json 直到 lastSuccessAt 变为「刚刚 / ok」。
+  const ok = await waitFor(async () => {
+    const d = JSON.parse(readFileSync(join(dir, 'sources.json'), 'utf8'))
+    return d.sources[0].lastStatus === 'ok' && snapshotPulls > before
+  })
+  assert.ok(ok, '后台拉取随后落盘（lastStatus=ok）')
+})
+
+test('api/state?fresh=1：刚尝试过（minGap 内）的过期来源不重复拉', async () => {
+  ageSource({ ageMinutes: 61, attemptMinutes: 0.1 }) // 上次尝试就在刚才
+  const before = snapshotPulls
+  const state = await call('/portfolio/api/state?fresh=1', { token: service.token })
+  assert.equal(snapshotPulls, before, 'minGap 内不重复拉')
   assert.deepEqual(state.data.refreshed, [])
   assert.equal(state.data.freshness[0].stale, true, '数据仍旧过期，如实标注')
 })
 
-test('api/state：限流来源不提前拉', async () => {
+test('api/state?fresh=1：限流来源不提前拉', async () => {
   ageSource({ ageMinutes: 61, attemptMinutes: 10, lastError: '同步失败：HTTP 429 Too Many Requests' })
-  const state = await call('/portfolio/api/state', { token: service.token })
-  assert.equal(snapshotPulls, 2)
+  const before = snapshotPulls
+  const state = await call('/portfolio/api/state?fresh=1', { token: service.token })
+  assert.equal(snapshotPulls, before)
   assert.deepEqual(state.data.refreshed, [])
   assert.equal(state.data.freshness[0].stale, true)
 })
 
-test('api/state：拉取失败照常返回本地旧数据并标 stale', async () => {
+test('api/state?fresh=1：拉取失败照常返回本地旧数据并标 stale', async () => {
   // 基线：把来源摆成「新鲜」再读一次，不会触发拉取，拿到旧账本的 updatedAt。
   ageSource({ ageMinutes: 0.1, attemptMinutes: 0.1 })
-  const before = await call('/portfolio/api/state', { token: service.token })
+  const before = await call('/portfolio/api/state?fresh=1', { token: service.token })
   const ledgerBefore = before.data.ledger.updatedAt
-  assert.equal(snapshotPulls, 2)
+  const pullsBefore = snapshotPulls
   // 再把数据摆旧（间隔已过，会真的去拉），并让快照服务返回 500。
   ageSource({ ageMinutes: 61, attemptMinutes: 10 })
   failSnapshots = true
   try {
-    const state = await call('/portfolio/api/state', { token: service.token })
+    const state = await call('/portfolio/api/state?fresh=1', { token: service.token })
     assert.equal(state.status, 200, '读前刷新失败不影响响应')
-    assert.equal(snapshotPulls, 3, '真的尝试了一次拉取')
+    assert.equal(snapshotPulls, pullsBefore + 1, '真的尝试了一次拉取')
     assert.equal(state.data.refreshed.length, 1, '尝试过的来源在 refreshed 里')
     assert.equal(state.data.freshness[0].stale, true, '失败后仍标 stale')
     assert.equal(state.data.freshness[0].lastStatus, 'error')
@@ -355,4 +464,36 @@ test('MCP state/summary/analysis 带 freshness/refreshed；digest 带 refreshed 
   assert.ok(Array.isArray(digest.refreshed), 'digest 带 refreshed（后台触发的来源 id）')
   assert.ok(digest.freshness && Array.isArray(digest.freshness.items), 'digest 自带 freshness 的既有结构不变')
   assert.ok(typeof digest.netWorth === 'number')
+})
+
+test('MCP：默认快速（state 不带 fresh 不等拉取，freshness 为拉取前口径）；state({fresh:true}) 等刷新完成；digest 始终不等待', async () => {
+  const client = mcp()
+  const sourceOk = async () => { const d = JSON.parse(readFileSync(join(dir, 'sources.json'), 'utf8')); return d.sources[0].lastStatus === 'ok' }
+
+  // 1) 默认：来源摆旧且过了最小间隔 → 后台触发拉取，但读入口立即返回拉取前口径。
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const before = snapshotPulls
+  const fast = await client.call('state') // 不带 fresh
+  assert.equal(fast.refreshed.length, 1, '默认触发后台拉取（refreshed 列出触发来源）')
+  assert.equal(fast.freshness[0].stale, true, '默认不等，返回拉取前口径（stale 仍为 true）')
+  assert.ok(await waitFor(async () => (snapshotPulls > before) && await sourceOk()), '后台拉取随后落盘')
+
+  // 2) 显式 fresh:true → 等拉取完成，返回刷新后口径。
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const waited = await client.call('state', { fresh: true })
+  assert.equal(waited.refreshed.length, 1)
+  assert.equal(waited.freshness[0].stale, false, 'fresh:true 等刷新完成后 stale=false')
+
+  // summary / analysis 同样支持 fresh:true
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const sum = await client.call('summary', { fresh: true })
+  assert.equal(sum.freshness[0].stale, false, 'summary fresh:true 等刷新完成')
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const ana = await client.call('analysis', { accounts: [], fresh: true })
+  assert.equal(ana.freshness[0].stale, false, 'analysis fresh:true 等刷新完成')
+
+  // 3) digest 始终后台、不等待：即便来源过期也只是触发，refreshed 为数组。
+  ageSource({ ageMinutes: 61, attemptMinutes: 10 })
+  const digest = await client.call('digest', { days: 7 })
+  assert.ok(Array.isArray(digest.refreshed), 'digest 始终不等待，只追加 refreshed')
 })
