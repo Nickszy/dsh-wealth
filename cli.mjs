@@ -25,6 +25,8 @@ import { withLedgerLock } from './ledger-lock.mjs'
 import { probeService, forwardOp, forwardSyncAll, servicePort } from './core-client.mjs'
 import { runSyncRound } from './auto-sync.mjs'
 import { createUserStore } from './users.mjs'
+import { createGrant, revokeGrant, listGrantsForOwner, isActive } from './grants.mjs'
+import { readAudit } from './audit.mjs'
 
 function out(obj, code = 0) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n')
@@ -56,6 +58,10 @@ function help() {
       'node cli.mjs users list                     # 本机本地用户（多用户，口令账号）',
       'node cli.mjs users add <name> --password=... # 新建本地用户（不给 --password 则读 DSH_NEW_USER_PASSWORD 或随机生成并打印一次）',
       'node cli.mjs users passwd <name> --password=...# 修改本地用户口令（同上取口令规则）',
+      'node cli.mjs grants list [--as=<user>]       # 我授出的授权（含 active 标记）',
+      'node cli.mjs grants add --account=ACC_x --to=<user> [--from=] [--to-date=] [--readonly=false] [--expires=ISO] [--as=<user>]',
+      'node cli.mjs grants revoke <grantId> [--as=<user>]  # 撤销授权（幂等，立即失效）',
+      'node cli.mjs audit [--as=<user>] [--account=] [--limit=] [--offset=]  # 查我的账户被谁访问（审计）',
       'node cli.mjs <op> key=value key=value ...   # run one operation',
       'node cli.mjs \'{"op":"...",...}\'             # or pass one JSON object',
       '',
@@ -397,6 +403,58 @@ else if (arg[0] === 'state') {
     } catch (error) { out({ ok: false, error: { code: 'bad-request', message: String(error?.message || error) } }, 1) }
   } else {
     out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs users list|add <name>|passwd <name> [--password=...]' } }, 2)
+  }
+} else if (arg[0] === 'grants') {
+  // 授权管理（事项 46）：以「某用户身份」建/撤/列授权。使用 --as=<username> 指定操作者（默认 owner）。
+  // CLI 直接写 grants.json（服务在跑也安全：grants 用独立文件锁，不与账本竞争）。
+  const sub = arg[1]
+  const flagOf = (name) => { const f = arg.find((a) => a.startsWith('--' + name + '=')); return f ? f.slice(name.length + 3) : undefined }
+  const userStore = createUserStore(DATA_DIR)
+  try { userStore.ensureDefaultOwner() } catch { /* 只读磁盘 */ }
+  const asName = flagOf('as') || 'owner'
+  const actor = userStore.findByUsername(asName) || (asName === 'owner' ? { id: 'owner', username: 'owner' } : null)
+  const listAccounts = () => { try { return load(DATA_DIR).accounts || [] } catch { return [] } }
+  if (!actor) { out({ ok: false, error: { code: 'not-found', message: '用户不存在: ' + asName } }, 1) }
+  else if (sub === 'list') {
+    out({ ok: true, grants: listGrantsForOwner(DATA_DIR, actor.id).map((g) => ({ ...g, active: isActive(g) })) })
+  } else if (sub === 'add') {
+    // grants add --account=ACC_x --to=<username|id> [--from=YYYY-MM-DD] [--to-date=YYYY-MM-DD] [--readonly=false] [--expires=ISO]
+    const accountId = flagOf('account')
+    const to = flagOf('to')
+    if (!accountId || !to) { out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs grants add --account=ACC_x --to=<username|id> [--from=] [--to-date=] [--readonly=false] [--expires=ISO] [--as=owner]' } }, 2); process.exit() }
+    // 只能授权自己名下账户
+    if (!listAccounts().some((a) => a.id === accountId)) { out({ ok: false, error: { code: 'bad-request', message: '只能授权自己名下的账户: ' + accountId } }, 1); process.exit() }
+    const grantee = userStore.findByUsername(to) || userStore.findById(to)
+    if (!grantee) { out({ ok: false, error: { code: 'not-found', message: '被授权用户不存在: ' + to } }, 1); process.exit() }
+    try {
+      const grant = await createGrant(DATA_DIR, { ownerId: actor.id, granteeId: grantee.id, accountId, from: flagOf('from'), to: flagOf('to-date'), readOnly: flagOf('readonly') === undefined ? true : flagOf('readonly') !== 'false', expiresAt: flagOf('expires'), note: flagOf('note') })
+      out({ ok: true, grant })
+    } catch (error) { out({ ok: false, error: { code: error?.code || 'bad-request', message: String(error?.message || error) } }, 1) }
+  } else if (sub === 'revoke') {
+    const id = arg[2] && !arg[2].startsWith('--') ? arg[2] : flagOf('id')
+    if (!id) { out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs grants revoke <grantId> [--as=owner]' } }, 2); process.exit() }
+    try {
+      const grant = await revokeGrant(DATA_DIR, id, actor.id)
+      if (!grant) { out({ ok: false, error: { code: 'not-found', message: '授权不存在: ' + id } }, 1); process.exit() }
+      out({ ok: true, grant })
+    } catch (error) { out({ ok: false, error: { code: error?.code || 'bad-request', message: String(error?.message || error) } }, 1) }
+  } else {
+    out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs grants list|add|revoke ...' } }, 2)
+  }
+} else if (arg[0] === 'audit') {
+  // 审计（事项 46）：查「我的账户被谁访问过」。默认以 owner 身份；--as=<username> 切换。
+  const flagOf = (name) => { const f = arg.find((a) => a.startsWith('--' + name + '=')); return f ? f.slice(name.length + 3) : undefined }
+  const userStore = createUserStore(DATA_DIR)
+  try { userStore.ensureDefaultOwner() } catch { /* 只读磁盘 */ }
+  const asName = flagOf('as') || 'owner'
+  const actor = userStore.findByUsername(asName) || (asName === 'owner' ? { id: 'owner' } : null)
+  if (!actor) { out({ ok: false, error: { code: 'not-found', message: '用户不存在: ' + asName } }, 1) }
+  else {
+    const limit = Math.min(500, Math.max(1, Number(flagOf('limit')) || 50))
+    const offset = Math.max(0, Number(flagOf('offset')) || 0)
+    const accountId = flagOf('account')
+    const result = readAudit(DATA_DIR, { ownerId: actor.id, accountId, limit, offset })
+    out({ ok: true, total: result.total, entries: result.entries, limit, offset })
   }
 } else {
   let req
