@@ -344,7 +344,7 @@ test('MCP tools/list 仍只有四个只读工具', async () => {
 test('MCP state/summary/analysis 带 freshness/refreshed；digest 带 refreshed 且 freshness 字段语义不变', async () => {
   const client = mcp()
   const state = await client.call('state')
-  assert.deepEqual(Object.keys(state).sort(), ['analysis', 'freshness', 'ledger', 'refreshed', 'summary', 'version'])
+  assert.deepEqual(Object.keys(state).sort(), ['accountsBrief', 'freshness', 'holdings', 'metrics', 'refreshed', 'summary', 'version'])
   assert.equal(state.freshness.length, 1)
   assert.ok(Array.isArray(state.refreshed))
   const summary = await client.call('summary')

@@ -9,10 +9,17 @@
 // summary / analysis / digest. Since refresh-on-read, each read first refreshes stale
 // sources through the same hook as the HTTP routes (router.refresh) and the responses
 // gain freshness/refreshed alongside the unchanged ledger/summary/analysis fields.
+//
+// state is compact by default: it returns only a normalized summary (holdings, account
+// briefs, metrics) — never historyEvents / trades / instruments, which are the bulk of a
+// real ledger (multi-MB). Full detail is opt-in via full:true (byte-for-byte the old
+// shape) or include:['trades'|'history'|'instruments']; accounts:[ids] narrows the scope.
+// The HTTP /portfolio/api/state keeps returning the full ledger unchanged (the UI needs it).
 import { readFileSync } from 'node:fs'
 import { load, summarize } from './store.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
 import { buildDigest } from './digest.mjs'
+import { valuationPrice } from './quotes.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -21,7 +28,19 @@ const VERSION = (() => {
 const DEFAULT_PROTOCOL = '2025-06-18'
 
 const TOOLS = [
-  { name: 'state', description: '完整账本 + 汇总 + 分析（与 /portfolio/api/state 的 ledger/summary/analysis 字段一致，只读）', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  {
+    name: 'state',
+    description: '账本紧凑摘要（默认）：summary + holdings（归一化持仓）+ accountsBrief + metrics（总资产/成本/浮动盈亏/近7天变化/配置占比），不含流水与标的明细，体积极小。可选参数：full:true 返回与 /portfolio/api/state 一致的完整 ledger（旧行为）；accounts:[id] 限定账户范围；include:[\'trades\'|\'history\'|\'instruments\'] 在紧凑模式下附带指定明细（默认都不带）。只读。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        full: { type: 'boolean', description: 'true=返回完整账本（与旧版一致）；默认 false=紧凑摘要' },
+        accounts: { type: 'array', items: { type: 'string' }, description: '仅包含这些账户 id 的数据' },
+        include: { type: 'array', items: { type: 'string', enum: ['trades', 'history', 'instruments'] }, description: '紧凑模式下附带指定明细；默认都不带' },
+      },
+      additionalProperties: false,
+    },
+  },
   { name: 'summary', description: '按基准币种计价的持仓/资产汇总（与 api/state 的 summary 一致，只读）', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: 'analysis', description: '组合分析（TWR/XIRR/回撤/资金流等）；accounts 可限定账户范围（与 api/analysis 一致，只读）', inputSchema: { type: 'object', properties: { accounts: { type: 'array', items: { type: 'string' } } }, additionalProperties: false } },
   { name: 'digest', description: '每日摘要：净资产、近期账单、数据提醒；days 1-30 默认 7（与 api/digest 一致，只读）', inputSchema: { type: 'object', properties: { days: { type: 'integer' } }, additionalProperties: false } },
@@ -46,11 +65,142 @@ async function readRefresh(router, wait) {
   try { return (await router?.refresh?.ensureFresh?.({ wait })) || NO_REFRESH } catch { return NO_REFRESH }
 }
 
+const round2 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Number(n.toFixed(2)) : null)
+
+// 归一化持仓：把 holdings + instruments 压成一行可读的持仓，价格口径与账本估值一致
+// （valuationPrice：手填 > 行情 > 券商快照 > 平均成本）。币种、原币市值与基准币市值都带上，
+// 让 agent 不必再拉 instruments / 自己算汇率。纯函数、只读。
+function buildHoldings(db, { accounts = [], includeInstruments = false } = {}) {
+  const base = db.baseCurrency || 'CNY'
+  const fx = { ...db.fx, [base]: 1 }
+  const scope = new Set(accounts)
+  const inScope = (accountId) => !scope.size || scope.has(accountId)
+  const instruments = new Map((db.instruments || []).map((i) => [i.id, i]))
+  const accountsById = new Map((db.accounts || []).map((a) => [a.id, a]))
+  return (db.holdings || [])
+    .filter((h) => inScope(String(h.accountId)))
+    .map((h) => {
+      const ins = instruments.get(h.instrumentId) || null
+      const cur = h.currency || ins?.currency || base
+      const rate = typeof fx[cur] === 'number' && Number.isFinite(fx[cur]) ? fx[cur] : null
+      const price = valuationPrice(h) ?? null
+      const hasCost = h.avgCost != null
+      const value = price != null ? h.qty * price : null
+      const cost = hasCost ? h.qty * h.avgCost : null
+      const pnl = value != null && cost != null ? value - cost : null
+      const priceSource = h.manualPrice != null ? 'manual' : h.quotePrice != null ? 'quote' : h.sourcePrice != null ? 'source' : hasCost ? 'avgCost' : null
+      const row = {
+        accountId: h.accountId, accountName: accountsById.get(h.accountId)?.name || null,
+        instrumentId: h.instrumentId, symbol: ins?.symbol ?? null, name: ins?.name ?? null,
+        market: ins?.market ?? null, assetClass: ins?.assetClass ?? null, currency: cur,
+        qty: h.qty, avgCost: hasCost ? h.avgCost : null, price, priceSource,
+        value: round2(value), cost: round2(cost), pnl: round2(pnl),
+        valueBase: value != null && rate != null ? round2(value * rate) : null,
+        pnlBase: pnl != null && rate != null ? round2(pnl * rate) : null,
+      }
+      if (includeInstruments && ins) row.instrument = ins // 显式要求时才带整条标的信息
+      return row
+    })
+}
+
+// 账户简报：id/name/type/币种/是否合并 + 该账户的基准币市值/成本/盈亏，够 agent 定位账户即可。
+function buildAccountsBrief(db) {
+  const base = db.baseCurrency || 'CNY'
+  const fx = { ...db.fx, [base]: 1 }
+  const instruments = new Map((db.instruments || []).map((i) => [i.id, i]))
+  const valueByAccount = new Map()
+  for (const h of db.holdings || []) {
+    const ins = instruments.get(h.instrumentId)
+    const cur = h.currency || ins?.currency || base
+    const rate = typeof fx[cur] === 'number' && Number.isFinite(fx[cur]) ? fx[cur] : null
+    const price = valuationPrice(h)
+    const agg = valueByAccount.get(h.accountId) || { valueBase: 0, costBase: 0, pnlBase: 0, holdings: 0 }
+    if (price != null && rate != null) {
+      const v = h.qty * price * rate
+      agg.valueBase += v; agg.holdings++
+      if (h.avgCost != null) { const c = h.qty * h.avgCost * rate; agg.costBase += c; agg.pnlBase += v - c }
+    }
+    valueByAccount.set(h.accountId, agg)
+  }
+  return (db.accounts || []).map((a) => {
+    const agg = valueByAccount.get(a.id) || { valueBase: 0, costBase: 0, pnlBase: 0, holdings: 0 }
+    return {
+      id: a.id, name: a.name, type: a.type || null, currency: a.currency || base,
+      includeInAggregate: a.includeInAggregate !== false, archived: !!a.archived,
+      holdings: agg.holdings, valueBase: round2(agg.valueBase), costBase: round2(agg.costBase), pnlBase: round2(agg.pnlBase),
+    }
+  })
+}
+
+// 简单指标：总资产/持仓成本/浮动盈亏/近 7 天变化/配置占比（按资产类、按账户）。
+// 近 7 天变化取 snapshots 里最近一条 <= 7 天前的快照做差；样本不足则为 null 并说明。
+function buildMetrics(db, summary, accountsBrief) {
+  const base = db.baseCurrency || 'CNY'
+  const snapshots = (summary.history || []).filter((s) => (s.baseCurrency || base) === base && Number.isFinite(s.totalValueBase))
+  const latest = snapshots.at(-1) || null
+  let change7d = null, change7dPct = null, change7dFrom = null
+  if (latest && latest.date) {
+    const latestMs = Date.parse(String(latest.date) + 'T00:00:00Z')
+    let ref = null
+    for (const s of snapshots) {
+      const ms = Date.parse(String(s.date) + 'T00:00:00Z')
+      if (Number.isFinite(ms) && latestMs - ms >= 7 * 86400000) ref = s // 最近一条至少 7 天前的
+    }
+    if (ref) {
+      change7d = round2(latest.totalValueBase - ref.totalValueBase)
+      change7dPct = ref.totalValueBase > 0 ? round2(((latest.totalValueBase - ref.totalValueBase) / ref.totalValueBase) * 100) : null
+      change7dFrom = ref.date
+    }
+  }
+  const total = summary.totalValueBase || 0
+  const share = (arr) => (arr || []).map((x) => ({ key: x.assetClass ?? x.accountId ?? x.name, label: x.accountId ? (accountsBrief.find((a) => a.id === x.accountId)?.name || x.accountId) : (x.assetClass || x.name), valueBase: x.valueBase, weight: x.weight }))
+  return {
+    baseCurrency: base,
+    totalValueBase: summary.totalValueBase, totalCostBase: summary.totalCostBase, totalPnlBase: summary.totalPnlBase,
+    pnlPct: summary.totalCostBase ? round2((summary.totalPnlBase / summary.totalCostBase) * 100) : null,
+    holdingsWithoutCost: summary.holdingsWithoutCost || 0, excludedCount: summary.excludedCount || 0,
+    change7d, change7dPct, change7dFrom, change7dSampleN: change7dFrom ? 2 : 0,
+    allocation: {
+      byAssetClass: share(summary.assetClasses),
+      byAccount: share(summary.accounts),
+      byCurrency: share(summary.currencies),
+    },
+    totalWeightNote: total ? null : '总市值为 0，占比为空',
+  }
+}
+
+// 紧凑 state 主体：只含 summary/holdings/accountsBrief/metrics + 可选明细；默认无 history/trades/instruments。
+// summary.history 只保留净值趋势（日期+总额/成本/盈亏），去掉每条快照里的逐账户明细——那是历史明细的大头，
+// 完整历史仍在专门的 summary 工具里（保持原样）。
+// （导出仅为单测边界：空账本 / 大账本，不新增任何 MCP 工具。）
+export function buildCompactState(db, { accounts = [], include = [] } = {}) {
+  const fullSummary = summarize(db)
+  const accountsBrief = buildAccountsBrief(db)
+  const includeInstruments = include.includes('instruments')
+  const historySeries = (fullSummary.history || []).map((s) => ({ date: s.date, baseCurrency: s.baseCurrency, totalValueBase: s.totalValueBase, totalCostBase: s.totalCostBase, totalPnlBase: s.totalPnlBase, excludedCount: s.excludedCount ?? 0 }))
+  const out = {
+    version: VERSION,
+    summary: { ...fullSummary, history: historySeries },
+    holdings: buildHoldings(db, { accounts, includeInstruments }),
+    accountsBrief,
+    metrics: buildMetrics(db, fullSummary, accountsBrief),
+  }
+  if (include.includes('history')) out.historyEvents = (db.historyEvents || []).filter((e) => !accounts.length || accounts.includes(String(e.accountId)))
+  if (include.includes('trades')) out.trades = (db.trades || []).filter((t) => !accounts.length || accounts.includes(String(t.accountId)))
+  if (include.includes('instruments')) out.instruments = db.instruments || []
+  return out
+}
+
 async function runTool(router, name, args = {}) {
   if (name === 'state') {
     const r = await readRefresh(router, true)
-    const db = load()
-    return { version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), freshness: r.freshness, refreshed: r.refreshed }
+    const accounts = Array.isArray(args.accounts) ? args.accounts.map((s) => String(s).trim()).filter(Boolean) : []
+    const include = Array.isArray(args.include) ? args.include.map((s) => String(s).trim().toLowerCase()).filter((s) => ['trades', 'history', 'instruments'].includes(s)) : []
+    const db = accounts.length ? scopeLedger(load(), accounts) : load()
+    // full:true → 与旧版完全一致的完整账本（向后兼容）。
+    if (args.full === true) return { version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), freshness: r.freshness, refreshed: r.refreshed }
+    // 默认紧凑：summary/holdings/accountsBrief/metrics（+ 可选明细），绝不含整本账本。
+    return { ...buildCompactState(db, { accounts, include }), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'summary') {
     const r = await readRefresh(router, true)
