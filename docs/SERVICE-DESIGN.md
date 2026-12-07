@@ -10,11 +10,19 @@ dsh-wealth serve（唯一常驻写入方）
  ├─ /portfolio/api/*   与插件完全相同的路由（core-routes.mjs，宿主与服务共用一份代码）
  ├─ 定时同步            原 index.js 的 ctx.effect 计时器搬进服务（auto-sync.mjs）
  ├─ GET /              最小只读状态页（版本/运行时长/账本更新时间/来源同步状态，无金额无持仓）
+ ├─ GET /app           完整界面（同一份 client.js 的单页应用入口，见下）
  ├─ GET /api/health    存活探测（仅返回版本与运行时长）
- └─ POST/GET /portfolio/api/*、/mcp   数据端点，需 Bearer 令牌
+ └─ POST/GET /portfolio/api/*、/mcp   数据端点，需 Bearer 令牌或（浏览器）会话 Cookie
        ↑                ↑
   cli.mjs（写转发）   插件 index.js（服务在=代理；服务不在=进程内回落）
 ```
+
+## 独立界面（`web-app.mjs`，`GET /app`）
+
+- **一份界面代码**：`GET /app/client.js` 返回的仍是仓库里唯一的 `client.js`；插件照旧用同一份。服务端只做一处外科式替换——在 factory 末尾锚点注入 `window.__WealthApp = PortfolioPage`，让启动器能直接挂载页面组件，插件路径不受影响。
+- **React 加载**：用仓库已 vendored 的 UMD（`brand/vendor/react.js` + `react-dom.js`，约 143 KB），由 `GET /app/vendor/*` 原样提供并缓存；HTML 外壳里给一个极简 `window.__ModuleLoader__ = { load }` shim（不是宿主加载器），把 `client.js` 的 factory 以全局 `React` 跑起来，再 `ReactDOM.createRoot(...).render(...)`。无新依赖、无构建步骤。
+- **令牌获取**：页面 `POST /app/session` 把用户粘贴一次的 `service.token`（放在请求体）换成 **httpOnly + SameSite=Strict** 的短时会话 Cookie（`wealth_session`，进程内存，默认 7 天，重启失效）；令牌不进 URL、不进日志、不落浏览器存储。之后浏览器凭 Cookie 走 `/portfolio/api/*`；`Authorization: Bearer` 路径对 CLI 等照旧可用。
+- **同步归服务**：界面不自带定时器，只读写账户数据；同步仍是 `auto-sync` 的职责。`/app`、`/app/client.js`、`/app/vendor/*` 与 `POST /app/session` 免 Bearer（同状态页口径，仅回环），但真正的账本数据仍要会话 Cookie 或 Bearer。
 
 - 服务 = `dsh-wealth serve`（`node cli.mjs serve`），一个 Node 进程，监听 **127.0.0.1:5962**（`--port` 或 `DSH_WEALTH_PORT` 覆盖）。
 - 路由处理抽到 `core-routes.mjs`，插件与服务调用同一份，不复制两份。登录流程（futu/qieman/ths/tiger/westock 的 OAuth 回调临时端口）随路由在哪个进程处理就开在哪个进程，服务常驻后回调窗口不再依赖插件页面开着。
@@ -70,4 +78,4 @@ dsh-wealth serve（唯一常驻写入方）
 
 ## 测试口径
 
-服务启停、令牌校验（401）、路由经 HTTP 可用、跨进程并发写不丢账（真实子进程竞争同一锁）、`sync` 一轮退出码、状态页与 health；插件代理（服务在→请求落到服务、插件本地不写；服务不在→进程内加锁；端口被占→拒绝写；定时器服务在则让位）。全部使用临时目录账本，不连真实券商。
+服务启停、令牌校验（401）、路由经 HTTP 可用、跨进程并发写不丢账（真实子进程竞争同一锁）、`sync` 一轮退出码、状态页与 health；独立界面（`/app` 返回外壳、`/app/client.js` 是被外科式导出的同一份、`/app/vendor/*` 可公开取、未鉴权 401、令牌换 httpOnly 会话 Cookie 后凭 Cookie 读 state 并手工记账、响应不含令牌、用全局 React 跑 factory 渲染出界面外壳）；插件代理（服务在→请求落到服务、插件本地不写；服务不在→进程内加锁；端口被占→拒绝写；定时器服务在则让位）。全部使用临时目录账本，不连真实券商。
