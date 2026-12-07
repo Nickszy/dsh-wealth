@@ -130,7 +130,7 @@ export function createHistoryService(options = {}) {
     const prepared=prepareHistory(db,{...input,provider},parsed)
     Object.assign(coverage,{observedFrom:prepared.summary.observedFrom,observedTo:prepared.summary.observedTo})
     const token=randomUUID(),revision=revisionOf(db)
-    const result={token,revision,...prepared,coverage,sheets:parsed.sheets || [],selectedSheet:parsed.selectedSheet || null,ignoredSheets:parsed.ignoredSheets || []}
+    const result={token,revision,...prepared,coverage,sheets:parsed.sheets || [],selectedSheet:parsed.selectedSheet || null,ignoredSheets:parsed.ignoredSheets || [],statement:parsed.statement || null}
     prune()
     while(drafts.size>=5) drafts.delete(drafts.keys().next().value)
     drafts.set(token,{createdAt:now(),accountId:input.accountId,revision,result:structuredClone(result)})
@@ -150,7 +150,9 @@ export function createHistoryService(options = {}) {
     staged.historyEvents ||= [];staged.historyBatches ||= []
     staged.historyEvents.push(...records)
     const result={imported:records.length,duplicates:preview.summary.duplicate,outside:preview.summary.outside,batchId}
-    staged.historyBatches.push({id:batchId,accountId:draft.accountId,importedAt,...result,coverage:preview.coverage,byKind:preview.summary.byKind})
+    // 对账单元数据（账单期初/期末余额与持仓）随批次保存，供对账报告使用；绝不回放为持仓。
+    const statement=preview.statement || null
+    staged.historyBatches.push({id:batchId,accountId:draft.accountId,importedAt,...result,coverage:preview.coverage,byKind:preview.summary.byKind,...(statement ? {statement} : {})})
     // Single JSON write, archive-only: never invoke trade.add or position replay.
     writeLedger(staged)
     const response={ledger:staged,summary:summarize(staged),result}

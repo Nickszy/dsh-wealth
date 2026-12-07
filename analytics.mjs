@@ -9,6 +9,7 @@
 //   绝不填 0 或伪造（Beancount 的 assertion 思路）。
 // - 不重建历史净值：只用已保存的快照；快照不足时明说样本不足。
 import { summarize } from './store.mjs'
+import { reconcileSummary } from './reconcile.mjs'
 import { KIND_NAMES, FLOW_KINDS, cashSignOf, kindLabel } from './model.mjs'
 
 const round = (n, digits = 2) => (typeof n === 'number' && Number.isFinite(n) ? Number(n.toFixed(digits)) : null)
@@ -288,6 +289,9 @@ export function analyze(db, options = {}) {
   if (incompleteBatches.length) warnings.push(`${incompleteBatches.length} 个历史批次的覆盖不完整（如缺少银证转账）`)
 
   const twr = timeWeightedReturn(series, rows)
+  // 对账：来源官方总额/账单期末余额 vs 持仓求和 vs 流水累计；只做提示，不改账。
+  const reconciliation = reconcileSummary(db, { sources: options.sources || [] })
+  if (reconciliation.summary.mismatched) warnings.push(`${reconciliation.summary.mismatched} 个账户的官方总额/账单余额与持仓或流水对不上，可在分析页查看具体区间与可能原因`)
   // 账户进出已从收益里剔除：明确告诉用户哪几笔是资本流入，免得把新账户的
   // 整仓资产误读成一段行情——那正是「诊断是残的」的根源。
   if (twr.accountChanged) {
@@ -324,6 +328,7 @@ export function analyze(db, options = {}) {
       snapshotCount: series.length, unpricedHoldings: unpriced,
       excludedHoldings: summary.excludedCount, unknownCashFlows: flows.unknownCashRows,
       historyBatches: batches.length, incompleteBatches: incompleteBatches.length,
+      reconciliation,
       warnings,
     },
     catalog: {

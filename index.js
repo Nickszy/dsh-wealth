@@ -479,7 +479,7 @@ export function apply(ctx, config = {}) {
         if (path === 'api/digest') {
           if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
           const horizon = Math.min(30, Math.max(1, Number(url.searchParams.get('days')) || 7))
-          send(res, 200, { ok: true, ...buildDigest(load(), { horizonDays: horizon }) })
+          send(res, 200, { ok: true, ...buildDigest(load(), { horizonDays: horizon, sources: sync.list().sources }) })
           return
         }
         if (path === 'api/bills') {

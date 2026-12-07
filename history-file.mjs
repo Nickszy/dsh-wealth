@@ -1,10 +1,10 @@
 // Read-only history preview. No account lookup, file writes, network, or ledger mutation.
 // A chosen defaultCurrency labels the file's monetary unit; it never converts amounts.
 import { inflateRawSync } from 'node:zlib'
+import { MAX_ROWS, normalize, KIND_ALIASES, blank, textOf, issue, currencyOf, marketOf, numberOf, timeOf, dateOf, recordsOf, LB_SECTIONS, futuAnnualWorkbook, readFutuMonthlyPdf, longbridgeStatementFromText, longbridgeSectionsOf, parseLongbridgeSections, longbridgeStatementWorkbook } from './history-statement.mjs'
 import { posix } from 'node:path'
 
 const MAX_BYTES = 5 * 1024 * 1024
-const MAX_ROWS = 25000
 const MAX_ENTRIES = 512
 const MAX_ENTRY_BYTES = 16 * 1024 * 1024
 const MAX_INFLATED_BYTES = 32 * 1024 * 1024
@@ -25,71 +25,11 @@ const ALIASES = {
   externalId: ['成交编号', '成交号', '成交单号', '成交序号', '交易编号', '流水号', 'externalid', 'tradeid', 'executionid', 'executionnumber', 'dealid', 'transactionid'],
   note: ['备注', '说明', '摘要', 'note', 'notes', 'description', 'memo'],
 }
-const normalize = (value) => String(value ?? '').trim().toLowerCase().replace(/[\s_\-()（）]/g, '')
 const HEADERS = new Map(Object.entries(ALIASES).flatMap(([field, aliases]) => aliases.map((alias) => [normalize(alias), field])))
-const KIND_ALIASES = {
-  buy: ['buy', 'bought', '买入', '证券买入', '买'],
-  sell: ['sell', 'sold', '卖出', '证券卖出', '卖'],
-  deposit: ['deposit', 'cashdeposit', '银行转证券', '银行转入', '银证转入', '资金转入', '入金', '存入'],
-  withdrawal: ['withdrawal', 'withdraw', 'cashwithdrawal', '证券转银行', '银行转出', '银证转出', '资金转出', '出金', '取出'],
-  dividend: ['dividend', 'cashdividend', '除权除息', '红利入账', '红利入帐', '股息入账', '股息', '分红', '派息'],
-  tax: ['tax', 'dividendtax', 'withholdingtax', '股息个税征收', '股息红利税', '红利税', '代扣税'],
-  repo_open: ['repo_open', 'repoopen', '融券回购', '通用回购逆回购', '逆回购', '国债逆回购'],
-  repo_close: ['repo_close', 'repoclose', '融券购回', '通用回购逆回购购回', '逆回购到期', '逆回购购回'],
-  ipo: ['ipo', '新股入帐', '新股入账', '新股配售', '新股上市'],
-  security_out: ['security_out', 'securityout', '股份转出', '证券转出'],
-  security_in: ['security_in', 'securityin', '股份转入', '证券转入'],
-  other: ['other', '其他'],
-}
 const KINDS = new Map(Object.entries(KIND_ALIASES).flatMap(([kind, aliases]) => aliases.map((alias) => [normalize(alias), kind])))
-const blank = (value) => value === null || value === undefined || (typeof value === 'string' && !value.trim())
-const textOf = (value) => blank(value) ? '' : String(value).trim()
-const issue = (row, sheet, field, message) => ({ row, sheet, field, message })
 const emptyResult = (sheets = [], selectedSheet = null) => ({ rows: [], errors: [], warnings: [], sheets, selectedSheet, ignoredSheets: sheets.filter((sheet) => sheet !== selectedSheet) })
 const summarySheet = (name) => /^(?:持仓(?:数据|明细|汇总)?|已清仓|清仓(?:数据|明细|汇总)?|holdings?|positions?|closed(?:positions|holdings)?|summary)$/i.test(normalize(name))
 
-function currencyOf(value) {
-  const raw = textOf(value).toUpperCase()
-  return ({ 人民币: 'CNY', 人民币元: 'CNY', RMB: 'CNY', 港币: 'HKD', 港元: 'HKD', 美元: 'USD', 美金: 'USD', 'US$': 'USD', 'HK$': 'HKD' })[raw] || raw
-}
-function marketOf(value) {
-  const raw = textOf(value).toUpperCase()
-  return ({ 港股: 'HK', 香港: 'HK', HKEX: 'HK', SEHK: 'HK', 美股: 'US', 美国: 'US', NASDAQ: 'US', NYSE: 'US', ARCA: 'US', 沪深: 'CN', 'A股': 'CN', 沪股: 'CN', 深股: 'CN', SH: 'CN', SS: 'CN', SZ: 'CN', SSE: 'CN', SZSE: 'CN' })[raw] || raw || null
-}
-function numberOf(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  const raw = textOf(value)
-  // Decimal or correctly grouped thousands only; no coercion of blanks, hex or formulas.
-  if (!/^[+\-]?(?:\d+(?:\.\d*)?|\.\d+|\d{1,3}(?:,\d{3})+(?:\.\d*)?)$/.test(raw)) return null
-  const number = Number(raw.replaceAll(',', ''))
-  return Number.isFinite(number) ? number : null
-}
-function timeOf(value) {
-  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString().slice(11, 19) : null
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value < 0 || value >= 1) return null
-    const seconds = Math.round(value * 86400)
-    return seconds < 86400 ? [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, '0')).join(':') : null
-  }
-  const raw = textOf(value)
-  const match = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/.exec(raw) || /^(\d{2})(\d{2})(\d{2})$/.exec(raw)
-  if (!match || +match[1] > 23 || +match[2] > 59 || +(match[3] || 0) > 59) return null
-  return `${match[1].padStart(2, '0')}:${match[2]}:${match[3] || '00'}`
-}
-function dateOf(value, date1904 = false) {
-  if (value instanceof Date) return Number.isFinite(value.getTime()) ? { date: value.toISOString().slice(0, 10), time: value.getUTCHours() || value.getUTCMinutes() || value.getUTCSeconds() ? timeOf(value) : null } : null
-  if (typeof value === 'number' && value < 10000000) {
-    if (!Number.isFinite(value) || value < (date1904 ? 0 : 1) || value > 2958465 || (!date1904 && Math.floor(value) === 60)) return null
-    const days = Math.floor(value), base = date1904 ? Date.UTC(1904, 0, 1) : Date.UTC(1899, 11, days < 60 ? 31 : 30)
-    const date = new Date(base + days * 86400000)
-    return { date: date.toISOString().slice(0, 10), time: value % 1 ? timeOf(value % 1) : null }
-  }
-  const match = /^(\d{4})(?:[-/年](\d{1,2})[-/月](\d{1,2})(?:日)?|(\d{2})(\d{2}))(?:[ T](\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?:Z|[+\-]\d{2}:?\d{2})?)?$/.exec(textOf(value))
-  if (!match) return null
-  const date = `${match[1]}-${(match[2] || match[4]).padStart(2, '0')}-${(match[3] || match[5]).padStart(2, '0')}`
-  const parsed = new Date(`${date}T00:00:00Z`), time = match[6] ? timeOf(match[6]) : null
-  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date && (!match[6] || time) ? { date, time } : null
-}
 
 function delimiterOf(text) {
   let quoted = false, start = 0, fallback = ','
@@ -135,9 +75,6 @@ function parseDelimited(text, sheet, errors) {
   if (quoted) errors.push(issue(start, sheet, null, '引号未闭合 / unterminated quoted field'))
   if (cells.length || value !== '' || closed) flush()
   return records
-}
-function recordsOf(rows) {
-  return rows.map((record, index) => Array.isArray(record) ? { cells: record, row: index + 1 } : record)
 }
 function headerOf(records) {
   for (let i = 0; i < records.length; i++) {
@@ -362,8 +299,11 @@ function metadataOf(entries) {
 
 /**
  * async readHistoryFile({text?,fileBase64?,fileName?,sheet?,defaultCurrency?})
- * returns {rows,errors,warnings,sheets,selectedSheet,ignoredSheets}.
+ * returns {rows,errors,warnings,sheets,selectedSheet,ignoredSheets,statement?}.
  * CSV/TSV is UTF-8 (or BOM UTF-16); XLSX is read through read-excel-file/node.
+ * Broker official statements (富途年度账单 xlsx / 富途月結單 PDF / 长桥对账单
+ * JSON·CSV·XLSX) additionally carry a `statement` block (opening/closing
+ * balances and positions) for reconciliation; see HISTORY-DESIGN.md.
  * Exactly one input is required. File validation failures are returned as diagnostics.
  */
 export async function readHistoryFile({ text, fileBase64, fileName = '', sheet, defaultCurrency } = {}) {
@@ -374,16 +314,25 @@ export async function readHistoryFile({ text, fileBase64, fileName = '', sheet, 
     if (typeof fileName !== 'string') throw new Error('fileName 必须是字符串')
     if (sheet !== undefined && (typeof sheet !== 'string' || !sheet.trim())) throw new Error('sheet 必须是工作表名称')
     const extension = /\.([^.\\/]+)$/.exec(fileName)?.[1].toLowerCase()
-    if (extension && !['csv', 'tsv', 'txt', 'xlsx'].includes(extension)) throw new Error('仅支持 CSV、TSV、XLSX；不支持 XLS、宏或加密工作簿')
+    if (extension && !['csv', 'tsv', 'txt', 'xlsx', 'pdf', 'json'].includes(extension)) throw new Error('仅支持 CSV、TSV、XLSX、券商对账单 PDF/JSON；不支持 XLS、宏或加密工作簿')
     const bytes = hasBase64 ? decodeBase64(fileBase64) : null
     if (hasText && typeof text !== 'string') throw new Error('text 必须是 CSV/TSV 字符串')
     if (hasText && Buffer.byteLength(text, 'utf8') > MAX_BYTES) throw new Error('文件大小不能超过 5 MiB / decoded size limit')
     const isZip = bytes?.length >= 4 && bytes.readUInt32LE(0) === 0x04034b50
+    const isPdf = !!bytes && bytes.subarray(0, 5).toString('latin1') === '%PDF-'
+    if (extension === 'pdf' || (isPdf && extension !== 'xlsx')) {
+      if (extension && extension !== 'pdf') throw new Error('文件内容是 PDF，但扩展名不是 .pdf')
+      if (!bytes) throw new Error('PDF 必须以 fileBase64 提供')
+      return await readFutuMonthlyPdf(bytes, { defaultCurrency })
+    }
     if (extension === 'xlsx' || isZip) {
       if (!bytes || !isZip) throw new Error('XLSX 必须提供有效的 Base64 ZIP 工作簿')
       const entries = inspectZip(bytes), metadata = metadataOf(entries)
       const { readSheet } = await import('read-excel-file/node')
       const sheets = [...metadata.sheets.keys()]
+      const sectionSheets = sheets.filter((name) => LB_SECTIONS.has(String(name).trim().toLowerCase()))
+      if (sheets.includes('证券-交易流水')) return await futuAnnualWorkbook(bytes, metadata, readSheet, { defaultCurrency })
+      if (sectionSheets.length) return await longbridgeStatementWorkbook(bytes, sectionSheets, readSheet, { defaultCurrency })
       result = emptyResult(sheets)
       let selected = sheet
       if (!selected && sheets.includes('交易记录')) selected = '交易记录'
@@ -406,10 +355,17 @@ export async function readHistoryFile({ text, fileBase64, fileName = '', sheet, 
       return { ...parsed, sheets, selectedSheet: selected, ignoredSheets: sheets.filter((name) => name !== selected) }
     }
     if (bytes?.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from('d0cf11e0a1b11ae1', 'hex'))) throw new Error('不支持 XLS 或加密 Office 工作簿')
+    if (extension === 'json' || (!extension && !hasBase64)) {
+      const parsed = longbridgeStatementFromText(hasText ? text : decodeText(bytes), { defaultCurrency })
+      if (parsed) return parsed
+      if (extension === 'json') { result.errors.push(issue(0, 'JSON', null, '不是可识别的长桥对账单 JSON（缺少 stock_trades/corps/interests 等段）')); return result }
+    }
     const selected = sheet ?? 'CSV'
     result = emptyResult([selected], selected)
     const records = parseDelimited((hasText ? text : decodeText(bytes)).replace(/^\uFEFF/, ''), selected, result.errors)
     if (result.errors.length) return result
+    const sections = longbridgeSectionsOf(records)
+    if (sections) return parseLongbridgeSections(sections, { defaultCurrency })
     return parseHistoryRows(records, { sheet: selected, defaultCurrency })
   } catch (error) {
     result.rows = []
@@ -417,3 +373,4 @@ export async function readHistoryFile({ text, fileBase64, fileName = '', sheet, 
     return result
   }
 }
+
