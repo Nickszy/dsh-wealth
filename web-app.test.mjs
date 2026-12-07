@@ -180,10 +180,11 @@ test('用全局 React 跑 client.js factory 并渲染出与插件一致的界面
   inspect(tree, acc)
 
   assert.ok(acc.classes.includes('wealth-shell'), '应渲染出 .wealth-shell 外壳')
-  for (const label of ['资产账本', 'WEALTH LEDGER', '总览', '账户', '持仓', '流水', '分析', '设置']) {
+  // 三块一级区 + 数据子标签（Slate Ops Hub IA）；首屏落在仪表盘。
+  for (const label of ['dsh-wealth', '数据', '补录', '授权与设置', '仪表盘', '账户', '持仓', '流水', '分析']) {
     assert.ok(acc.text.includes(label), `界面应包含「${label}」`)
   }
-  assert.ok(acc.text.includes('正在整理资产全貌'), '首次加载态占位应存在')
+  assert.ok(acc.text.includes('正在整理数据中枢'), '首次加载态占位应存在')
 })
 
 test('withStandaloneExport 在锚点缺失时明确报错，不静默产出无法挂载的页面', () => {

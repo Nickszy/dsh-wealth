@@ -68,14 +68,30 @@ const performance = {
   metrics: { days: series.length, startValue, endValue, change: endValue - startValue, changePct: startValue ? Math.round(((endValue - startValue) / startValue) * 10000) / 100 : 0, maxDrawdown: null },
   warnings: [], klines: { fetched: 0, cached: series.length },
 }
+const brokerAccounts = db.accounts.filter((a) => a.type === 'broker' || a.type === 'fund')
+const accByName = (n) => db.accounts.find((a) => a.name === n) || brokerAccounts[0]
+// 演示用：虚构的券商连接与授权（全部虚构，用于展示「数据中枢」的授权矩阵 / 过期重授权 / 待补录）。
+const demoAuthorizations = [
+  { id: 'AUTH_ths', connector: 'ths', transport: 'native', label: '同花顺投资账本', config: {}, credentialsConfigured: true, lastError: null, accounts: [
+    { id: 'p-stock', name: '股票账本', currency: 'CNY', imported: true, accountId: accByName('同花顺股票').id },
+    { id: 'p-fund', name: '爱基金 · 基金账本', currency: 'CNY', imported: true, accountId: accByName('爱基金').id }] },
+  { id: 'AUTH_futu', connector: 'futu', transport: 'mcp', label: '富途 · 尾号 8821', config: {}, credentialsConfigured: true, lastError: '富途 MCP 授权已失效，请重新授权', requiresReauth: true, reauthDays: 2, accounts: [
+    { id: 'f-8821', name: '融资账户 · 尾号 0021', imported: true, accountId: accByName('富途港美股').id }] },
+  { id: 'AUTH_lb', connector: 'longbridge', transport: 'mcp', label: '长桥 · 主账户', config: {}, credentialsConfigured: true, lastError: null, accounts: [
+    { id: 'lb-main', name: '主账户', imported: true, accountId: accByName('长桥港股').id }] },
+  { id: 'AUTH_qieman', connector: 'qieman', transport: 'mcp', label: '且慢 · 四笔钱', config: {}, credentialsConfigured: true, lastError: null, accounts: [
+    { id: 'qm-main', name: '总账户', imported: true, accountId: accByName('且慢四笔钱').id }] },
+]
 const sources = {
   ok: true,
-  sources: db.accounts.filter((a) => a.type === 'broker' || a.type === 'fund').slice(0, 5).map((a, i) => ({
-    id: 'src-demo-' + i, accountId: a.id, connector: ['ths', 'futu', 'longbridge', 'qieman'][i % 4], transport: 'mcp',
-    name: a.name + ' · 演示连接', intervalMinutes: 1440, enabled: true, lastStatus: 'ok',
-    lastSuccessAt: at, lastAttemptAt: at,
-  })),
-  authorizations: [], connectors: [],
+  sources: [
+    { id: 'src-ths', accountId: accByName('同花顺股票').id, connector: 'ths', authId: 'AUTH_ths', transport: 'native', name: '同花顺 · 股票账本', intervalMinutes: 1440, enabled: true, lastStatus: 'ok', lastSuccessAt: at, lastAttemptAt: at },
+    { id: 'src-futu', accountId: accByName('富途港美股').id, connector: 'futu', authId: 'AUTH_futu', transport: 'mcp', name: '富途 · 港美股', intervalMinutes: 1440, enabled: true, lastStatus: 'error', lastSuccessAt: at, lastAttemptAt: at, needsReauth: true },
+    { id: 'src-lb', accountId: accByName('长桥港股').id, connector: 'longbridge', authId: 'AUTH_lb', transport: 'mcp', name: '长桥 · 港股', intervalMinutes: 1440, enabled: true, lastStatus: 'ok', lastSuccessAt: at, lastAttemptAt: at },
+    { id: 'src-fund', accountId: accByName('爱基金').id, connector: 'ths', authId: 'AUTH_ths', transport: 'native', name: '爱基金 · 基金账本', intervalMinutes: 1440, enabled: true, lastStatus: 'ok', lastSuccessAt: at, lastAttemptAt: at, freshness: { stale: true, reasonLabel: '净值过期', days: 36 } },
+    { id: 'src-qieman', accountId: accByName('且慢四笔钱').id, connector: 'qieman', authId: 'AUTH_qieman', transport: 'mcp', name: '且慢 · 四笔钱', intervalMinutes: 1440, enabled: true, lastStatus: 'ok', lastSuccessAt: at, lastAttemptAt: at },
+  ],
+  authorizations: demoAuthorizations, connectors: [],
 }
 // 设置页要读 state.dataSource.thsData / westock，保存 Key 后还要读响应里的 thsData。
 const dataSource = {
