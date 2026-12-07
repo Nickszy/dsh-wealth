@@ -11,6 +11,11 @@ import { valuationPrice } from './quotes.mjs'
 export const DATA_DIR = process.env.DSH_PORTFOLIO_DIR || join(homedir(), '.dsh', 'data', 'dsh-portfolio')
 export const DATA_FILE = join(DATA_DIR, 'ledger.json')
 
+// 多用户：账本文件按用户分目录存放。load/save 接受一个可选的 dir，默认仍是进程级的
+// DATA_DIR（插件、CLI、测试照旧），多用户服务按会话身份传入该用户的数据目录。
+// 只改文件路径、不改账本结构——store 的账本格式保持不变，只在账户上加两个字段。
+const ledgerFile = (dir) => join(dir, 'ledger.json')
+
 const EMPTY = () => ({
   version: 1,
   baseCurrency: 'CNY',
@@ -26,7 +31,7 @@ const EMPTY = () => ({
   updatedAt: null,
 })
 
-function ensureDir() { mkdirSync(DATA_DIR, { recursive: true }) }
+function ensureDir(dir = DATA_DIR) { mkdirSync(dir, { recursive: true }) }
 
 // Optional write guard, installed by ledger-lock.mjs while this process holds the
 // cross-process write lock. It runs right before the rename so a lock stolen from a
@@ -34,22 +39,24 @@ function ensureDir() { mkdirSync(DATA_DIR, { recursive: true }) }
 let _writeGuard = null
 export function setWriteGuard(fn) { _writeGuard = typeof fn === 'function' ? fn : null }
 
-export function load() {
-  ensureDir()
-  if (!existsSync(DATA_FILE)) return EMPTY()
+export function load(dir = DATA_DIR) {
+  const file = ledgerFile(dir)
+  ensureDir(dir)
+  if (!existsSync(file)) return EMPTY()
   try {
-    const db = JSON.parse(readFileSync(DATA_FILE, 'utf8'))
+    const db = JSON.parse(readFileSync(file, 'utf8'))
     // Never invent default rates for currencies absent from an existing ledger.
     return { ...EMPTY(), ...db, fx: db.fx || { [db.baseCurrency || 'CNY']: 1 }, snapshots: db.snapshots || [] }
   } catch (error) {
     // keep the broken file for inspection, start clean
-    try { copyFileSync(DATA_FILE, DATA_FILE + '.corrupt-' + Date.now()) } catch { /* ignore */ }
+    try { copyFileSync(file, file + '.corrupt-' + Date.now()) } catch { /* ignore */ }
     return EMPTY()
   }
 }
 
-export function save(db) {
-  ensureDir()
+export function save(db, dir = DATA_DIR) {
+  const file = ledgerFile(dir)
+  ensureDir(dir)
   db.updatedAt = new Date().toISOString()
   const summary = summarize(db)
   const snapshot = {
@@ -65,11 +72,11 @@ export function save(db) {
   const previous = db.snapshots.findIndex((s) => s.date === snapshot.date && s.baseCurrency === snapshot.baseCurrency)
   if (previous < 0) db.snapshots.push(snapshot)
   else db.snapshots[previous] = snapshot
-  const tmp = DATA_FILE + '.tmp'
+  const tmp = file + '.tmp'
   writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8')
   if (_writeGuard) _writeGuard(db)
-  try { if (existsSync(DATA_FILE)) copyFileSync(DATA_FILE, DATA_FILE + '.bak') } catch { /* ignore */ }
-  renameSync(tmp, DATA_FILE)
+  try { if (existsSync(file)) copyFileSync(file, file + '.bak') } catch { /* ignore */ }
+  renameSync(tmp, file)
   return db
 }
 
@@ -280,14 +287,19 @@ export function applyOp(db, op, payload = {}) {
     case 'account.upsert': {
       const p = payload.account || payload
       if (!p.name) throw new OpError('bad-request', '账户需要 name')
+      // 合并开关：是否并入合并计算（summarize/analyze/总览）。缺省 true——自己的账户
+      // 默认并入；别人授权来的账户由 46 在创建时显式置 false（授权是下一个事项）。
+      const includeInAggregate = p.includeInAggregate === undefined ? undefined : Boolean(p.includeInAggregate)
       let acc = p.id ? findAccount(db, p.id) : null
       if (acc) {
         acc.name = String(p.name)
         acc.type = String(p.type || acc.type || 'broker')
         acc.currency = normCurrency(p.currency, acc.currency)
         if (p.note !== undefined) acc.note = String(p.note)
+        if (includeInAggregate !== undefined) acc.includeInAggregate = includeInAggregate
+        else if (acc.includeInAggregate === undefined) acc.includeInAggregate = true
       } else {
-        acc = { id: uid('ACC'), name: String(p.name), type: String(p.type || 'broker'), currency: normCurrency(p.currency, 'CNY'), note: String(p.note || ''), archived: false, createdAt: nowISO() }
+        acc = { id: uid('ACC'), name: String(p.name), type: String(p.type || 'broker'), currency: normCurrency(p.currency, 'CNY'), note: String(p.note || ''), archived: false, includeInAggregate: includeInAggregate !== false, createdAt: nowISO() }
         db.accounts.push(acc)
       }
       return { account: acc }
@@ -823,7 +835,11 @@ export function summarize(db) {
   const base = db.baseCurrency || 'CNY'
   const fx = { ...db.fx, [base]: 1 }
   const aggregate = (metadata) => ({ ...metadata, valueBase: 0, costBase: 0, pnlBase: 0, holdings: 0, excludedHoldings: 0 })
-  const byAccount = new Map(db.accounts.map((a) => [a.id, aggregate({ ...a, accountId: a.id })]))
+  // 合并开关：includeInAggregate === false 的账户不并入合并计算（默认 true）。
+  // 该账户在 byAccount 里仍出现（供界面显示「未并入」），但它的持仓不计入总市值/
+  // 分类/币种合计，也不产生估值警告。授权账户（46）默认置 false。
+  const excludedAccountIds = new Set(db.accounts.filter((a) => a.includeInAggregate === false).map((a) => a.id))
+  const byAccount = new Map(db.accounts.map((a) => [a.id, aggregate({ ...a, accountId: a.id, includeInAggregate: a.includeInAggregate !== false })]))
   const byClass = new Map()
   const byCurrency = new Map()
   const bySector = new Map()
@@ -853,6 +869,8 @@ export function summarize(db) {
     const cur = h.currency || ins?.currency || base
     if (!ins) { exclude(h, cur, 'missing-instrument', '持仓标的不存在'); continue }
     if (!byAccount.has(h.accountId)) { exclude(h, cur, 'missing-account', '持仓账户不存在'); continue }
+    // 未并入合并计算的账户：持仓仍可单独查看，但不计入任何汇总。
+    if (excludedAccountIds.has(h.accountId)) continue
     // 估值优先级：手填价 > 行情价 > 券商快照价 > 平均成本；与券商价相同的手填价视为同步写入，不挡行情。
     const price = valuationPrice(h)
     if (price == null) { exclude(h, cur, 'no-price', '没有价格且成本未知，无法估值'); continue }

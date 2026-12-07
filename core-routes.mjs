@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { readFileSync, rmSync } from 'node:fs'
-import { load, save, applyOp, summarize, OpError, DATA_DIR } from './store.mjs'
+import { load as loadDir, save as saveDir, applyOp, summarize, OpError, DATA_DIR } from './store.mjs'
 import { refreshQuotes } from './quotes.mjs'
 import { forecast } from './forecast.mjs'
 import { billSummary } from './bills.mjs'
@@ -25,7 +25,7 @@ import { computePerformance } from './performance.mjs'
 import { inferredTransfers } from './timeline.mjs'
 import { previewImport } from './importer.mjs'
 import { modelInfo, chatTurn, applyChatOps } from './chat.mjs'
-import { createSyncService } from './sync.mjs'
+import { createSyncService, sourceStore } from './sync.mjs'
 import { searchCatalog } from './catalog.mjs'
 import { startTigerDeviceAuth, pollTigerDeviceToken } from './tiger-mcp.mjs'
 import { createTigerLogin } from './tiger-login.mjs'
@@ -124,12 +124,38 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
   const disposers = []
   const defineEffect = (fn) => { const dispose = fn(); if (typeof dispose === 'function') disposers.push(dispose) }
 
-  const vault = config.syncOptions?.credentials || createCredentialStore()
-  const sync = createSyncService(ctx, { ...config.syncOptions, credentials:vault, refreshQuotes: config.syncOptions?.refreshQuotes || refreshQuotes })
+  // 多用户：一个 router 实例绑定「一个用户的数据目录」。默认（插件/CLI/测试）用
+  // DATA_DIR；多用户服务为每个用户各建一个 router，账本、来源、凭据、缓存都落在
+  // 该用户目录内，互不可见。单租户逻辑本体不变，只是把「目录」变成参数。
+  const dataDir = config.dataDir || DATA_DIR
+  // 账户归属：config.ownerId 存在时（多用户），读出的每个账户都标注 ownerId，新建的
+  // 账户也盖上同一个 ownerId，写回时再剥离（ownerId 由目录隐含，不进账本文件）。
+  // 这是给事项 46（授权）留的定位信息，不影响单租户（ownerId 缺省不做任何标注）。
+  const ownerId = config.ownerId
+  const load = () => {
+    const db = loadDir(dataDir)
+    if (ownerId && Array.isArray(db.accounts)) db.accounts = db.accounts.map((a) => ({ ...a, ownerId }))
+    return db
+  }
+  const save = (db) => {
+    if (ownerId && Array.isArray(db.accounts)) {
+      const stripped = { ...db, accounts: db.accounts.map((a) => { const { ownerId: _o, ...rest } = a; return rest }) }
+      const saved = saveDir(stripped, dataDir)
+      // 让调用方手上的对象也拿到新的 updatedAt / snapshots（写后即返的响应保持一致）。
+      if (saved?.updatedAt) db.updatedAt = saved.updatedAt
+      return db
+    }
+    return saveDir(db, dataDir)
+  }
+
+  const vault = config.syncOptions?.credentials || createCredentialStore(dataDir)
+  // 来源配置（sources.json）也必须随目录走，否则不同用户会共用一份来源。
+  const sourceConfig = config.syncOptions?.config || (sourceStore ? sourceStore(dataDir) : undefined)
+  const sync = createSyncService(ctx, { ...config.syncOptions, load, save, ...(sourceConfig ? { config: sourceConfig } : {}), credentials: vault, refreshQuotes: config.syncOptions?.refreshQuotes || refreshQuotes })
   // 复星开通流程的依赖注入点：线上用 fosun-client.mjs 的真实实现，
   // 路由级测试换成假网关跑完「绑定 → APIKeyCheck → 握手 → 入库」整条路径。
   const fosunApi = { fosunTicketCreate, checkFosunApiKey, verifyFosunCredentials, generateFosunClientKey, fosunClientKeyFromPrivate, ...config.fosunOptions }
-  const history = createHistoryService({sources:()=>sync.list().sources,readSourceHistory:sync.readHistory,...config.historyOptions})
+  const history = createHistoryService({ load, save, sources:()=>sync.list().sources,readSourceHistory:sync.readHistory,...config.historyOptions})
   defineEffect(()=>()=>history.dispose())
   const syncHistory = async (accountId, opts) => {
     try {
@@ -145,7 +171,7 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
   const dataToken = () => String(vault.get(DATA_TOKEN_ID).token || '')
   // 腾讯自选股 westock-mcp：微信/QQ 扫码授权的行情来源，token 过期前自动续期。
   const WESTOCK_ID = 'app:westock'
-  const WESTOCK_CACHE = () => join(DATA_DIR, 'cache')
+  const WESTOCK_CACHE = () => join(dataDir, 'cache')
   let westockLogin = null
   const westockLoginService = () => {
     if (!westockLogin) {
@@ -521,7 +547,7 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
         const ids = String(url.searchParams.get('accounts') || '').split(',').map((s) => s.trim()).filter(Boolean)
         const days = Math.min(3650, Math.max(30, Number(url.searchParams.get('days')) || 1095))
-        const result = await computePerformance(load(), { accountIds: ids, days, cachePath: join(DATA_DIR, 'cache', 'klines.json'), dataToken: dataToken(), westockToken: await westockAuth() })
+        const result = await computePerformance(load(), { accountIds: ids, days, cachePath: join(dataDir, 'cache', 'klines.json'), dataToken: dataToken(), westockToken: await westockAuth() })
         send(res, 200, { ok: true, ...result })
         return
       }

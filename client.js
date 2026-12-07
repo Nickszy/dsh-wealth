@@ -1102,7 +1102,7 @@ window.__ModuleLoader__.load({
     const dateTimeText = v => { if (!v) return ''; const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('zh-CN', { hour12: false }) }
 
     function AccountForm({ t, account, call, busy, onDone }) {
-      const [form, setForm] = React.useState({ name: account?.name || '', type: account?.type || 'broker', currency: account?.currency || 'CNY', note: account?.note || '' })
+      const [form, setForm] = React.useState({ name: account?.name || '', type: account?.type || 'broker', currency: account?.currency || 'CNY', note: account?.note || '', includeInAggregate: account ? account.includeInAggregate !== false : true })
       const [msg, setMsg] = React.useState('')
       const submit = async () => {
         if (!form.name.trim()) { setMsg('请填写账户名'); return }
@@ -1118,6 +1118,9 @@ window.__ModuleLoader__.load({
           h('label', null, h('span', { style: T.label(t) }, '币种'), h('select', { value: form.currency, onChange: e => setForm({ ...form, currency: e.target.value }), 'aria-label': '账户币种', style: T.input(t) },
             currencyOptions([form.currency]).map(([v, l]) => h('option', { key: v, value: v }, l)))),
           fld('备注', 'note')),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 14, color: t.sub, fontSize: 12.5 } },
+          h('input', { type: 'checkbox', checked: form.includeInAggregate, onChange: e => setForm({ ...form, includeInAggregate: e.target.checked }) }),
+          '并入合并计算（总览、分析与资产构成）'),
         msg ? h('div', { role: 'alert', style: { color: t.red, fontSize: 12, marginTop: 10 } }, msg) : null,
         h('div', { style: { display: 'flex', gap: 10, marginTop: 18 } }, h('button', { style: T.btn(t, true), disabled: busy, onClick: submit }, account ? '保存账户信息' : '创建账户')))
     }
@@ -1321,7 +1324,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { minWidth: 0 } },
             h('div', { style: { fontSize: 13.5, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, a.name),
             h('div', { style: { fontSize: 11.5, color: failed ? t.red : t.sub, marginTop: 2 } },
-              (authorization ? (authorization.label || '已授权') + ' · 同步' : src ? (CONNECTOR_LABEL[src.connector] || src.connector) + ' · 自动同步' : '手动账户') + ' · ' + a.currency + (failed ? ' · 同步失败' : ''))),
+              (authorization ? (authorization.label || '已授权') + ' · 同步' : src ? (CONNECTOR_LABEL[src.connector] || src.connector) + ' · 自动同步' : '手动账户') + ' · ' + a.currency + (failed ? ' · 同步失败' : '') + (a.includeInAggregate === false ? ' · 未并入合计' : ''))),
           h('div', { className: 'wealth-alloc' },
             h('div', { style: { fontSize: 10.5, color: t.sub } }, '占净值 ' + (share * 100).toFixed(1) + '%'),
             h('div', { className: 'wealth-bar' }, h('i', { style: { width: (share * 100).toFixed(1) + '%', background: groupColor(t, gid) } }))),
