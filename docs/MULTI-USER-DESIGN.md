@@ -117,6 +117,12 @@ cookie / 会话）本身是整文件加密的保险箱（`credentials.mjs` 的 A
 - 建号/改口令是**本机主人操作**：`/api/users`（GET 列表、POST 建号）、
   `/api/users/<id>/password`（改口令），**仅默认用户（令牌身份）可调用**，其余 403。
   这样「第二个用户」由主人在本机创建，符合「两人各自独立账本」的起步方式。
+  两个可用入口：
+  - **CLI**：`node cli.mjs users list` / `users add <name> --password=...` /
+    `users passwd <name> --password=...`（不给 `--password` 时读 `DSH_NEW_USER_PASSWORD`
+    或生成一次性口令并只打印一次），复用 `users.mjs` 直接写 `users.json`。
+  - **界面**：「设置」页的「成员」块（仅默认账户可见）：列成员、建成员、改口令，
+    走 `/api/users`。
 - 令牌、口令只在 POST 体内出现一次，不进 URL、不进日志、不进 `localStorage`。
 
 ## 6. 迁移方案（单人兼容）

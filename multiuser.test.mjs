@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const root = mkdtempSync(join(tmpdir(), 'wealth-multiuser-'))
 process.env.DSH_PORTFOLIO_DIR = root
@@ -138,6 +139,50 @@ test('账户 ownerId 仅在内存标注（供 46 定位），落盘账本不含 
   const saved = raw.accounts.find((a) => a.name === '带归属的账户')
   assert.equal(saved.ownerId, undefined, '账本文件不应写入 ownerId')
   assert.equal(saved.includeInAggregate, true, '新账户默认并入=true 已持久化')
+})
+
+test('用户管理仅默认账户：默认账户可建用户；非默认身份读写 /api/users 均 403', async () => {
+  // 默认账户（Bearer 令牌身份）可建用户
+  const create = await call('/api/users', { method: 'POST', token: service.token, body: { username: 'carol', password: 'pw-c' } })
+  assert.equal(create.status, 200)
+  assert.equal(create.data.user.username, 'carol')
+  // carol 登录拿到自己的会话
+  const login = await call('/app/session', { method: 'POST', body: { username: 'carol', password: 'pw-c' } })
+  const carolCookie = cookieFrom(login.headers.get('set-cookie'))
+  assert.ok(carolCookie)
+  // 非默认身份：GET 列表、POST 建号 都应 403
+  assert.equal((await call('/api/users', { cookie: carolCookie })).status, 403)
+  assert.equal((await call('/api/users', { method: 'POST', cookie: carolCookie, body: { username: 'mallory', password: 'pw' } })).status, 403)
+  // 默认账户能列出 carol
+  const list = await call('/api/users', { token: service.token })
+  assert.equal(list.status, 200)
+  assert.ok(list.data.users.some((u) => u.username === 'carol'))
+  assert.ok(!list.data.users.some((u) => u.username === 'mallory'), '非默认身份未能建出用户')
+})
+
+test('CLI `users` 可用：list 自动建默认用户、add 建号、passwd 改口令（临时目录子进程）', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const cliDir = mkdtempSync(join(tmpdir(), 'wealth-cli-users-'))
+  const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url))
+  const run = (args) => JSON.parse(execFileSync(process.execPath, [cli, 'users', ...args], { env: { ...process.env, DSH_PORTFOLIO_DIR: cliDir }, encoding: 'utf8' }))
+  try {
+    const list0 = run(['list'])
+    assert.equal(list0.ok, true)
+    assert.equal(list0.users.length, 1, '首次 list 自动建立默认用户')
+    assert.equal(list0.users[0].id, 'owner')
+    const add = run(['add', 'wife', '--password=pw-wife'])
+    assert.equal(add.ok, true)
+    assert.equal(add.user.username, 'wife')
+    const list1 = run(['list'])
+    assert.ok(list1.users.some((u) => u.username === 'wife'))
+    const pw = run(['passwd', 'wife', '--password=pw-new'])
+    assert.equal(pw.ok, true)
+    // 口令确实生效（直接读 users.json 校验）
+    const { createUserStore } = await import('./users.mjs')
+    const u = createUserStore(cliDir).verify('wife', 'pw-new')
+    assert.ok(u && u.username === 'wife')
+    assert.equal(createUserStore(cliDir).verify('wife', 'pw-wife'), null)
+  } finally { rmSync(cliDir, { recursive: true, force: true }) }
 })
 
 test('令牌/口令不进任何响应体：state/login 不回显令牌', async () => {

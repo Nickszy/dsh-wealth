@@ -7,6 +7,7 @@
 //   node cli.mjs help
 // Every command prints one JSON object to stdout. Nothing is interactive.
 import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import { load, save, applyOp, summarize, OpError, DATA_FILE, DATA_DIR } from './store.mjs'
 import { forecast } from './forecast.mjs'
 import { billSummary } from './bills.mjs'
@@ -23,6 +24,7 @@ import { createCredentialStore } from './credentials.mjs'
 import { withLedgerLock } from './ledger-lock.mjs'
 import { probeService, forwardOp, forwardSyncAll, servicePort } from './core-client.mjs'
 import { runSyncRound } from './auto-sync.mjs'
+import { createUserStore } from './users.mjs'
 
 function out(obj, code = 0) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n')
@@ -51,6 +53,9 @@ function help() {
       'node cli.mjs forecast [days]                # recurring flows + projected out/in for next N days (default 30)',
       'node cli.mjs performance [accountId] [days] # backfilled daily NAV from flows + historical prices (default 1095)',
       'node cli.mjs export [file]                  # write the whole ledger JSON to a file',
+      'node cli.mjs users list                     # 本机本地用户（多用户，口令账号）',
+      'node cli.mjs users add <name> --password=... # 新建本地用户（不给 --password 则读 DSH_NEW_USER_PASSWORD 或随机生成并打印一次）',
+      'node cli.mjs users passwd <name> --password=...# 修改本地用户口令（同上取口令规则）',
       'node cli.mjs <op> key=value key=value ...   # run one operation',
       'node cli.mjs \'{"op":"...",...}\'             # or pass one JSON object',
       '',
@@ -355,6 +360,44 @@ else if (arg[0] === 'state') {
   const target = arg[1] || 'dsh-wealth-export.json'
   writeFileSync(target, JSON.stringify({ exportedAt: new Date().toISOString(), ledger: db, summary: summarize(db) }, null, 2))
   out({ ok: true, file: target, accounts: db.accounts.length, holdings: db.holdings.length, historyEvents: (db.historyEvents || []).length })
+} else if (arg[0] === 'users') {
+  // 本机多用户管理（事项 45）：list / add <name> / passwd <name>。
+  // 复用 users.mjs（scrypt 加盐哈希，口令绝不落明文、不进日志）。
+  const sub = arg[1]
+  const store = createUserStore(DATA_DIR)
+  try { store.ensureDefaultOwner() } catch { /* 只读磁盘：仍可 list 现有用户 */ }
+  // 取口令：--password=xxx 优先，否则 DSH_NEW_USER_PASSWORD，否则生成一个随机口令（只打印一次）。
+  const resolvePassword = () => {
+    const flag = arg.find((a) => a.startsWith('--password='))
+    if (flag) return { password: flag.slice('--password='.length), generated: false }
+    if (process.env.DSH_NEW_USER_PASSWORD) return { password: process.env.DSH_NEW_USER_PASSWORD, generated: false }
+    const gen = randomBytes(9).toString('base64').replace(/[+/=]/g, '').slice(0, 12)
+    return { password: gen, generated: true }
+  }
+  const nameArg = () => arg.slice(2).find((a) => !a.startsWith('--'))
+  if (sub === 'list') {
+    out({ ok: true, users: store.list() })
+  } else if (sub === 'add') {
+    const name = nameArg()
+    if (!name) { out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs users add <name> [--password=...]' } }, 2); process.exit() }
+    const { password, generated } = resolvePassword()
+    try {
+      const user = store.createUser({ username: name, password })
+      out({ ok: true, user, ...(generated ? { password, note: '已生成一次性口令，请转告对方后由其自行修改；此值不再显示。' } : {}) })
+    } catch (error) { out({ ok: false, error: { code: 'bad-request', message: String(error?.message || error) } }, 1) }
+  } else if (sub === 'passwd') {
+    const name = nameArg()
+    if (!name) { out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs users passwd <name> [--password=...]' } }, 2); process.exit() }
+    const found = store.findByUsername(name)
+    if (!found) { out({ ok: false, error: { code: 'not-found', message: '用户不存在: ' + name } }, 1); process.exit() }
+    const { password, generated } = resolvePassword()
+    try {
+      const user = store.setPassword(found.id, password)
+      out({ ok: true, user, ...(generated ? { password, note: '已重置为一次性口令，请转告对方；此值不再显示。' } : {}) })
+    } catch (error) { out({ ok: false, error: { code: 'bad-request', message: String(error?.message || error) } }, 1) }
+  } else {
+    out({ ok: false, error: { code: 'bad-request', message: '用法: node cli.mjs users list|add <name>|passwd <name> [--password=...]' } }, 2)
+  }
 } else {
   let req
   try { req = parseRequest(arg) } catch (e) { out({ ok: false, error: { code: 'bad-json', message: '参数解析失败: ' + e.message } }, 2); process.exit() }
