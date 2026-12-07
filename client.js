@@ -145,41 +145,39 @@ window.__ModuleLoader__.load({
     const h = (type, props, ...children) => React.createElement(type, trProps(props), ...children.map(trNode))
 
     // ---------- palette ----------
-    function useIsDark() {
-      const [dark, setDark] = React.useState(() => {
-        try { return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches } catch (_) { return true }
-      })
-      React.useEffect(() => {
-        let mq
-        try {
-          mq = window.matchMedia('(prefers-color-scheme: dark)')
-          const on = (e) => setDark(e.matches)
-          mq.addEventListener ? mq.addEventListener('change', on) : mq.addListener(on)
-          return () => { mq.removeEventListener ? mq.removeEventListener('change', on) : mq.removeListener(on) }
-        } catch (_) { /* ignore */ }
-      }, [])
-      return dark
-    }
-    function palette(dark) {
-      return dark
-        ? {
-            bg: 'radial-gradient(1100px 640px at 18% -12%, #232e52 0%, #141a2c 55%, #0d1120 100%)',
-            panel: '#151a29', card: '#1b2130', border: '#2a3247', text: '#e9edf8', sub: '#8e99b0',
-            accent: '#5b8cff', accent2: '#7ba6ff', green: '#38c97f', red: '#ff6b7a',
-            input: '#141a28', soft: '#202738', terra: '#e05a80', hover: '#232b3e', scroll: '#333c52',
-            shell: 'linear-gradient(180deg,#101527,#0d1120)',
-            shadow: '0 12px 30px rgba(0,0,0,.38)',
-            cat: ['#5b8cff', '#bd8422', '#e05a80', '#8b6ef5', '#2fae6d'],
-          }
-        : {
-            bg: 'linear-gradient(155deg,#a9b4f7 0%,#b8c2fb 45%,#a7b3f6 100%)',
-            panel: '#ffffff', card: '#ffffff', border: '#e7ebf5', text: '#171c2b', sub: '#8b93a7',
-            accent: '#2f6fed', accent2: '#5c95ff', green: '#149c5b', red: '#dd4655',
-            input: '#f6f8fd', soft: '#eef3fe', terra: '#e8567e', hover: '#f3f6fe', scroll: '#d7ddec',
-            shell: 'linear-gradient(180deg,#f4f6fc,#eef2fa)',
-            shadow: '0 10px 28px rgba(35,48,95,.07)',
-            cat: ['#2f6fed', '#b97c1f', '#e8567e', '#7b61e8', '#149c5b'],
-          }
+    // Slate Ops Hub 只用一套浅色 token，不再切换系统暗色；保留同名函数避免大改调用点。
+    function useIsDark() { return false }
+    // Direction 02 · Slate Ops Hub —— 浅色、克制、信息密度高的专业数据中台风。
+    // 单一深钴蓝主色 + 中性灰阶 + 语义色（涨绿跌红/预警琥珀）；去掉渐变紫底与圆环图。
+    // 全部走这一套浅色 token（不再跟随系统暗色），保证观感稳定、截图可复现。
+    function palette() {
+      return {
+        bg: '#F3F5F8',                 // 页面底色（浅灰画布）
+        shell: '#F8FAFC',              // 应用画布
+        panel: '#FFFFFF',              // 顶栏 / 侧栏 / 弹层
+        card: '#FFFFFF',               // 卡片
+        border: '#E2E8F0',             // 1px 细灰边
+        borderStrong: '#CBD5E1',
+        text: '#0F172A',               // 主文字（slate-900）
+        sub: '#64748B',                // 次级文字（slate-500）
+        muted: '#94A3B8',
+        accent: '#1D4ED8',             // 深钴蓝主色
+        accentHover: '#1E40AF',
+        accent2: '#60A5FA',            // 辅助蓝（配置条第二色阶）
+        accentSoft: '#EFF6FF',
+        accentBorder: '#BFDBFE',
+        green: '#15803D', greenSoft: '#ECFDF5', greenBorder: '#BBF7D0',  // 涨/正常
+        red: '#DC2626', redSoft: '#FEF2F2', redBorder: '#FECACA',        // 跌/过期
+        warn: '#B45309', warnSoft: '#FFFBEB', warnBorder: '#FDE68A',     // 预警/待补
+        terra: '#B45309',              // 兼容旧引用：原「强调暖色」收敛为预警琥珀
+        input: '#FFFFFF',
+        soft: '#F1F5F9',               // 浅底徽章 / 次级填充
+        hover: '#F8FAFC',
+        scroll: '#CBD5E1',
+        shadow: '0 1px 2px rgba(15,23,42,.04)',
+        shadowMd: '0 12px 32px rgba(15,23,42,.07)',
+        cat: ['#1D4ED8', '#64748B', '#60A5FA', '#94A3B8', '#CBD5E1'],  // 配置条色阶（无圆环）
+      }
     }
 
     // BoardUI FREE MIT token adaptations; see BOARDUI-NOTICE.txt and ui-theme.js.
@@ -280,6 +278,99 @@ window.__ModuleLoader__.load({
 @container(max-width:620px){.wealth-kpis{grid-template-columns:1fr}}
 @container(max-width:1200px){.wealth-shell .wealth-acct-layout{grid-template-columns:1fr}.wealth-shell .wealth-summary{position:static}.wealth-shell .wealth-chat{width:270px}.wealth-shell .wealth-charts{grid-template-columns:1fr}.wealth-shell .wealth-charts>section:last-child{border-top:1px solid var(--wealth-border)!important;padding-top:16px!important}}
 @container(max-width:900px){.wealth-shell .wealth-rail{width:66px;padding:16px 8px}.wealth-shell .wealth-brand>div,.wealth-shell .wealth-nav-label{display:none}.wealth-shell .wealth-brand{justify-content:center;padding:0 0 12px}.wealth-shell .wealth-nav{justify-content:center;padding:10px 6px}.wealth-shell .wealth-body{flex-wrap:wrap}.wealth-shell .wealth-main{flex:0 0 100%;width:100%;padding:20px 16px}.wealth-shell .wealth-chat{width:100%;position:relative;top:0;height:520px;min-height:0;border-left:0;border-top:1px solid}.wealth-shell .wealth-topbar{padding:8px 12px;gap:10px}.wealth-shell .wealth-topbar .wealth-wordmark{display:none}.wealth-shell .wealth-modal{padding:18px 16px}.wealth-shell .wealth-acct-row{grid-template-columns:36px minmax(90px,1fr) auto}.wealth-shell .wealth-acct-row .wealth-alloc{display:none}.wealth-shell .wealth-nested{padding-left:12px}.wealth-shell .wealth-title{font-size:22px}}
+/* ===== Direction 02 · Slate Ops Hub —— 浅色克制数据中台布局 ===== */
+.wealth-shell .wealth-frame{flex-direction:column;border-radius:14px;border:1px solid #E2E8F0;background:#F8FAFC;box-shadow:0 12px 32px rgba(15,23,42,.07);height:100%;max-width:1480px;margin:0 auto;display:flex;overflow:hidden}
+.wealth-shell .wealth-topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:8px 22px;min-height:58px;border-bottom:1px solid #E2E8F0;background:#FFFFFF;flex-wrap:wrap;position:static}
+.wealth-shell .wealth-topbar-left{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.wealth-shell .wealth-brand{display:flex;align-items:center;gap:9px;padding:0}
+.wealth-shell .wealth-logo{width:28px;height:28px;border-radius:8px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%231D4ED8'/%3E%3Crect x='12' y='16.5' width='19' height='8' rx='4' fill='%23BFDBFE'/%3E%3Crect x='12' y='28' width='31' height='8' rx='4' fill='%2393C5FD'/%3E%3Crect x='12' y='39.5' width='40' height='8' rx='4' fill='%23EFF6FF'/%3E%3C/svg%3E");background-size:100% 100%;display:inline-block;flex:none;box-shadow:none}
+.wealth-shell .wealth-primary-tabs{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.wealth-shell .wealth-ptab{position:relative;display:inline-flex;align-items:center;gap:7px;padding:16px 13px;font-size:13.5px;font-weight:500;color:#64748B;background:transparent;border:0;cursor:pointer;white-space:nowrap;transition:color .14s ease}
+.wealth-shell .wealth-ptab:hover{color:#0F172A}
+.wealth-shell .wealth-ptab[aria-current=page]{color:#1D4ED8;font-weight:600}
+.wealth-shell .wealth-ptab[aria-current=page]::after{content:"";position:absolute;left:11px;right:11px;bottom:0;height:2.5px;background:#1D4ED8;border-radius:2px 2px 0 0}
+.wealth-shell .wealth-ptab-badge{font-family:var(--wealth-mono,ui-monospace);font-size:11px;padding:0 6px;border-radius:999px;background:#F1F5F9;color:#475569;line-height:17px}
+.wealth-shell .wealth-ptab-badge.warn{background:#FFFBEB;color:#B45309;border:1px solid #FDE68A}
+.wealth-shell .wealth-ptab-badge.err{background:#FEF2F2;color:#DC2626;border:1px solid #FECACA}
+.wealth-shell .wealth-topbar-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wealth-shell .wealth-mcp-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:#F1F5F9;border:1px solid #E2E8F0;font-size:12px;color:#475569}
+.wealth-shell .wealth-dot{width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
+.wealth-shell .wealth-dot.dot-ok{background:#15803D}.wealth-shell .wealth-dot.dot-warn{background:#D97706}.wealth-shell .wealth-dot.dot-err{background:#DC2626}
+.wealth-shell .wealth-body{display:block;overflow:auto;flex:1;min-width:0}
+.wealth-shell .wealth-main{padding:22px 24px 44px;background:#F8FAFC;display:block}
+.wealth-shell .wealth-page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.wealth-shell .wealth-eyebrow{font-size:10px;letter-spacing:2px;color:#94A3B8;text-transform:uppercase;font-weight:700}
+.wealth-shell .wealth-title{font-size:20px;letter-spacing:-.4px;margin:3px 0;font-weight:700}
+.wealth-shell .wealth-head-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wealth-shell .wealth-subpills{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+.wealth-shell .wealth-subpill{padding:6px 12px;border-radius:7px;font-size:13px;font-weight:500;color:#475569;background:#FFFFFF;border:1px solid #E2E8F0;cursor:pointer}
+.wealth-shell .wealth-subpill:hover{background:#F8FAFC;color:#0F172A}
+.wealth-shell .wealth-subpill[aria-current=page]{background:#0F172A;border-color:#0F172A;color:#fff}
+.wealth-shell .num,.wealth-shell .wealth-mono{font-variant-numeric:tabular-nums}
+.wealth-shell .wealth-mono{font-family:ui-monospace,"Cascadia Mono",Consolas,Menlo,monospace}
+.wealth-shell .pos{color:#15803D}.wealth-shell .neg{color:#DC2626}
+.wealth-shell .wealth-kpi-strip{display:grid;grid-template-columns:1.35fr 1fr 1fr 1.2fr;gap:14px;margin-bottom:16px}
+.wealth-shell .wealth-kpi-card{background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:15px 17px;box-shadow:0 1px 2px rgba(15,23,42,.04);min-width:0;display:flex;flex-direction:column;gap:5px}
+.wealth-shell .wealth-kpi-label{font-size:12px;color:#64748B;font-weight:500;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.wealth-shell .wealth-kpi-val{font-size:23px;font-weight:700;letter-spacing:-.5px;line-height:1.2}
+.wealth-shell .wealth-kpi-val.pos{color:#15803D}.wealth-shell .wealth-kpi-val.neg{color:#DC2626}
+.wealth-shell .wealth-kpi-foot{font-size:12px;color:#64748B;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.wealth-shell .wealth-card{background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:17px 19px;box-shadow:0 1px 2px rgba(15,23,42,.04);min-width:0;margin-bottom:16px}
+.wealth-shell .wealth-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:13px;flex-wrap:wrap}
+.wealth-shell .wealth-card-title{font-size:14px;font-weight:700;color:#0F172A;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wealth-shell .wealth-card-sub{font-size:12px;color:#94A3B8;font-weight:400}
+.wealth-shell .wealth-alloc-bar{height:12px;border-radius:6px;overflow:hidden;display:flex;gap:3px;margin:4px 0 14px}
+.wealth-shell .wealth-alloc-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.wealth-shell .wealth-alloc-cell{padding:10px 12px;border-radius:8px;background:#F8FAFC;border:1px solid #E2E8F0;min-width:0}
+.wealth-shell .wealth-alloc-name{font-size:12px;color:#475569;display:flex;align-items:center;gap:6px}
+.wealth-shell .wealth-alloc-dot{width:8px;height:8px;border-radius:2px;flex-shrink:0}
+.wealth-shell .wealth-alloc-num{margin-top:4px;font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wealth-shell .wealth-dash-split{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:16px;margin-bottom:16px}
+.wealth-shell .wealth-dash-split>.wealth-card{margin-bottom:0}
+.wealth-shell .wealth-broker-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.wealth-shell .wealth-broker-item{padding:12px 14px;border-radius:8px;border:1px solid #E2E8F0;background:#FFFFFF;display:flex;flex-direction:column;gap:6px;min-width:0;transition:border-color .14s ease}
+.wealth-shell .wealth-broker-item:hover{border-color:#CBD5E1}
+.wealth-shell .wealth-broker-item.expired{border-color:#FECACA;background:#FFFBFB}
+.wealth-shell .wealth-broker-item.expiring{border-color:#FDE68A}
+.wealth-shell .wealth-broker-r1{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.wealth-shell .wealth-broker-r1 strong{font-size:13px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wealth-shell .wealth-broker-r2{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.wealth-shell .wealth-broker-r3{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11.5px;color:#94A3B8}
+.wealth-shell .wealth-badge{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;white-space:nowrap}
+.wealth-shell .wealth-badge.badge-ok{background:#ECFDF5;color:#15803D;border:1px solid #BBF7D0}
+.wealth-shell .wealth-badge.badge-err{background:#FEF2F2;color:#DC2626;border:1px solid #FECACA}
+.wealth-shell .wealth-badge.badge-warn{background:#FFFBEB;color:#B45309;border:1px solid #FDE68A}
+.wealth-shell .wealth-badge.badge-accent{background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE}
+.wealth-shell .wealth-badge.badge-neutral{background:#F1F5F9;color:#475569;border:1px solid #E2E8F0}
+.wealth-shell .wealth-mcp-endpoint{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-radius:8px;background:#F8FAFC;border:1px solid #E2E8F0;margin-bottom:8px}
+.wealth-shell .wealth-mcp-endpoint:last-of-type{margin-bottom:0}
+.wealth-shell .wealth-mcp-code{font-family:ui-monospace,monospace;font-size:12px;font-weight:600;color:#1D4ED8}
+.wealth-shell .wealth-mcp-desc{font-size:12px;color:#94A3B8}
+.wealth-shell .wealth-fold-row{display:grid;grid-template-columns:1.2fr 1fr 0.9fr;gap:12px;margin-top:16px}
+.wealth-shell .wealth-fold-card{background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:11px 14px}
+.wealth-shell .wealth-fold-card summary{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:600;color:#475569}
+.wealth-shell .wealth-fold-card summary::-webkit-details-marker{display:none}
+.wealth-shell .wealth-fold-card[open] summary{color:#0F172A;margin-bottom:10px}
+.wealth-shell .wealth-fold-content{border-top:1px solid #E2E8F0;padding-top:10px;font-size:12.5px;color:#475569;display:flex;flex-direction:column;gap:8px;line-height:1.7}
+.wealth-shell .wealth-banner{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:11px 16px;border-radius:12px;border:1px solid #E2E8F0;background:#FFFFFF;flex-wrap:wrap;margin-bottom:16px}
+.wealth-shell .wealth-banner.warn{background:#FFFBEB;border-color:#FDE68A}
+.wealth-shell .wealth-banner.err{background:#FEF2F2;border-color:#FECACA}
+.wealth-shell .wealth-banner-title{font-size:13px;font-weight:600;display:flex;align-items:center;gap:7px}
+.wealth-shell .wealth-banner.warn .wealth-banner-title{color:#92400E}
+.wealth-shell .wealth-banner.err .wealth-banner-title{color:#991B1B}
+.wealth-shell .wealth-banner-desc{font-size:12px;color:#64748B;margin-top:2px}
+.wealth-shell .wealth-linkbtn{background:none;border:0;padding:0;cursor:pointer;color:#1D4ED8;font-weight:600;font-size:12.5px}
+.wealth-shell .wealth-linkbtn:hover{color:#1E40AF;text-decoration:underline}
+.wealth-shell .wealth-entry-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;background:#F1F5F9;padding:4px;border-radius:9px;max-width:520px}
+.wealth-shell .wealth-entry-tab{border:none;background:transparent;padding:8px 10px;border-radius:7px;font-size:12.5px;font-weight:500;color:#475569;cursor:pointer}
+.wealth-shell .wealth-entry-tab[aria-selected=true]{background:#FFFFFF;color:#1D4ED8;font-weight:600;box-shadow:0 1px 2px rgba(15,23,42,.06)}
+/* 资产助手（只读问答）作为右侧抽屉：默认收起，点开时浮出，不挤占主视线。 */
+.wealth-shell .wealth-chat{position:fixed!important;top:0;right:0;bottom:0;height:100%!important;width:min(370px,94vw)!important;z-index:70;background:#FFFFFF!important;border-left:1px solid #E2E8F0!important;box-shadow:-16px 0 44px rgba(15,23,42,.16)}
+.wealth-shell .wealth-empty{min-height:150px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:9px;padding:20px;color:#94A3B8}
+.wealth-shell .wealth-empty-mark{width:48px;height:48px;border:1px solid #E2E8F0;border-radius:14px;display:grid;place-items:center;color:#1D4ED8;font-size:20px;background:#EFF6FF}
+@container(max-width:1080px){.wealth-shell .wealth-kpi-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.wealth-shell .wealth-dash-split{grid-template-columns:1fr}.wealth-shell .wealth-fold-row{grid-template-columns:1fr}.wealth-shell .wealth-alloc-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container(max-width:768px){.wealth-shell .wealth-kpi-strip{grid-template-columns:1fr}.wealth-shell .wealth-broker-grid{grid-template-columns:1fr}.wealth-shell .wealth-alloc-grid{grid-template-columns:1fr 1fr}.wealth-shell .wealth-entry-tabs{grid-template-columns:1fr}.wealth-shell .wealth-topbar{padding:8px 14px}.wealth-shell .wealth-main{padding:16px 14px 40px}.wealth-shell .wealth-primary-tabs{gap:0;flex-wrap:wrap}.wealth-shell .wealth-ptab{padding:12px 9px;font-size:13px}.wealth-shell .wealth-topbar{gap:10px}}
+@container(max-width:520px){.wealth-shell .wealth-alloc-grid{grid-template-columns:1fr}.wealth-shell .wealth-kpi-val{font-size:20px}.wealth-shell .wealth-topbar-right{width:100%;justify-content:flex-start}}
 @media(prefers-reduced-motion:reduce){.wealth-shell *{transition:none!important;animation:none!important}}
 `
 
@@ -309,13 +400,75 @@ window.__ModuleLoader__.load({
       return String(Math.round(n))
     }
 
+    // ---------- IA · 导航归位（纯函数，供界面与单测共用）----------
+    // 把旧的六标签收敛为三块主区（数据 / 补录 / 授权与设置），主区下再分子标签；
+    // 生活账单 / 预算 / 分析重指标 / 助手都收进次级入口，但都能到达。
+    const IA = {
+      primary: [
+        { id: 'data', label: '数据', subs: ['dashboard', 'accounts', 'holdings', 'trades', 'analysis'] },
+        { id: 'manual', label: '补录', subs: ['manual', 'history'] },
+        { id: 'settings', label: '授权与设置', subs: ['connections', 'members', 'audit', 'life', 'advanced'] },
+      ],
+    }
+    function primaryOfSub(sub) {
+      const found = IA.primary.find((g) => g.subs.includes(sub))
+      return found ? found.id : 'data'
+    }
+    // 首个标签：把某个旧的/深链的 sub 归位到它所属的一级区。
+    function firstTabOfPrimary(primary) {
+      const g = IA.primary.find((x) => x.id === primary)
+      return g ? g.subs[0] : 'dashboard'
+    }
+
+    // ---------- 简版分析（纯函数）----------
+    // 首屏只保留：总资产 / 持仓成本 / 浮动盈亏 / 近 7 天变化 / 配置占比。
+    // TWR / XIRR / 回撤 / 资金流等重指标不进首屏，收进「分析」页的「高级」折叠区。
+    const LITE_ANALYSIS_FIELDS = ['totalValue', 'cost', 'pnl', 'change7d', 'allocation']
+    function pickLiteAnalysis(summary, history) {
+      const s = summary || {}
+      const hist = (Array.isArray(history) ? history : []).filter((x) => x && Number.isFinite(x.totalValueBase))
+      const lastV = hist.length ? hist[hist.length - 1].totalValueBase : (Number.isFinite(s.totalValueBase) ? s.totalValueBase : null)
+      const prevV = hist.length > 7 ? hist[hist.length - 8].totalValueBase : (hist.length > 1 ? hist[0].totalValueBase : null)
+      const change7d = prevV != null && lastV != null ? lastV - prevV : null
+      const change7dPct = prevV ? change7d / prevV : null
+      const pnlPct = s.totalCostBase > 0 ? s.totalPnlBase / s.totalCostBase : null
+      return {
+        totalValue: Number.isFinite(s.totalValueBase) ? s.totalValueBase : null,
+        cost: Number.isFinite(s.totalCostBase) ? s.totalCostBase : null,
+        pnl: Number.isFinite(s.totalPnlBase) ? s.totalPnlBase : null,
+        pnlPct,
+        change7d,
+        change7dPct,
+        allocation: (Array.isArray(s.assetClasses) ? s.assetClasses : [])
+          .filter((c) => c && c.weight > 0)
+          .map((c) => ({ key: c.assetClass, valueBase: c.valueBase, weight: c.weight })),
+      }
+    }
+
+    // ---------- 待补录 / 授权横幅触发条件（纯函数）----------
+    // toBackfillItems(authorizations, sources)：券商拿不到、需人工补的数据缺口（仅提示，不写账本）。
+    // 依据授权/来源状态给出：授权过期→需重新授权后补、来源数据过期、缺少凭据待重新授权。
+    function toBackfillItems(authorizations, sources) {
+      const out = []
+      const srcs = Array.isArray(sources) ? sources : []
+      for (const s of srcs) {
+        if (!s) continue
+        if (s.freshness && s.freshness.stale) {
+          out.push({ id: 'stale:' + (s.id || s.accountId), kind: 'stale', label: s.name || s.accountId || '来源', reason: s.freshness.reasonLabel || '数据过期', days: s.freshness.days ?? null })
+        } else if (s.credentialsConfigured === false) {
+          out.push({ id: 'cred:' + (s.id || s.accountId), kind: 'credential', label: s.name || s.accountId || '来源', reason: '缺少凭据，需重新授权后同步' })
+        }
+      }
+      return out
+    }
+
     const T = {
-      th: (c, t) => h('th', { style: { textAlign: 'left', padding: '0 12px 10px', fontSize: 10.5, letterSpacing: .7, color: t.sub, fontWeight: 700, borderBottom: '1px solid ' + t.border, whiteSpace: 'nowrap' } }, c),
+      th: (c, t) => h('th', { style: { textAlign: 'left', padding: '0 12px 10px', fontSize: 11, letterSpacing: .2, color: t.sub, fontWeight: 600, borderBottom: '1px solid ' + t.border, whiteSpace: 'nowrap' } }, c),
       td: (c, t, extra) => h('td', { style: Object.assign({ padding: '11px 12px', fontSize: 13, color: t.text, borderBottom: '1px solid ' + t.border, verticalAlign: 'middle' }, extra || {}) }, c),
-      btn: (t, active) => ({ padding: '7px 14px', fontSize: 12.5, borderRadius: 999, minHeight: 34, fontWeight: 650, cursor: 'pointer', border: '1px solid ' + (active ? 'transparent' : t.border), background: active ? 'linear-gradient(135deg,' + t.accent + ',' + t.accent2 + ')' : t.card, color: active ? '#fff' : t.text, boxShadow: active ? '0 8px 18px ' + t.accent + '33' : t.shadow }),
-      input: (t) => ({ padding: '8px 11px', fontSize: 13, borderRadius: 11, border: '1px solid ' + t.border, background: t.input, color: t.text, outline: 'none', width: '100%', boxSizing: 'border-box' }),
-      card: (t) => ({ background: t.card, border: '1px solid ' + t.border, borderRadius: 20, padding: 18, boxShadow: t.shadow, overflowX: 'auto' }),
-      label: (t) => ({ fontSize: 11.5, color: t.sub, marginBottom: 5, display: 'block', fontWeight: 650 }),
+      btn: (t, active) => ({ padding: '7px 13px', fontSize: 12.5, borderRadius: 8, minHeight: 34, fontWeight: active ? 600 : 500, cursor: 'pointer', border: '1px solid ' + (active ? t.accent : (t.borderStrong || t.border)), background: active ? t.accent : t.card, color: active ? '#fff' : t.text, boxShadow: t.shadow, transition: 'background .14s ease, border-color .14s ease' }),
+      input: (t) => ({ padding: '8px 11px', fontSize: 13, borderRadius: 8, border: '1px solid ' + (t.borderStrong || t.border), background: t.input, color: t.text, outline: 'none', width: '100%', boxSizing: 'border-box' }),
+      card: (t) => ({ background: t.card, border: '1px solid ' + t.border, borderRadius: 12, padding: 18, boxShadow: t.shadow, overflowX: 'auto' }),
+      label: (t) => ({ fontSize: 11.5, color: t.sub, marginBottom: 5, display: 'block', fontWeight: 600 }),
     }
 
     // ---------- main page ----------
@@ -334,17 +487,25 @@ window.__ModuleLoader__.load({
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, (NAV_PATHS[id] || []).map((d, i) => h('path', { key: i, d })))
     }
 
+    const SUB_LABELS = { dashboard: '仪表盘', accounts: '账户', holdings: '持仓', trades: '流水', analysis: '分析', manual: '补录', history: '历史流水', connections: '券商连接与授权', members: '成员与跨账户授权', audit: '审计', life: '生活账单', advanced: '高级设置' }
+    const SUB_HINTS = {
+      dashboard: '我的数据中枢仪表盘', accounts: '账户账本', holdings: '持仓账本', trades: '流水账本',
+      analysis: '分析（含高级指标）', manual: '人工补录与批量导入', history: '历史流水回补',
+      connections: '券商连接与授权', members: '成员与跨账户授权 · 对外 MCP 接入密钥', audit: '访问审计', life: '生活账单与预算', advanced: '行情源 / 汇率 / 重分析',
+    }
     function PortfolioPage() {
-      const dark = useIsDark(); const t = palette(dark)
-      const [tab, setTabRaw] = React.useState('overview')
+      const t = palette()
+      // 三块主区（数据 / 补录 / 授权与设置）下的子标签；默认落在数据仪表盘。
+      const [tab, setTabRaw] = React.useState('dashboard')
       const [detailId, setDetailId] = React.useState('')
-      const [chatOpen, setChatOpen] = React.useState(true)
+      // 资产助手默认收起：只读问答，改为次级入口，不占主视线。
+      const [chatOpen, setChatOpen] = React.useState(false)
       const setTab = id => { setDetailId(''); setTabRaw(id) }
       const openAccount = id => { setTabRaw('accounts'); setDetailId(id || '') }
       const [state, setState] = React.useState(null)
       const [err, setErr] = React.useState('')
       const [busy, setBusy] = React.useState(false)
-      // 全局授权过期横幅：来源与授权来自 /sources，15s 轮询，与账户页共用同一份数据口径。
+      // 全局授权过期横幅 + 待补录提醒：来源与授权来自 /sources，15s 轮询，与账户页共用同一份数据。
       const [sources, refreshSources, authorizations] = useSources()
       const [reauthAuth, setReauthAuth] = React.useState(null)
       // 语言切换：模块级 LANG + 订阅，切换后整棵树按新语言重渲染。
@@ -373,73 +534,85 @@ window.__ModuleLoader__.load({
         finally { setBusy(false) }
       }
 
-      const tabs = [['overview', '总览'], ['accounts', '账户'], ['holdings', '持仓'], ['trades', '流水'], ['analysis', '分析'], ['settings', '设置']]
       React.useEffect(() => {
         const timer = setInterval(() => { if (!document.hidden) reload() }, 15000)
         return () => clearInterval(timer)
       }, [reload])
       const detailAccount = detailId && state ? state.ledger.accounts.find(a => a.id === detailId) : null
-      const title = detailAccount ? detailAccount.name : tabs.find(x => x[0] === tab)?.[1] || '资产总览'
-      return h('div', { className: 'wealth-shell', style: { height: '100%', overflow: 'hidden', background: t.bg, padding: 14, color: t.text, '--wealth-accent': t.accent, '--wealth-accent2': t.accent2, '--wealth-border': t.border, '--wealth-panel': t.panel, '--wealth-card': t.card, '--wealth-text': t.text, '--wealth-sub': t.sub, '--wealth-soft': t.soft, '--wealth-hover': t.hover, '--wealth-scroll': t.scroll, '--wealth-shadow': t.shadow, '--wealth-shell': t.shell } },
+      const primary = primaryOfSub(tab)
+      const subDef = IA.primary.find((g) => g.id === primary) || { subs: [] }
+      const reauthItems = reauthBanners(authorizations, sources)
+      const backfillItems = toBackfillItems(authorizations, sources)
+      const holdingsCount = state?.ledger?.holdings?.length || 0
+      // 顶栏徽标：待补录 / 过期数，给出主区一级信号（无则不放）。
+      const primaryBadge = (id) => {
+        if (id === 'data') return holdingsCount ? { text: String(holdingsCount), tone: 'neutral' } : null
+        if (id === 'manual') return backfillItems.length ? { text: '待补 ' + backfillItems.length, tone: 'warn' } : null
+        if (id === 'settings') return reauthItems.length ? { text: '过期 ' + reauthItems.length, tone: 'err' } : null
+        return null
+      }
+      const mcpOnline = true
+      const goReauth = (item) => setReauthAuth(authorizations.find((a) => a.id === item.authId) || { id: item.authId, connector: item.connector, label: item.label })
+
+      const content = !state ? h('div', { className: 'wealth-empty', role: 'status' }, h('span', { className: 'wealth-empty-mark' }, '◈'), '正在整理数据中枢…')
+        : tab === 'dashboard' ? h(Dashboard, { t, state, call, busy, navigate: setTab, openAccount, sources, authorizations, backfillItems, onReauth: goReauth })
+        : tab === 'accounts' ? (detailAccount ? h(AccountDetail, { key: detailAccount.id, t, state, call, busy, reload, accountId: detailAccount.id, back: () => setDetailId('') }) : h(AccountsHub, { t, state, call, busy, reload, openAccount }))
+        : tab === 'holdings' ? h(Holdings, { t, state, call, busy, reload })
+        : tab === 'trades' ? h(Trades, { t, state, call, busy, openAccount })
+        : tab === 'analysis' ? h(Analysis, { t, state, navigate: setTab })
+        : tab === 'manual' ? h(ManualEntryHub, { t, state, call, busy, navigate: setTab })
+        : tab === 'history' ? h(HistoryImport, { t, state, busy, reload })
+        : tab === 'connections' ? h(DataSources, { t, state, call, busy, reload, openAccounts: () => setTab('accounts'), openHistory: () => setTab('history') })
+        : tab === 'members' ? h('div', null, h(Members, { t }), h(SharingSection, { t, state }), h(ExternalMcpSection, { t, state }))
+        : tab === 'audit' ? h(SharingSection, { t, state })
+        : tab === 'life' ? h(LifeBills, { t, state })
+        : h(Settings, { t, state, call, busy, reload })
+
+      return h('div', { className: 'wealth-shell', style: { height: '100%', overflow: 'hidden', background: t.bg, color: t.text, '--wealth-accent': t.accent, '--wealth-accent2': t.accent2, '--wealth-border': t.border, '--wealth-panel': t.panel, '--wealth-card': t.card, '--wealth-text': t.text, '--wealth-sub': t.sub, '--wealth-soft': t.soft, '--wealth-hover': t.hover, '--wealth-scroll': t.scroll, '--wealth-shadow': t.shadow, '--wealth-shell': t.shell } },
         h('style', null, WEALTH_CSS),
         h('div', { className: 'wealth-frame' },
-          h('aside', { className: 'wealth-rail' },
-            h('div', { className: 'wealth-brand' },
-              h('span', { className: 'wealth-logo', 'aria-hidden': true }),
-              h('div', null,
-                h('div', { style: { fontSize: 16, fontWeight: 780, letterSpacing: -.3 } }, '资产账本'),
-                h('div', { style: { fontSize: 9, letterSpacing: 1.6, color: t.sub, fontWeight: 700, marginTop: 1 } }, 'WEALTH LEDGER'))),
-            h('div', { style: { fontSize: 10, letterSpacing: 1.4, color: t.sub, fontWeight: 700, padding: '12px 12px 6px' } }, '菜单'),
-            h('nav', { className: 'wealth-navlist', 'aria-label': '资产导航' },
-              tabs.map(([id, name]) => h('button', { key: id, className: 'wealth-nav', 'aria-current': tab === id ? 'page' : undefined, onClick: () => setTab(id) },
-                h(NavIcon, { id }), h('span', { className: 'wealth-nav-label' }, name)))),
-            h('div', { style: { flex: 1, minHeight: 10 } }),
-            h('div', { className: 'wealth-rail-foot' },
-              h('button', { className: 'wealth-nav', onClick: reload, disabled: busy, title: '刷新账本' }, h(NavIcon, { id: 'refresh' }), h('span', { className: 'wealth-nav-label' }, '刷新账本')),
-              h('button', { className: 'wealth-nav', 'aria-pressed': chatOpen, onClick: () => setChatOpen(!chatOpen), title: '资产助手' }, h(NavIcon, { id: 'chat' }), h('span', { className: 'wealth-nav-label' }, chatOpen ? '收起助手' : '资产助手')),
-              h('div', { style: { textAlign: 'center', fontSize: 9.5, color: t.sub, padding: '8px 0 2px', letterSpacing: .3 } }, 'dsh-wealth' + (state?.version ? ' v' + state.version : '')))),
+          // ---- 顶栏：品牌 + 三大一级区 + 右侧状态 ----
+          h('header', { className: 'wealth-topbar' },
+            h('div', { className: 'wealth-topbar-left' },
+              h('div', { className: 'wealth-brand' },
+                h('span', { className: 'wealth-logo', 'aria-hidden': true }),
+                h('div', null,
+                  h('div', { style: { fontSize: 15.5, fontWeight: 700, letterSpacing: -.3, lineHeight: 1.1 } }, 'dsh-wealth'),
+                  h('div', { style: { fontSize: 9.5, letterSpacing: 1.4, color: t.sub, fontWeight: 600, marginTop: 2 } }, 'DATA HUB'))),
+              h('nav', { className: 'wealth-primary-tabs', 'aria-label': '主导航' },
+                IA.primary.map((g) => {
+                  const badge = primaryBadge(g.id)
+                  return h('button', { key: g.id, className: 'wealth-ptab', 'aria-current': primary === g.id ? 'page' : undefined, onClick: () => setTab(firstTabOfPrimary(g.id)) },
+                    g.label,
+                    badge ? h('span', { className: 'wealth-ptab-badge ' + badge.tone }, badge.text) : null)
+                })),
+            ),
+            h('div', { className: 'wealth-topbar-right' },
+              h('span', { className: 'wealth-mcp-pill', title: '只读 MCP / HTTP 接口在线' }, h('i', { className: 'wealth-dot dot-ok' }), 'MCP 只读在线'),
+              h('button', { style: { ...T.btn(t, false), minHeight: 30, padding: '5px 10px' }, onClick: toggleLang, title: LANG === 'zh' ? 'Switch to English' : '切换到中文' }, LANG === 'zh' ? 'EN' : '中文'),
+              h('button', { style: { ...T.btn(t, false), minHeight: 30, padding: '5px 10px' }, onClick: reload, disabled: busy, title: '刷新' }, '刷新'),
+              h('button', { style: { ...T.btn(t, chatOpen), minHeight: 30, padding: '5px 10px' }, onClick: () => setChatOpen(!chatOpen), 'aria-pressed': chatOpen, title: '资产助手（只读问答）' }, chatOpen ? '收起助手' : '资产助手'))),
           h('div', { className: 'wealth-body' },
             h('main', { className: 'wealth-main' },
               h('header', { className: 'wealth-page-head' },
                 h('div', null,
-                  h('h1', { className: 'wealth-title' }, title),
+                  h('div', { className: 'wealth-eyebrow' }, primary === 'data' ? 'DATA' : primary === 'manual' ? 'MANUAL ENTRY' : 'ACCESS & SETTINGS'),
+                  h('h1', { className: 'wealth-title' }, detailAccount ? detailAccount.name : (SUB_HINTS[tab] || SUB_LABELS[tab] || '数据中枢')),
                   h('div', { style: { fontSize: 12, color: t.sub, marginTop: 2 } }, state?.summary ? (detailAccount ? (detailAccount.currency + ' · 单账户视图') : '全部账户 · 本位币 ' + state.summary.baseCurrency) : '连接你的资产，建立清晰全貌')),
-                h('div', { style: { display: 'flex', gap: 8 } },
-                  h('button', { style: T.btn(t, false), onClick: toggleLang, title: LANG === 'zh' ? 'Switch to English' : '切换到中文' }, LANG === 'zh' ? 'EN' : '中文'),
-                  h('button', { style: T.btn(t, false), onClick: reload, disabled: busy, title: '刷新账本' }, '刷新'),
-                  h('button', { style: T.btn(t, chatOpen), onClick: () => setChatOpen(!chatOpen), 'aria-pressed': chatOpen }, chatOpen ? '收起助手' : '资产助手'))),
+                tab === 'dashboard' ? h('div', { className: 'wealth-head-actions' },
+                  h('button', { style: T.btn(t, false), onClick: reload, disabled: busy }, '刷新全部券商'),
+                  h('button', { style: T.btn(t, true), onClick: () => setTab('manual') }, '＋ 人工补录 / CSV 导入')) : null),
               err ? h('div', { role: 'alert', style: { ...T.card(t), borderColor: t.red, color: t.red, marginBottom: 12 } }, err) : null,
-              h(ReauthBanner, { t, items: reauthBanners(authorizations, sources), onReauth: (item) => setReauthAuth(authorizations.find((a) => a.id === item.authId) || { id: item.authId, connector: item.connector, label: item.label }) }),
-              !state ? h('div', { className: 'wealth-empty', role: 'status' }, h('span', { className: 'wealth-empty-mark' }, '◈'), '正在整理资产全貌…') :
-                tab === 'overview' ? h(Overview, { t, state, call, busy, navigate: setTab, openAccount }) :
-                tab === 'analysis' ? h(Analysis, { t, state, navigate: setTab }) :
-                tab === 'accounts' ? (detailAccount ? h(AccountDetail, { key: detailAccount.id, t, state, call, busy, reload, accountId: detailAccount.id, back: () => setDetailId('') }) : h(AccountsHub, { t, state, call, busy, reload, openAccount })) :
-                tab === 'holdings' ? h(Holdings, { t, state, call, busy, reload }) :
-                tab === 'trades' ? h(Trades, { t, state, call, busy, openAccount }) :
-                h(Settings, { t, state, call, busy, reload }),
-              h('footer', { style: { marginTop: 24, fontSize: 10, color: t.sub, lineHeight: 1.8 } }, '账本保存在本机 · 估值以已录入价格和汇率计算', h('br'), '资产助手使用 DSH 默认模型，提问时附带当前账本。')),
+              h(ReauthBanner, { t, items: reauthItems, onReauth: goReauth }),
+              subDef.subs.length > 1 ? h('nav', { className: 'wealth-subpills', 'aria-label': primary === 'data' ? '数据子标签' : primary === 'manual' ? '补录子标签' : '授权与设置子标签' },
+                subDef.subs.map((id) => h('button', { key: id, className: 'wealth-subpill', 'aria-current': tab === id ? 'page' : undefined, onClick: () => setTab(id) }, SUB_LABELS[id] || id))) : null,
+              content,
+              h('footer', { style: { marginTop: 24, fontSize: 10, color: t.sub, lineHeight: 1.8 } }, '账本保存在本机 · 估值以已录入价格和汇率计算', h('br'), '资产助手为只读问答；写入账本请让外部 Agent 走 MCP + 授权。', state?.version ? ' · dsh-wealth v' + state.version : '')),
             state && chatOpen ? h(Chat, { t, state, reload, busy }) : null),
           reauthAuth ? h(AddAccountModal, { t, state, call, busy, reload, authorizations, reauthAuth, onClose: () => { setReauthAuth(null); refreshSources() }, onCreated: () => { setReauthAuth(null); refreshSources(); reload() } }) : null))
     }
 
-    function Spark({ t, values, color, height = 46 }) {
-      if (!values || values.length < 2) return null
-      const width = 160
-      const lo = Math.min(...values)
-      const hi = Math.max(...values)
-      const span = hi - lo || 1
-      const pts = values.map((v, i) => [(i / (values.length - 1)) * width, height - 4 - ((v - lo) / span) * (height - 8)])
-      const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ')
-      const area = line + ' L' + width + ',' + height + ' L0,' + height + ' Z'
-      const gid = 'zw-kpi-' + String(color).replace('#', '')
-      return h('svg', { viewBox: '0 0 ' + width + ' ' + height, width: '100%', height, preserveAspectRatio: 'none', 'aria-hidden': true, style: { display: 'block' } },
-        h('defs', null, h('linearGradient', { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 },
-          h('stop', { offset: '0%', stopColor: color, stopOpacity: .3 }),
-          h('stop', { offset: '100%', stopColor: color, stopOpacity: 0 }))),
-        h('path', { d: area, fill: 'url(#' + gid + ')' }),
-        h('path', { d: line, fill: 'none', stroke: color, strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }))
-    }
-
+    
     // 单条授权是否需要重新授权：优先用后端算好的字段；旧快照/测试桩缺失时按同一口径现算。
     // 口径 = lastError（授权异常）/ credentialsConfigured=false（待重新授权）/ 绑定来源 needsReauth。
     function authNeedsReauth(auth, sources) {
@@ -463,90 +636,131 @@ window.__ModuleLoader__.load({
         }]
       })
     }
-    function Overview({ t, state, call, busy, navigate, openAccount }) {
+    // 首屏 = 数据中枢仪表盘：先处理「授权异常」与「待补录缺口」，再给出简版分析、8 券商连通矩阵与 MCP 只读能力。
+    function Dashboard({ t, state, call, busy, navigate, openAccount, sources = [], authorizations = [], backfillItems = [], onReauth }) {
       const s = state.summary, db = state.ledger, cur = s.baseCurrency
-      const positiveTotal = s.accounts.reduce((sum, a) => sum + Math.max(0, a.valueBase || 0), 0)
-      const history = (s.history || []).filter(x => x.baseCurrency === cur && Number.isFinite(x.totalValueBase))
-      const histValues = history.map(x => x.totalValueBase)
-      const lastV = histValues.length ? histValues[histValues.length - 1] : s.totalValueBase
-      const prevV = histValues.length > 7 ? histValues[histValues.length - 8] : (histValues.length > 1 ? histValues[0] : null)
-      const trend = prevV != null ? lastV - prevV : null
-      const trendPct = prevV ? trend / prevV : null
-      // 类型计数只统计实际存在的类型（与账户页分组一致，空分类不展示）。
-      const typeCounts = ACCOUNT_GROUP_DEFS.map((def) => ({
-        label: def.label,
-        count: s.accounts.filter((a) => { const acc = db.accounts.find((x) => x.id === a.accountId); return accountGroup(acc && acc.type) === def.id }).length,
-      })).filter((x) => x.count > 0)
+      const lite = pickLiteAnalysis(s, s.history || [])
       const [digest, setDigest] = React.useState(null)
       const todayKey = new Date().toISOString().slice(0, 10)
-      // 每日提醒：当天首次打开时显示一次，点「知道了」后当天不再出现，次日自动恢复。
-      const [digestHidden, setDigestHidden] = React.useState(() => {
-        try { return localStorage.getItem('wealth-digest-dismissed') === todayKey } catch { return false }
-      })
-      const dismissDigest = () => {
-        setDigestHidden(true)
-        try { localStorage.setItem('wealth-digest-dismissed', todayKey) } catch { /* ignore */ }
-      }
+      const [digestHidden, setDigestHidden] = React.useState(() => { try { return localStorage.getItem('wealth-digest-dismissed') === todayKey } catch { return false } })
+      const dismissDigest = () => { setDigestHidden(true); try { localStorage.setItem('wealth-digest-dismissed', todayKey) } catch { /* ignore */ } }
       React.useEffect(() => {
         let live = true
         fetch('/portfolio/api/digest?days=7', { headers: { accept: 'application/json' } }).then(r => r.json()).then(d => { if (live && d.ok) setDigest(d) }).catch(() => {})
         return () => { live = false }
       }, [db.updatedAt])
-      const pill = (up, text) => h('span', { style: { display: 'inline-flex', alignItems: 'center', padding: '3px 9px', borderRadius: 999, fontSize: 11.5, fontWeight: 700, fontVariantNumeric: 'tabular-nums', background: (up ? t.green : t.red) + '18', color: up ? t.green : t.red } }, text)
-      const kpi = (opts) => h('div', { style: { background: t.card, border: '1px solid ' + t.border, borderRadius: 20, padding: '16px 18px', boxShadow: t.shadow, display: 'flex', flexDirection: 'column', gap: 7, minWidth: 0 } },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-          h('span', { style: { width: 30, height: 30, borderRadius: 10, background: (opts.color || t.accent) + '16', color: opts.color || t.accent, display: 'grid', placeItems: 'center', flex: 'none' } }, h(NavIcon, { id: opts.icon, size: 16 })),
-          h('span', { style: { fontSize: 11.5, color: t.sub, fontWeight: 650, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, opts.label)),
-        h('div', { style: { fontSize: opts.big ? 30 : 23, fontWeight: 780, letterSpacing: -.9, lineHeight: 1.1, fontVariantNumeric: 'tabular-nums', color: opts.valueColor || t.text } }, opts.value),
-        opts.sub ? h('div', { style: { fontSize: 11.5, color: t.sub, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } }, opts.sub) : null,
-        opts.spark ? h('div', { style: { marginTop: 'auto', paddingTop: 4 } }, opts.spark) : null)
-      const pnlPct = s.totalCostBase > 0 ? s.totalPnlBase / s.totalCostBase : null
       const unknownCostWarnings = (s.warnings || []).filter(w => w && w.code === 'unknown-cost').length
+      const valOfAccount = (accId) => (s.accounts.find(x => x.accountId === accId) || {}).valueBase || 0
+      const authValue = (auth) => (auth.accounts || []).reduce((sum, a) => sum + (a.imported && a.accountId ? valOfAccount(a.accountId) : 0), 0)
+      const authState = (auth) => {
+        const st = authNeedsReauth(auth, sources)
+        if (auth.lastError) return { tone: 'err', label: '授权异常' }
+        if (st.needs) return { tone: 'err', label: '需重新授权', days: st.days }
+        if (auth.credentialsConfigured === false) return { tone: 'warn', label: '待重新授权' }
+        return { tone: 'ok', label: '正常' }
+      }
+      const pnlUp = (lite.pnl || 0) >= 0
+      const kpiCard = (label, right, value, foot, opts = {}) => h('div', { className: 'wealth-kpi-card' },
+        h('div', { className: 'wealth-kpi-label' }, h('span', null, label), h('span', { className: 'wealth-mono' }, right)),
+        h('div', { className: 'wealth-kpi-val num' + (opts.tone ? ' ' + opts.tone : '') }, value),
+        h('div', { className: 'wealth-kpi-foot' }, foot))
+      const toneCls = (v) => (v == null ? '' : v >= 0 ? 'pos' : 'neg')
+      // 待补录提醒横幅（warn）：券商拿不到、需人工补的数据缺口。
+      const backfillBanner = backfillItems.length ? h('div', { className: 'wealth-banner warn' },
+        h('div', null,
+          h('div', { className: 'wealth-banner-title' }, h('i', { className: 'wealth-dot dot-warn' }), backfillItems.length + ' 项数据待人工补录'),
+          h('div', { className: 'wealth-banner-desc' }, backfillItems.slice(0, 3).map((x) => x.label + '（' + x.reason + '）').join('、'))),
+        h('button', { style: { ...T.btn(t, false), minHeight: 30, padding: '5px 12px' }, onClick: () => navigate('manual') }, '前往补录 →')) : null
+      // 配置占比（横向堆叠条 + 分格），彻底替换旧的圆环图。
+      const alloc = lite.allocation
+      const allocTotal = alloc.reduce((sum, x) => sum + (x.valueBase || 0), 0)
+      const allocColors = t.cat || [t.accent]
+      const allocationCard = h('div', { className: 'wealth-card' },
+        h('div', { className: 'wealth-card-head' },
+          h('span', { className: 'wealth-card-title' }, '资产配置占比 ', h('span', { className: 'wealth-card-sub' }, '归一化市值分布 · 按资产大类')),
+          h('span', { className: 'wealth-mono', style: { fontSize: 12, color: t.sub } }, '合计 ' + fmtMoney(lite.totalValue, cur))),
+        alloc.length ? h('div', { className: 'wealth-alloc-bar', role: 'img', 'aria-label': alloc.map((x) => assetLabel(x.key) + ' ' + (x.weight * 100).toFixed(1) + '%').join('，') },
+          alloc.map((x, i) => h('div', { key: x.key, style: { width: (x.weight * 100).toFixed(2) + '%', background: allocColors[i % allocColors.length] } }))) : null,
+        h('div', { className: 'wealth-alloc-grid' },
+          alloc.length ? alloc.map((x, i) => h('div', { key: x.key, className: 'wealth-alloc-cell' },
+            h('div', { className: 'wealth-alloc-name' }, h('i', { className: 'wealth-alloc-dot', style: { background: allocColors[i % allocColors.length] } }), assetLabel(x.key)),
+            h('div', { className: 'wealth-alloc-num num' }, fmtMoney(x.valueBase), h('span', { style: { fontSize: 12, color: t.sub, fontWeight: 500, marginLeft: 6 } }, (x.weight * 100).toFixed(1) + '%'))))
+            : h('div', { className: 'wealth-empty', style: { minHeight: 60, gridColumn: '1/-1' } }, '导入持仓后显示配置占比')))
+      // 券商连接矩阵：每条授权一张卡（正常 / 需重授权 / 待补权），点「管理」进授权与设置。
+      const brokerCard = h('div', { className: 'wealth-card' },
+        h('div', { className: 'wealth-card-head' },
+          h('span', { className: 'wealth-card-title' }, '已连接券商与授权 ', h('span', { className: 'wealth-card-sub' }, '共 ' + authorizations.length + ' 条授权')),
+          h('button', { className: 'wealth-linkbtn', onClick: () => navigate('connections') }, '管理授权与同步 →')),
+        authorizations.length ? h('div', { className: 'wealth-broker-grid' },
+          authorizations.map((auth) => {
+            const st = authState(auth)
+            const accCount = (auth.accounts || []).length
+            const importedCount = (auth.accounts || []).filter((a) => a.imported).length
+            return h('div', { key: auth.id, className: 'wealth-broker-item ' + (st.tone === 'err' ? 'expired' : st.tone === 'warn' ? 'expiring' : '') },
+              h('div', { className: 'wealth-broker-r1' },
+                h('strong', null, (auth.label || CONNECTOR_LABEL[auth.connector] || auth.connector)),
+                h('span', { className: 'wealth-badge badge-' + (st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : 'ok') }, st.label)),
+              h('div', { className: 'wealth-broker-r2' },
+                h('span', { className: 'num', style: { fontSize: 15, fontWeight: 700 } }, fmtMoney(authValue(auth), cur)),
+                st.tone === 'err' && st.days != null ? h('span', { style: { color: t.red, fontSize: 12, fontWeight: 600 } }, '缓存 ' + st.days + ' 天')
+                  : h('span', { style: { color: t.sub, fontSize: 12 } }, (CONNECTOR_LABEL[auth.connector] || auth.connector))),
+              h('div', { className: 'wealth-broker-r3' },
+                h('span', null, (accCount ? importedCount + '/' + accCount + ' 个子账户已导入' : '尚未读取子账户')),
+                st.tone === 'err' ? h('button', { className: 'wealth-linkbtn', style: { color: t.red, background: 'none', border: 0, padding: 0, cursor: 'pointer', fontWeight: 600 }, onClick: () => onReauth && onReauth({ authId: auth.id, connector: auth.connector, label: auth.label }) }, '重新授权 →')
+                  : h('button', { className: 'wealth-linkbtn', style: { background: 'none', border: 0, padding: 0, cursor: 'pointer', color: t.accent, fontWeight: 600 }, onClick: () => navigate('connections') }, '管理 →')))
+          })) : h('div', { className: 'wealth-empty' },
+          h('span', { className: 'wealth-empty-mark' }, '▣'),
+          h('strong', { style: { fontSize: 15, fontWeight: 500, color: t.text } }, '还没有连接券商'),
+          h('div', { style: { fontSize: 12, color: t.sub, maxWidth: 420, lineHeight: 1.7 } }, '连接券商后自动拉取账户、持仓与流水，归一化为一份 CNY 账本；券商拿不到的数据再到这里手动补录。'),
+          h('button', { style: { ...T.btn(t, true), marginTop: 9 }, onClick: () => navigate('connections') }, '去连接券商')))
+      // MCP 只读能力卡：告诉人「Agent 能读到什么」。
+      const mcpCard = h('div', { className: 'wealth-card' },
+        h('div', { className: 'wealth-card-head' },
+          h('span', { className: 'wealth-card-title' }, 'AI Agent 可读取接口 ', h('span', { className: 'wealth-card-sub' }, 'MCP / HTTP 只读')),
+          h('span', { className: 'wealth-badge badge-ok' }, '只读在线')),
+        [['wealth.state', db.accounts.length + ' 个账户 · ' + db.holdings.length + ' 项持仓明细'],
+          ['wealth.summary', '总资产、资产大类与盈亏汇总'],
+          ['wealth.analysis', '简版收益、近 7 天与敞口分析'],
+          ['wealth.digest', '每日定时投研摘要']].map(([code, desc]) => h('div', { key: code, className: 'wealth-mcp-endpoint' },
+          h('div', null, h('div', { className: 'wealth-mcp-code' }, code), h('div', { className: 'wealth-mcp-desc' }, desc)),
+          h('span', { className: 'wealth-badge badge-ok' }, '就绪'))),
+        h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid ' + t.border, fontSize: 12, color: t.sub, display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' } },
+          h('span', null, '对外只读；写入由人在「补录」或外部 Agent 走 MCP + 授权完成'),
+          h('button', { className: 'wealth-linkbtn', style: { background: 'none', border: 0, padding: 0, cursor: 'pointer', color: t.accent, fontWeight: 600 }, onClick: () => navigate('members') }, '配置权限 →')))
+      // 次级折叠：资产助手（只读问答）/ 高级分析 / 生活账单，全部降权但仍可达。
+      const foldRow = h('div', { className: 'wealth-fold-row' },
+        h('details', { className: 'wealth-fold-card' },
+          h('summary', null, h('span', null, '资产助手 · 只读问答（不可改账本）'), h('span', { className: 'wealth-badge badge-neutral' }, '只读')),
+          h('div', { className: 'wealth-fold-content' }, h('span', null, '仅基于 MCP 归一化快照做查询问答，无写入权限；需要改账本请走「补录」或外部 Agent。'))),
+        h('details', { className: 'wealth-fold-card' },
+          h('summary', null, h('span', null, '高级分析（TWR / XIRR / 回撤 / 资金流）'), h('span', { style: { color: t.sub, fontWeight: 400 } }, '在「分析」展开 ▾')),
+          h('div', { className: 'wealth-fold-content' }, h('div', null, 'TWR / XIRR / 最大回撤 / 资金流等重指标已收进「分析」页的高级折叠区，不在首屏占位。'),
+            h('button', { className: 'wealth-linkbtn', style: { background: 'none', border: 0, padding: 0, cursor: 'pointer', color: t.accent, fontWeight: 500, textAlign: 'left' }, onClick: () => navigate('analysis') }, '进入「分析 → 高级」→'))),
+        h('details', { className: 'wealth-fold-card' },
+          h('summary', null, h('span', null, '生活账单与预算'), h('span', { style: { color: t.sub, fontWeight: 400 } }, '次级模块 ▾')),
+          h('div', { className: 'wealth-fold-content' }, h('div', null, '微信 / 支付宝账单归类与月度预算独立归档，不混入投资净值。'),
+            h('button', { className: 'wealth-linkbtn', style: { background: 'none', border: 0, padding: 0, cursor: 'pointer', color: t.accent, fontWeight: 500, textAlign: 'left' }, onClick: () => navigate('life') }, '打开「生活账单」→'))))
       const digestLines = (digest && digest.lines) || []
       return h('div', null,
-        (s.warnings || []).length ? h('details', { style: { background: t.red + '0d', border: '1px solid ' + t.red + '30', borderRadius: 14, padding: '10px 14px', marginBottom: 14, color: t.sub, fontSize: 12 } },
-          h('summary', { style: { cursor: 'pointer', color: t.red, fontWeight: 650 } }, '估值提示 · ' + s.warnings.length + ' 项价格或汇率信息需要核对'),
-          unknownCostWarnings ? h('div', { style: { marginTop: 8 } }, unknownCostWarnings + ' 条持仓成本未知，未计入成本与盈亏') : null,
-          s.warnings.filter(w => !w || w.code !== 'unknown-cost').map((w, i) => { const position = db.holdings.find(p => p.id === w.holdingId); const ins = db.instruments.find(x => x.id === position?.instrumentId); return h('div', { key: i, style: { marginTop: 8 } }, (ins ? ins.name + ' · ' : '') + w.message) })) : null,
-        h('div', { className: 'wealth-kpis' },
-          kpi({ label: '总资产 · ' + cur, icon: 'holdings', value: fmtMoney(s.totalValueBase), big: true,
-            sub: trend != null ? pill(trend >= 0, (trend >= 0 ? '▲ ' : '▼ ') + fmtMoney(Math.abs(trend)) + ' · ' + fmtPct(trendPct) + ' 近 7 天') : pill(s.totalPnlBase >= 0, (s.totalPnlBase >= 0 ? '▲ ' : '▼ ') + fmtPct(pnlPct)),
-            spark: h(Spark, { t, values: histValues, color: t.accent }) }),
-          kpi({ label: '持仓成本', icon: 'analysis', value: fmtMoney(s.totalCostBase), color: t.terra,
-            sub: h('span', null, db.holdings.length + ' 项持仓 · ' + db.accounts.length + ' 个账户') }),
-          kpi({ label: '浮动盈亏', icon: 'overview', value: fmtMoney(s.totalPnlBase), color: s.totalPnlBase >= 0 ? t.green : t.red, valueColor: s.totalPnlBase >= 0 ? t.green : t.red,
-            sub: h('span', null, '成本回报 ' + fmtPct(pnlPct) + (s.holdingsWithoutCost ? ' · ' + s.holdingsWithoutCost + ' 条成本未知' : '')) }),
-          kpi({ label: '账户 / 持仓', icon: 'accounts', value: db.accounts.length + ' / ' + db.holdings.length, color: t.accent2 || t.accent,
-            sub: h('span', null, typeCounts.map((x) => x.count + ' ' + x.label).join(' · ')) })),
-        h(DashboardCharts, { t, state, call, busy }),
-        digest && !digestHidden ? h('div', { role: 'status', style: { display: 'flex', alignItems: 'flex-start', gap: 10, background: t.accentSoft || t.soft, border: '1px solid ' + t.accent + '30', borderRadius: 16, padding: '11px 15px', marginBottom: 16 } },
+        backfillBanner,
+        h('div', { className: 'wealth-kpi-strip' },
+          kpiCard('归一化总资产', cur, fmtMoney(lite.totalValue), h('span', { className: 'num ' + toneCls(lite.change7d) }, lite.change7d != null ? (lite.change7d >= 0 ? '▲ ' : '▼ ') + fmtMoney(Math.abs(lite.change7d)) + ' · ' + fmtPct(lite.change7dPct) + ' 近 7 天' : (db.accounts.length + ' 个账户 · ' + db.holdings.length + ' 项持仓'))),
+          kpiCard('持仓成本', '成本基准', fmtMoney(lite.cost), h('span', { style: { color: t.sub } }, db.holdings.length + ' 项持仓')),
+          kpiCard('累计浮动盈亏', '总收益率', fmtMoney(lite.pnl), h('span', { className: 'num ' + toneCls(lite.pnl) }, fmtPct(lite.pnlPct)), { tone: pnlUp ? 'pos' : 'neg' }),
+          kpiCard('近 7 天变化', '7D', fmtMoney(lite.change7d), h('span', { className: 'num ' + toneCls(lite.change7d) }, fmtPct(lite.change7dPct)), { tone: toneCls(lite.change7d) })),
+        digest && !digestHidden ? h('div', { role: 'status', style: { display: 'flex', alignItems: 'flex-start', gap: 10, background: t.accentSoft, border: '1px solid ' + t.accentBorder, borderRadius: 12, padding: '11px 15px', marginBottom: 16 } },
           h('span', { style: { color: t.accent, flex: 'none', marginTop: 1 } }, h(NavIcon, { id: 'spark', size: 17 })),
           h('div', { style: { flex: 1, minWidth: 0 } },
-            h('div', { style: { fontSize: 10.5, fontWeight: 750, letterSpacing: .8, color: t.accent, marginBottom: 2 } }, '今日提醒' + (digest.date ? ' · ' + digest.date : '')),
-            digestLines.length ? h('div', { style: { fontSize: 12.5, color: t.text, lineHeight: 1.7 } }, digestLines[0]) : null,
-            digestLines.length > 1 ? h('div', { style: { fontSize: 11.5, color: t.sub, lineHeight: 1.7, marginTop: 2 } }, digestLines.slice(1).join(' · ')) : null),
+            h('div', { style: { fontSize: 10.5, fontWeight: 700, letterSpacing: .8, color: t.accent, marginBottom: 2 } }, '今日提醒' + (digest.date ? ' · ' + digest.date : '')),
+            digestLines.length ? h('div', { style: { fontSize: 12.5, color: t.text, lineHeight: 1.7 } }, digestLines[0]) : null),
           h('button', { style: { ...T.btn(t, false), padding: '3px 9px', fontSize: 11, minHeight: 26 }, onClick: dismissDigest }, '知道了')) : null,
-        h('section', { style: { background: t.card, border: '1px solid ' + t.border, borderRadius: 20, padding: '16px 18px', boxShadow: t.shadow }, 'aria-label': '我的账户' },
-          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
-            h('strong', { style: { fontSize: 15, fontWeight: 750, flex: 1 } }, '我的账户'),
-            h('span', { style: { fontSize: 11, fontWeight: 700, color: t.accent, background: t.accentSoft || t.soft, borderRadius: 999, padding: '2px 9px' } }, db.accounts.length),
-            h('button', { style: T.btn(t, false), onClick: () => navigate('accounts') }, '管理账户 ↗')),
-          !s.accounts.length ? h('div', { className: 'wealth-empty' },
-            h('span', { className: 'wealth-empty-mark' }, '▣'),
-            h('strong', { style: { fontSize: 16, fontWeight: 500, color: t.text } }, '三步，拥有一个完整的资产管家'),
-            h('div', { style: { display: 'grid', gap: 6, textAlign: 'left', maxWidth: 380, fontSize: 12, lineHeight: 1.7 } },
-              h('div', null, h('strong', { color: t.text }, '① 连接券商'), '　同花顺投资账本 / 富途 / 长桥 / IB，一次登录自动同步账户、持仓与流水'),
-              h('div', null, h('strong', { color: t.text }, '② 导入账单'), '　微信 / 支付宝 CSV 自动归类，补齐生活账本'),
-              h('div', null, h('strong', { color: t.text }, '③ 问资产助手'), '　让 AI 核对数据、补录流水、生成分析与提醒')),
-            h('button', { style: { ...T.btn(t, true), marginTop: 9 }, onClick: () => navigate('accounts') }, '开始 · 添加账户')) : s.accounts.map((a, i) => {
-            const account = db.accounts.find(x => x.id === a.accountId)
-            const share = positiveTotal ? Math.max(0, a.valueBase || 0) / positiveTotal * 100 : 0
-            return h('div', { key: a.accountId, className: 'wealth-account-row', role: 'button', tabIndex: 0, title: '查看账户详情', style: { cursor: 'pointer' }, onClick: () => openAccount(a.accountId), onKeyDown: e => { if (e.key === 'Enter') openAccount(a.accountId) } },
-              h('div', { className: 'wealth-account-badge', style: i % 2 ? { color: t.terra, background: t.panel } : {} }, (account?.name || '账').slice(0, 1)),
-              h('div', null, h('div', { style: { fontSize: 13, fontWeight: 650 } }, account?.name || a.accountId), h('div', { style: { color: t.sub, fontSize: 11, marginTop: 3 } }, (account?.currency || cur) + ' · ' + a.holdings + ' 项持仓')),
-              h('div', { className: 'wealth-account-allocation', style: { padding: '0 22px' } }, h('div', { style: { fontSize: 10, color: t.sub } }, '资产占比 ' + share.toFixed(1) + '%'), h('div', { className: 'wealth-bar' }, h('i', { style: { width: share + '%' } }))),
-              h('div', { style: { textAlign: 'right', fontVariantNumeric: 'tabular-nums' } }, h('strong', { style: { fontSize: 14, fontWeight: 650 } }, fmtMoney(a.valueBase, cur)), h('div', { style: { fontSize: 11, marginTop: 3, color: a.pnlBase >= 0 ? t.green : t.red } }, '浮盈 ' + fmtMoney(a.pnlBase, cur))))
-          })))
+        allocationCard,
+        h('div', { className: 'wealth-dash-split' }, brokerCard, mcpCard),
+        (s.warnings || []).length ? h('details', { style: { background: t.warnSoft, border: '1px solid ' + t.warnBorder, borderRadius: 12, padding: '10px 14px', marginTop: 16, color: t.sub, fontSize: 12 } },
+          h('summary', { style: { cursor: 'pointer', color: t.warn, fontWeight: 600 } }, '估值提示 · ' + s.warnings.length + ' 项价格或汇率信息需要核对'),
+          unknownCostWarnings ? h('div', { style: { marginTop: 8 } }, unknownCostWarnings + ' 条持仓成本未知，未计入成本与盈亏') : null,
+          s.warnings.filter(w => !w || w.code !== 'unknown-cost').map((w, i) => { const position = db.holdings.find(p => p.id === w.holdingId); const ins = db.instruments.find(x => x.id === position?.instrumentId); return h('div', { key: i, style: { marginTop: 8 } }, (ins ? ins.name + ' · ' : '') + w.message) })) : null,
+        foldRow)
     }
     function Analysis({ t, state, navigate, fixedAccounts, onBackfill }) {
       const [sel, setSel] = React.useState([])
@@ -708,9 +922,19 @@ window.__ModuleLoader__.load({
       const row = (label, value, tone) => h('div', { style: { display: 'flex', justifyContent: 'space-between', padding: '7px 0', borderBottom: '1px solid ' + t.border, fontSize: 12.5 } },
         h('span', { style: { color: t.sub } }, label), h('strong', { style: { color: tone || t.text, fontVariantNumeric: 'tabular-nums' } }, value))
       const tag = (text, color) => h('span', { style: { display: 'inline-block', padding: '2px 7px', borderRadius: 999, fontSize: 10.5, background: color || t.panel, color: t.sub, marginLeft: 6 } }, text)
+      const lite = pickLiteAnalysis(state.summary, state.summary?.history || [])
       return h('div', null,
         picker,
         h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 14 } },
+          kpi('总资产', fmtMoney(lite.totalValue) + ' ' + a.baseCurrency, (state.ledger?.accounts?.length || 0) + ' 个账户 · 归一化市值', t.text),
+          kpi('持仓成本', fmtMoney(lite.cost) + ' ' + a.baseCurrency, '成本基准 · ' + (state.ledger?.holdings?.length || 0) + ' 项持仓', t.text),
+          kpi('浮动盈亏', fmtMoney(lite.pnl) + ' ' + a.baseCurrency, fmtPct(lite.pnlPct), (lite.pnl || 0) >= 0 ? t.green : t.red),
+          kpi('近 7 天变化', (lite.change7d == null ? '—' : fmtMoney(lite.change7d)) + ' ' + a.baseCurrency, fmtPct(lite.change7dPct), (lite.change7d == null ? t.text : lite.change7d >= 0 ? t.green : t.red))),
+        h('div', { className: 'wealth-adv-note', style: { fontSize: 11, color: t.sub, margin: '-4px 0 10px', lineHeight: 1.6 } }, '首屏只保留总资产 / 持仓成本 / 浮动盈亏 / 近 7 天变化。TWR、XIRR、回撤、资金流等重指标在下方「高级分析」折叠区内，功能保留、按需展开。'),
+        h('details', { className: 'wealth-adv', style: { background: t.card, border: '1px solid ' + t.border, borderRadius: 12, padding: '12px 16px', marginBottom: 14 } },
+          h('summary', { style: { cursor: 'pointer', fontWeight: 600, fontSize: 13.5, color: t.text } }, '高级分析 · TWR / XIRR / 最大回撤 / 资金流 / 快照覆盖'),
+          h('div', { style: { marginTop: 14, display: 'flex', flexDirection: 'column', gap: 14 } },
+        h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 0 } },
           kpi('时间加权收益 TWR', pct(p.twr && p.twr.value), p.twr && p.twr.value != null ? ('按外部现金流切段 · ' + (p.twr.periods || 0) + ' 段') : (p.twr && p.twr.reason) || '需要至少两天快照', (p.twr && p.twr.value) >= 0 ? t.green : t.red),
           kpi('资金加权年化 XIRR', pct(p.xirr && p.xirr.value), p.xirr && p.xirr.value != null ? '个人真实年化回报' : (p.xirr && p.xirr.reason) || '—', (p.xirr && p.xirr.value) >= 0 ? t.green : t.red),
           kpi('最大回撤', p.maxDrawdown && p.maxDrawdown.value != null ? pct(p.maxDrawdown.value) : '—', p.maxDrawdown && p.maxDrawdown.peakDate ? (p.maxDrawdown.peakDate + ' → ' + (p.maxDrawdown.troughDate || '—')) : (p.maxDrawdown && p.maxDrawdown.reason) || '', t.red),
@@ -778,7 +1002,7 @@ window.__ModuleLoader__.load({
               h('span', { style: { fontSize: 10.5, color: t.sub } }, 'HHI ' + (conc.hhi == null ? '—' : conc.hhi.toFixed(3)) + ' · 最大 ' + (conc.top1 == null ? '—' : conc.top1 + '%'))),
             items.length ? items.map((c, i) => h('div', { key: i, style: { marginBottom: 9 } },
               h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 3 } }, h('span', null, labelOf(c)), h('span', { style: { color: t.sub, fontVariantNumeric: 'tabular-nums' } }, ((c.weight || 0) * 100).toFixed(1) + '%')),
-              h('div', { className: 'wealth-bar' }, h('i', { style: { width: ((c.weight || 0) * 100) + '%' } })))) : h('div', { style: { fontSize: 12, color: t.sub } }, dim === 'class' ? '暂无持仓分类' : '还没有行业 / 风格分类；在持仓编辑里补充，或让 AI 助手为标的分类。'),
+              h('div', { className: 'wealth-bar' }, h('i', { style: { width: ((c.weight || 0) * 100) + '%' } })))) : h('div', { style: { fontSize: 12, color: t.sub } }, dim === 'class' ? '暂无持仓分类' : '还没有行业 / 风格分类；可在持仓编辑里补充。'),
             conc.top3 != null ? h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8 } }, '前三合计 ' + conc.top3 + '% · 篮子 ' + conc.count + ' 类') : null),
           balanceSheet ? h('section', { style: T.card(t), 'aria-label': '资产负债表' },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 8 } }, h('strong', { style: { fontSize: 15 } }, '资产负债表'), h('span', { style: { fontSize: 10.5, color: t.sub } }, '按当前估值 · ' + a.baseCurrency)),
@@ -811,62 +1035,6 @@ window.__ModuleLoader__.load({
             soon.length ? h('div', { style: { marginTop: 8, fontSize: 11.5, color: t.terra } }, '⏰ 近 7 天：' + soon.map(s => s.label + ' ' + fmtMoney(s.medianAmountBase, a.baseCurrency)).join('　')) : null) :
           h('div', { style: { fontSize: 12, color: t.sub, lineHeight: 1.6 } }, '还没有识别到周期性收支。同一事项（如每月定投、房租、工资）按相同方向记录 3 次以上，就会在这里推算未来 30 天的预计支出与收入。'),
           (fc && (fc.warnings || []).length) ? h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8 } }, fc.warnings.map(w => '· ' + w).join('　')) : null) : null,
-        !fixedAccounts ? h('section', { style: { ...T.card(t), marginTop: 14 }, 'aria-label': '生活账单' },
-          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', marginBottom: 8 } },
-            h('strong', { style: { fontSize: 15 } }, '生活账单', h('span', { style: { fontWeight: 400, color: t.sub, fontSize: 11, marginLeft: 7 } }, '近 12 个月 · 按分类')),
-            bills && bills.totals ? h('span', { style: { fontSize: 10.5, color: t.sub } }, '支出 ' + fmtMoney(bills.totals.out) + ' · 收入 ' + fmtMoney(bills.totals.in) + ' · ' + bills.baseCurrency) : null),
-          h('div', null,
-            billsErr ? h('div', { style: { fontSize: 12, color: t.terra } }, billsErr) :
-            !bills ? h('div', { style: { fontSize: 12, color: t.sub } }, '读取中…') :
-            !(bills && bills.categories && bills.categories.length) ? h('div', { style: { fontSize: 12, color: t.sub, lineHeight: 1.7 } }, '还没有归类的生活账单。用下方「导入微信 / 支付宝账单」自动归类，或在「流水」里给入金 / 出金选择分类（餐饮、居住、交通…）。') :
-            h('div', null,
-              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(240px,1fr))', gap: 16 } },
-                h('div', null,
-                  h('div', { style: { fontSize: 11, color: t.sub, marginBottom: 6 } }, '近 12 个月分类'),
-                  bills.categories.map((c) => h('div', { key: c.category, style: { display: 'flex', justifyContent: 'space-between', gap: 8, padding: '5px 0', borderBottom: '1px solid ' + t.border, fontSize: 12.5 } },
-                    h('span', null, c.label, h('small', { style: { color: t.sub, marginLeft: 6 } }, c.count + ' 笔')),
-                    h('strong', { style: { fontVariantNumeric: 'tabular-nums', color: t.text } }, fmtMoney(c.out) + (c.in ? ' / +' + fmtMoney(c.in) : '')))),
-                  (bills.budgetStatus || []).length ? h('div', { style: { marginTop: 10 } },
-                    h('div', { style: { fontSize: 11, color: t.sub, marginBottom: 6 } }, '本月预算 · ' + bills.currentMonth),
-                    bills.budgetStatus.map((b2) => h('div', { key: b2.category, style: { marginBottom: 8 } },
-                      h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 11.5 } },
-                        h('span', null, b2.label, b2.over ? h('small', { style: { color: t.red, marginLeft: 6 } }, '超支') : null),
-                        h('span', { style: { color: b2.over ? t.red : t.sub, fontVariantNumeric: 'tabular-nums' } }, fmtMoney(b2.spent) + ' / ' + fmtMoney(b2.monthly))),
-                      h('div', { className: 'wealth-bar' }, h('i', { style: { width: Math.min(100, Math.max(0, b2.pct)) + '%', background: b2.over ? t.red : b2.pct >= 80 ? t.terra : undefined } }))))) : null,
-                  h('details', { style: { marginTop: 10, fontSize: 11.5 } },
-                    h('summary', { style: { cursor: 'pointer', color: t.sub } }, '设置月度预算'),
-                    h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 6, marginTop: 8 } },
-                      Object.entries(LIFE_CATEGORIES).map(([cat, label]) => {
-                        const current = (bills.budgetStatus || []).find((b2) => b2.category === cat)
-                        return h('label', { key: cat, style: { display: 'flex', gap: 6, alignItems: 'center' } },
-                          h('span', { style: { color: t.sub, minWidth: 52 } }, label),
-                          h('input', { type: 'number', min: 0, defaultValue: current ? String(current.monthly) : '', placeholder: '不限', disabled: billBusy,
-                            onBlur: (e) => { const v = e.target.value.trim(); if ((current ? String(current.monthly) : '') !== v) saveBudget(cat, v === '' ? null : Number(v)) },
-                            style: { ...T.input(t), width: 92 } }))
-                      })))),
-                h('div', null,
-                  h('div', { style: { fontSize: 11, color: t.sub, marginBottom: 6 } }, '按月'),
-                  h('div', { style: { overflowX: 'auto' } }, h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 11.5 } },
-                    h('thead', null, h('tr', null, ['月份', '支出', '收入', '净'].map((h2, i) => h('th', { key: h2, style: { textAlign: i ? 'right' : 'left', padding: '4px 6px', color: t.sub, fontWeight: 500, borderBottom: '1px solid ' + t.border } }, h2)))),
-                    h('tbody', null, (bills.months || []).filter((m2) => m2.count).slice(-8).map((m2) => h('tr', { key: m2.month },
-                      h('td', { style: { padding: '4px 6px', color: t.sub } }, m2.month), h('td', { style: { textAlign: 'right', padding: '4px 6px', fontVariantNumeric: 'tabular-nums' } }, fmtMoney(m2.out)),
-                      h('td', { style: { textAlign: 'right', padding: '4px 6px', fontVariantNumeric: 'tabular-nums' } }, fmtMoney(m2.in)), h('td', { style: { textAlign: 'right', padding: '4px 6px', fontVariantNumeric: 'tabular-nums', color: m2.net >= 0 ? t.green : t.red } }, fmtMoney(m2.net))))))))),
-              bills.uncategorized ? h('div', { style: { fontSize: 10.5, color: t.terra, marginTop: 8 } }, '另有 ' + bills.uncategorized + ' 笔入金 / 出金尚未归类，可在「流水」里逐笔补选，或用 AI 助手批量归类。') : null,
-              h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8 } }, '生活账单与投资流水共用同一份归档：每笔只记一次，分类只影响汇总口径。')),
-            h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid ' + t.border } },
-              h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
-                h('label', { style: { ...T.btn(t, false), cursor: 'pointer', display: 'inline-block' } }, billBusy ? '处理中…' : '导入微信 / 支付宝账单',
-                  h('input', { type: 'file', accept: '.csv,text/csv', style: { display: 'none' }, onChange: pickBillFile, disabled: billBusy })),
-                billPrev
-                  ? h('span', { style: { color: t.sub } }, (billPrev.provider === 'wechat' ? '微信' : billPrev.provider === 'alipay' ? '支付宝' : '账单') + '：' + billPrev.counts.total + ' 行 · 支出 ' + fmtMoney(billPrev.totals.out) + ' · 收入 ' + fmtMoney(billPrev.totals.in) + (billPrev.counts.skipped ? ' · 忽略 ' + billPrev.counts.skipped + ' 行' : ''))
-                  : h('span', { style: { color: t.sub } }, '在微信「账单 → 常见问题 → 下载账单」或支付宝「导出交易记录」得到 CSV，导入后自动建议分类，可再调整。')),
-              billPrev ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 } },
-                h('select', { 'aria-label': '账单入账账户', value: billAccount, onChange: (e) => setBillAccount(e.target.value), style: { ...T.input(t), width: 'auto', fontSize: 12 } },
-                  state.ledger.accounts.map((acc2) => h('option', { key: acc2.id, value: acc2.id }, acc2.name))),
-                h('button', { style: T.btn(t, true), disabled: billBusy || !billAccount, onClick: confirmBillImport }, '确认导入'),
-                h('button', { style: T.btn(t, false), onClick: () => { setBillPrev(null); setBillMsg('') } }, '取消'),
-                (billPrev.categories || []).length ? h('span', { style: { fontSize: 10.5, color: t.sub } }, '分类建议：' + billPrev.categories.slice(0, 5).map((c) => c.label + ' ' + fmtMoney(c.amount)).join('　')) : null) : null,
-              billMsg ? h('div', { role: 'status', style: { fontSize: 11.5, color: billMsg.startsWith('已导入') ? t.green : t.red, marginTop: 6 } }, billMsg) : null))) : null,
         h('section', { style: { ...T.card(t), marginTop: 14 }, 'aria-label': '数据健康' },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 8 } }, h('strong', { style: { fontSize: 15 } }, '数据健康'), h('span', { style: { fontSize: 10.5, color: t.sub } }, '决定指标可信度')),
           h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap', fontSize: 12, color: t.sub, marginBottom: 8 } },
@@ -877,7 +1045,10 @@ window.__ModuleLoader__.load({
             h('span', null, '历史批次 ' + (q.historyBatches || 0) + (q.incompleteBatches ? ' · 覆盖不全 ' + q.incompleteBatches : ''))),
           (q.warnings || []).length ? q.warnings.map((w, i) => h('div', { key: i, style: { fontSize: 11.5, color: t.terra, padding: '4px 0', borderTop: i ? '1px solid ' + t.border : 'none' } }, '⚠ ' + w)) : h('div', { style: { fontSize: 11.5, color: t.green } }, '✓ 暂无明显数据缺口'),
           h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8 } }, '口径：持仓=快照事实，流水=历史事实；分析只读，不改动账本。'),
-          onBackfill ? h('button', { style: { ...T.btn(t, false), marginTop: 10 }, onClick: onBackfill }, '补录账单 ↗') : navigate ? h('button', { style: { ...T.btn(t, false), marginTop: 10 }, onClick: () => navigate('accounts') }, '到账户中同步或补录流水 ↗') : null))
+          onBackfill ? h('button', { style: { ...T.btn(t, false), marginTop: 10 }, onClick: onBackfill }, '补录账单 ↗') : navigate ? h('button', { style: { ...T.btn(t, false), marginTop: 10 }, onClick: () => navigate('accounts') }, '到账户中同步或补录流水 ↗') : null)
+        )
+        )
+        )
     }
     function assetLabel(cls) {
       return ({ stock: '股票', fund: '基金', etf: 'ETF', cash: '现金', bond: '债券', crypto: '加密资产', other: '其他' })[cls] || cls || '其他'
@@ -1295,8 +1466,8 @@ window.__ModuleLoader__.load({
         finally { setSavingData(false) }
       }
       return h('div', null,
-        h('h2', { style: { fontSize: 17, margin: '0 0 8px' } }, '设置'),
-        h('p', { style: { color: t.sub, fontSize: 12, marginBottom: 16 } }, '管理本位币与手工汇率，资产估值将统一折算为所选本位币。'),
+        h('h2', { style: { fontSize: 17, margin: '0 0 8px' } }, '高级设置 · 行情源 / 汇率'),
+        h('p', { style: { color: t.sub, fontSize: 12, marginBottom: 16 } }, '管理本位币与手工汇率、行情与净值数据源；资产估值将统一折算为所选本位币。成员与跨账户授权、审计日志在「成员与跨账户授权」「审计」子标签。'),
         h('div', { style: { ...T.card(t), marginBottom: 14 } },
           h('div', { style: { display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' } },
             h('div', null, h('label', { style: T.label(t) }, '本位币'), h('select', { value: baseSel, onChange: (e) => setBaseSel(e.target.value), style: { ...T.input(t), width: 120 } },
@@ -1344,9 +1515,6 @@ window.__ModuleLoader__.load({
             h('a', { href: thsData.adminUrl || 'https://fuyao.aicubes.cn/admin', target: '_blank', rel: 'noreferrer', style: { color: t.accent } }, '签发 / 管理 API Key ↗'), '　·　同花顺金融数据 API（fuyao.aicubes.cn）'),
           dataNote ? h('div', { role: dataNote.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: dataNote.ok ? t.green : t.red } }, dataNote.text) : null,
         ),
-        h(Members, { t }),
-        h(SharingSection, { t, state }),
-        h(ExternalMcpSection, { t, state }),
       )
     }
 
@@ -2423,6 +2591,128 @@ window.__ModuleLoader__.load({
         batches.length ? h('details', { style: { ...T.card(t), marginTop: 18 } }, h('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, '此账户回补记录 · ' + batches.length + ' 批次'), batches.map((batch,i) => h('div', { key: batch.id || batch.batchId || i, style: { marginTop: 14, color: t.sub, fontSize: 12 } }, h('strong', { style: { color: t.text } }, batch.id || batch.batchId || '历史批次'), ' · 新增 ' + (batch.imported ?? batch.result?.imported ?? '未知') + ' · 重复 ' + (batch.duplicates ?? batch.result?.duplicates ?? '未知'), h('div', null, '请求区间：' + (batch.requestedFrom || batch.coverage?.requestedFrom || batch.request?.from || '未指定') + ' ～ ' + (batch.requestedTo || batch.coverage?.requestedTo || batch.request?.to || '未指定')), h('div', null, '实际记录：' + (batch.observedFrom || batch.coverage?.observedFrom || batch.summary?.observedFrom || '未知') + ' ～ ' + (batch.observedTo || batch.coverage?.observedTo || batch.summary?.observedTo || '未知') + ' · 非完整覆盖证明')))) : null)
     }
 
+    // 补录（一级主区）：把「手工录入 + CSV/XLSX 导入」做成显眼主入口。写入自动标注来源，
+    // 与券商 API 拉取结果隔离，不会被下次同步覆盖；写入路径由人在此完成（Agent 走 MCP 只读）。
+    function ManualEntryHub({ t, state, call, busy, navigate }) {
+      const [seg, setSeg] = React.useState('holdings')
+      const SEGS = [['holdings', '持仓快照'], ['trades', '交易流水'], ['history', 'CSV / XLSX 批量导入']]
+      return h('div', null,
+        h('p', { style: { color: t.sub, fontSize: 12.5, lineHeight: 1.8, marginBottom: 14 } },
+          '补录券商拿不到的数据（场外净值、分红预扣税、存单结息、银证转账…）。补录自动标注来源血缘（manual / csv），与 API 拉取结果隔离，不会在下一次同步时被覆盖。写入后用右上角「刷新」即可看到归一化账本与 MCP 同步更新。'),
+        h('div', { className: 'wealth-entry-tabs', role: 'tablist', 'aria-label': '补录方式' },
+          SEGS.map(([v, label]) => h('button', { key: v, role: 'tab', 'aria-selected': seg === v, className: 'wealth-entry-tab', 'aria-current': seg === v ? 'page' : undefined, onClick: () => setSeg(v) }, label))),
+        h('div', { style: { marginTop: 14 } },
+          seg === 'holdings' ? h(Holdings, { t, state, call, busy })
+            : seg === 'trades' ? h(Trades, { t, state, call, busy })
+              : h(HistoryImport, { t, state, busy, reload: () => navigate('dashboard') })),
+        h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid ' + t.border, fontSize: 12, color: t.sub, display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' } },
+          h('span', null, '导入后可到「流水」逐笔调整分类；券商对账单（富途 / 长桥 / IBKR）用「CSV / XLSX 批量导入」。'),
+          h('button', { style: T.btn(t, false), onClick: () => navigate('accounts') }, '按账户查看与编辑 →')))
+    }
+
+    // 生活账单（降权次级模块）：从主视线挪走，收进「授权与设置 → 生活账单」；预算与分类功能保留。
+    function LifeBills({ t, state }) {
+      const [bills, setBills] = React.useState(null), [billsErr, setBillsErr] = React.useState('')
+      const [billPrev, setBillPrev] = React.useState(null), [billMsg, setBillMsg] = React.useState(''), [billAccount, setBillAccount] = React.useState(''), [billBusy, setBillBusy] = React.useState(false)
+      const loadBills = () => fetch('/portfolio/api/bills?months=12', { headers: { accept: 'application/json' } }).then(r => r.json()).then(d => { if (d.ok) setBills(d); else setBillsErr(d.error?.message || '生活账单读取失败') }).catch(e => setBillsErr(e.message))
+      React.useEffect(() => { loadBills() }, [state.ledger.updatedAt])
+      const saveBudget = async (category, monthly) => {
+        setBillBusy(true); setBillMsg('')
+        try {
+          const r = await fetch('/portfolio/api/op', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'budget.set', category, monthly }) })
+          const d = await r.json()
+          if (!r.ok || !d.ok) throw new Error((d.error && d.error.message) || '预算保存失败')
+          await loadBills()
+        } catch (err) { setBillMsg(err.message) } finally { setBillBusy(false) }
+      }
+      const pickBillFile = async (e) => {
+        const file = e.target.files && e.target.files[0]; if (!file) return
+        setBillBusy(true); setBillMsg(''); setBillPrev(null)
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          let text
+          try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) } catch { text = new TextDecoder('gbk').decode(bytes) }
+          const r = await fetch('/portfolio/api/bills/preview', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) })
+          const d = await r.json()
+          if (!r.ok || !d.ok) throw new Error((d.error && d.error.message) || '账单解析失败')
+          setBillPrev({ ...d, text, fileName: file.name })
+          if (!billAccount) setBillAccount((state.ledger.accounts.find(a => a.type === 'bank' || a.type === 'hand') || state.ledger.accounts[0] || {}).id || '')
+          if (!d.counts || !d.counts.total) setBillMsg('没有识别到可导入的收支行，请确认是微信/支付宝导出的 CSV 账单')
+        } catch (err) { setBillMsg(err.message) } finally { setBillBusy(false) }
+      }
+      const confirmBillImport = async () => {
+        if (!billPrev) return
+        if (!billAccount) { setBillMsg('请选择入账账户'); return }
+        setBillBusy(true); setBillMsg('')
+        try {
+          const r = await fetch('/portfolio/api/bills/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ accountId: billAccount, text: billPrev.text }) })
+          const d = await r.json()
+          if (!r.ok || !d.ok) throw new Error((d.error && d.error.message) || '导入失败')
+          setBillMsg('已导入 ' + d.imported + ' 笔' + (d.duplicates ? '，跳过重复 ' + d.duplicates + ' 笔' : '') + (d.skipped ? '，忽略 ' + d.skipped + ' 行' : '') + '。可在「流水」里调整分类。')
+          setBillPrev(null); await loadBills()
+        } catch (err) { setBillMsg(err.message) } finally { setBillBusy(false) }
+      }
+      const badge = (txt, tone) => h('span', { className: 'wealth-badge badge-' + (tone || 'neutral') }, txt)
+      return h('div', null,
+        h('p', { style: { color: t.sub, fontSize: 12.5, lineHeight: 1.8, marginBottom: 14 } }, '生活账单与投资流水共用同一份归档：每笔只记一次，分类只影响汇总口径。独立归档，不混入投资净值。'),
+      h('section', { style: { ...T.card(t), marginTop: 14 }, 'aria-label': '生活账单' },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', marginBottom: 8 } },
+          h('strong', { style: { fontSize: 15 } }, '生活账单', h('span', { style: { fontWeight: 400, color: t.sub, fontSize: 11, marginLeft: 7 } }, '近 12 个月 · 按分类')),
+          bills && bills.totals ? h('span', { style: { fontSize: 10.5, color: t.sub } }, '支出 ' + fmtMoney(bills.totals.out) + ' · 收入 ' + fmtMoney(bills.totals.in) + ' · ' + bills.baseCurrency) : null),
+        h('div', null,
+          billsErr ? h('div', { style: { fontSize: 12, color: t.terra } }, billsErr) :
+          !bills ? h('div', { style: { fontSize: 12, color: t.sub } }, '读取中…') :
+          !(bills && bills.categories && bills.categories.length) ? h('div', { style: { fontSize: 12, color: t.sub, lineHeight: 1.7 } }, '还没有归类的生活账单。用下方「导入微信 / 支付宝账单」自动归类，或在「流水」里给入金 / 出金选择分类（餐饮、居住、交通…）。') :
+          h('div', null,
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(240px,1fr))', gap: 16 } },
+              h('div', null,
+                h('div', { style: { fontSize: 11, color: t.sub, marginBottom: 6 } }, '近 12 个月分类'),
+                bills.categories.map((c) => h('div', { key: c.category, style: { display: 'flex', justifyContent: 'space-between', gap: 8, padding: '5px 0', borderBottom: '1px solid ' + t.border, fontSize: 12.5 } },
+                  h('span', null, c.label, h('small', { style: { color: t.sub, marginLeft: 6 } }, c.count + ' 笔')),
+                  h('strong', { style: { fontVariantNumeric: 'tabular-nums', color: t.text } }, fmtMoney(c.out) + (c.in ? ' / +' + fmtMoney(c.in) : '')))),
+                (bills.budgetStatus || []).length ? h('div', { style: { marginTop: 10 } },
+                  h('div', { style: { fontSize: 11, color: t.sub, marginBottom: 6 } }, '本月预算 · ' + bills.currentMonth),
+                  bills.budgetStatus.map((b2) => h('div', { key: b2.category, style: { marginBottom: 8 } },
+                    h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 11.5 } },
+                      h('span', null, b2.label, b2.over ? h('small', { style: { color: t.red, marginLeft: 6 } }, '超支') : null),
+                      h('span', { style: { color: b2.over ? t.red : t.sub, fontVariantNumeric: 'tabular-nums' } }, fmtMoney(b2.spent) + ' / ' + fmtMoney(b2.monthly))),
+                    h('div', { className: 'wealth-bar' }, h('i', { style: { width: Math.min(100, Math.max(0, b2.pct)) + '%', background: b2.over ? t.red : b2.pct >= 80 ? t.terra : undefined } }))))) : null,
+                h('details', { style: { marginTop: 10, fontSize: 11.5 } },
+                  h('summary', { style: { cursor: 'pointer', color: t.sub } }, '设置月度预算'),
+                  h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 6, marginTop: 8 } },
+                    Object.entries(LIFE_CATEGORIES).map(([cat, label]) => {
+                      const current = (bills.budgetStatus || []).find((b2) => b2.category === cat)
+                      return h('label', { key: cat, style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                        h('span', { style: { color: t.sub, minWidth: 52 } }, label),
+                        h('input', { type: 'number', min: 0, defaultValue: current ? String(current.monthly) : '', placeholder: '不限', disabled: billBusy,
+                          onBlur: (e) => { const v = e.target.value.trim(); if ((current ? String(current.monthly) : '') !== v) saveBudget(cat, v === '' ? null : Number(v)) },
+                          style: { ...T.input(t), width: 92 } }))
+                    })))),
+              h('div', null,
+                h('div', { style: { fontSize: 11, color: t.sub, marginBottom: 6 } }, '按月'),
+                h('div', { style: { overflowX: 'auto' } }, h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 11.5 } },
+                  h('thead', null, h('tr', null, ['月份', '支出', '收入', '净'].map((h2, i) => h('th', { key: h2, style: { textAlign: i ? 'right' : 'left', padding: '4px 6px', color: t.sub, fontWeight: 500, borderBottom: '1px solid ' + t.border } }, h2)))),
+                  h('tbody', null, (bills.months || []).filter((m2) => m2.count).slice(-8).map((m2) => h('tr', { key: m2.month },
+                    h('td', { style: { padding: '4px 6px', color: t.sub } }, m2.month), h('td', { style: { textAlign: 'right', padding: '4px 6px', fontVariantNumeric: 'tabular-nums' } }, fmtMoney(m2.out)),
+                    h('td', { style: { textAlign: 'right', padding: '4px 6px', fontVariantNumeric: 'tabular-nums' } }, fmtMoney(m2.in)), h('td', { style: { textAlign: 'right', padding: '4px 6px', fontVariantNumeric: 'tabular-nums', color: m2.net >= 0 ? t.green : t.red } }, fmtMoney(m2.net))))))))),
+            bills.uncategorized ? h('div', { style: { fontSize: 10.5, color: t.terra, marginTop: 8 } }, '另有 ' + bills.uncategorized + ' 笔入金 / 出金尚未归类，可在「流水」里逐笔补选。') : null,
+            h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8 } }, '生活账单与投资流水共用同一份归档：每笔只记一次，分类只影响汇总口径。')),
+          h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid ' + t.border } },
+            h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
+              h('label', { style: { ...T.btn(t, false), cursor: 'pointer', display: 'inline-block' } }, billBusy ? '处理中…' : '导入微信 / 支付宝账单',
+                h('input', { type: 'file', accept: '.csv,text/csv', style: { display: 'none' }, onChange: pickBillFile, disabled: billBusy })),
+              billPrev
+                ? h('span', { style: { color: t.sub } }, (billPrev.provider === 'wechat' ? '微信' : billPrev.provider === 'alipay' ? '支付宝' : '账单') + '：' + billPrev.counts.total + ' 行 · 支出 ' + fmtMoney(billPrev.totals.out) + ' · 收入 ' + fmtMoney(billPrev.totals.in) + (billPrev.counts.skipped ? ' · 忽略 ' + billPrev.counts.skipped + ' 行' : ''))
+                : h('span', { style: { color: t.sub } }, '在微信「账单 → 常见问题 → 下载账单」或支付宝「导出交易记录」得到 CSV，导入后自动建议分类，可再调整。')),
+            billPrev ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 } },
+              h('select', { 'aria-label': '账单入账账户', value: billAccount, onChange: (e) => setBillAccount(e.target.value), style: { ...T.input(t), width: 'auto', fontSize: 12 } },
+                state.ledger.accounts.map((acc2) => h('option', { key: acc2.id, value: acc2.id }, acc2.name))),
+              h('button', { style: T.btn(t, true), disabled: billBusy || !billAccount, onClick: confirmBillImport }, '确认导入'),
+              h('button', { style: T.btn(t, false), onClick: () => { setBillPrev(null); setBillMsg('') } }, '取消'),
+              (billPrev.categories || []).length ? h('span', { style: { fontSize: 10.5, color: t.sub } }, '分类建议：' + billPrev.categories.slice(0, 5).map((c) => c.label + ' ' + fmtMoney(c.amount)).join('　')) : null) : null,
+            billMsg ? h('div', { role: 'status', style: { fontSize: 11.5, color: billMsg.startsWith('已导入') ? t.green : t.red, marginTop: 6 } }, billMsg) : null))))
+    }
+
     function DataSources({ t, state, call, busy, reload, openAccounts, openHistory, mode, initialChoice, editSource, reauthAuth, authorizations = [], onDone }) {
       const embedded = !!mode, reauth = reauthAuth || null
       const options = [
@@ -2953,6 +3243,26 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    // 图表/迷你走势保留（首次仪表盘改用堆叠条，这里供账户页历史快照等复用）。
+    function Spark({ t, values, color, height = 46 }) {
+      if (!values || values.length < 2) return null
+      const width = 160
+      const lo = Math.min(...values)
+      const hi = Math.max(...values)
+      const span = hi - lo || 1
+      const pts = values.map((v, i) => [(i / (values.length - 1)) * width, height - 4 - ((v - lo) / span) * (height - 8)])
+      const line = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ')
+      const area = line + ' L' + width + ',' + height + ' L0,' + height + ' Z'
+      const gid = 'zw-kpi-' + String(color).replace('#', '')
+      return h('svg', { viewBox: '0 0 ' + width + ' ' + height, width: '100%', height, preserveAspectRatio: 'none', 'aria-hidden': true, style: { display: 'block' } },
+        h('defs', null, h('linearGradient', { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 },
+          h('stop', { offset: '0%', stopColor: color, stopOpacity: .3 }),
+          h('stop', { offset: '100%', stopColor: color, stopOpacity: 0 }))),
+        h('path', { d: area, fill: 'url(#' + gid + ')' }),
+        h('path', { d: line, fill: 'none', stroke: color, strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }))
+    }
+
+
     function DashboardCharts({ t, state, call, busy }) {
       const s = state.summary, cur = s.baseCurrency
       const [group, setGroup] = React.useState('accounts')
@@ -3065,6 +3375,9 @@ window.__ModuleLoader__.load({
             : legend))
     }
 
+
+    // 资产助手：收成「只读问答」。基于归一化快照回答问题，但不再在界面里提供任何
+    // 「应用变更 / 写入账本」的入口；写入改由人在「补录」手动录入，或外部 Agent 走 MCP + 授权。
     function Chat({ t, state, reload, busy }) {
       const [messages, setMessages] = React.useState([]), [text, setText] = React.useState(''), [sending, setSending] = React.useState(false), [error, setError] = React.useState(''), [model, setModel] = React.useState(null)
       const end = React.useRef(null)
@@ -3075,21 +3388,18 @@ window.__ModuleLoader__.load({
         setSending(true); setError(''); setText('')
         const history = messages.map(m => ({ role: m.role, text: m.text })).slice(-12)
         setMessages(old => [...old, { role: 'user', text: message }])
-        try { const r = await post('chat', { message, history }); setMessages(old => [...old, { role: 'assistant', text: r.reply, ops: r.ops, revision: r.revision, model: r.model }]) }
+        // 只取 reply 展示；即便后端返回 ops 建议，也只做只读提示，绝不写账本。
+        try { const r = await post('chat', { message, history }); setMessages(old => [...old, { role: 'assistant', text: r.reply, model: r.model, suggested: Array.isArray(r.ops) && r.ops.length ? r.ops.length : 0 }]) }
         catch(e) { setError(e.message); setText(message) } finally { setSending(false) }
       }
-      const apply = async (m, index) => {
-        setSending(true); setError('')
-        try { await post('chat/apply', { ops: m.ops, revision: m.revision }); setMessages(old=>old.map((x,i)=>i===index?{...x,applied:true}:x)); await reload() }
-        catch(e) { setError(e.message) } finally { setSending(false) }
-      }
-      return h('aside', { className: 'wealth-chat', style: { borderColor: t.border, background: t.panel, display: 'flex', flexDirection: 'column', padding: '25px 18px 18px' }, 'aria-label': '资产助手' },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 9, marginBottom: 9 } }, h('span', { className: 'wealth-account-badge', style: { width: 30, height: 30, borderRadius: 10 } }, '✧'), h('strong', { style: { fontSize: 14, fontWeight: 600 } }, '资产助手'), h('span', { style: { marginLeft: 'auto', fontSize: 9, color: t.sub, letterSpacing: 1 } }, 'AI')), h('div', { title: model?.label || model?.model || '', style: { color: t.sub, fontSize: 10, marginBottom: 20, padding: '7px 9px', border: '1px solid ' + t.border, borderRadius: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, h('span', { style: { color: model ? t.green : t.sub } }, '● '), model ? (model.label || model.model) : '在 DSH 设置默认模型'),
+      return h('aside', { className: 'wealth-chat', style: { borderColor: t.border, background: t.panel, display: 'flex', flexDirection: 'column', padding: '25px 18px 18px' }, 'aria-label': '资产助手（只读问答）' },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 9, marginBottom: 9 } }, h('span', { className: 'wealth-account-badge', style: { width: 30, height: 30, borderRadius: 10 } }, '✧'), h('strong', { style: { fontSize: 14, fontWeight: 600 } }, '资产助手'), h('span', { className: 'wealth-badge badge-neutral', style: { marginLeft: 'auto' } }, '只读问答')), h('div', { title: model?.label || model?.model || '', style: { color: t.sub, fontSize: 10, marginBottom: 12, padding: '7px 9px', border: '1px solid ' + t.border, borderRadius: 8, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, h('span', { style: { color: model ? t.green : t.sub } }, '● '), model ? (model.label || model.model) : '在 DSH 设置默认模型'),
+        h('div', { style: { fontSize: 10.5, color: t.sub, lineHeight: 1.6, marginBottom: 14 } }, '仅基于 MCP 归一化快照做查询问答，无写操作权限；需要改账本请到「补录」手动录入，或由外部 Agent 走 MCP + 授权。'),
         h('div', { style: { flex: 1, overflowY: 'auto', minHeight: 80 } },
-          messages.length ? messages.map((m,i)=>h('div', { key:i, style:{ padding: 11, borderRadius: 9, marginBottom: 12, background: m.role === 'user' ? t.card : 'transparent', border: '1px solid '+t.border, fontSize:13, lineHeight:1.75, whiteSpace:'pre-wrap', overflowWrap:'anywhere' } }, h('small', {style:{color:t.sub}}, m.role==='user'?'你':'资产助手'), h('div',null,m.text), m.ops?.length ? h('details', { style:{fontSize:11,marginTop:8} }, h('summary',null,'待写入 '+m.ops.length+' 项变更'), h('pre',{style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}},JSON.stringify(m.ops,null,2))) : null, m.ops?.length ? h('button',{style:{...T.btn(t,true),marginTop:8},disabled:sending||busy||m.applied,onClick:()=>apply(m,i)},m.applied?'已写入账本':'应用这些变更') : null)) : h('div', {className:'wealth-chat-intro',style:{color:t.sub,fontSize:12,lineHeight:1.9}}, h('span',{style:{fontSize:28,color:t.terra}},'✧'), h('h3',{style:{color:t.text}},'看见数字背后的全貌'), h('p',null,'一起核对资产、梳理持仓，或把一段交易记录整理入账。写入前，你会看到具体变更。'), ['我的资产分布如何？','哪些持仓还缺少现价？','帮我核对各账户币种和汇率'].map(q=>h('button',{key:q,style:{...T.btn(t,false),display:'block',marginTop:9,textAlign:'left',width:'100%',fontSize:11,padding:'10px 11px',background:t.card,borderRadius:10},onClick:()=>send(q),disabled:sending},q))),
+          messages.length ? messages.map((m,i)=>h('div', { key:i, style:{ padding: 11, borderRadius: 9, marginBottom: 12, background: m.role === 'user' ? t.card : 'transparent', border: '1px solid '+t.border, fontSize:13, lineHeight:1.75, whiteSpace:'pre-wrap', overflowWrap:'anywhere' } }, h('small', {style:{color:t.sub}}, m.role==='user'?'你':'资产助手'), h('div',null,m.text), m.suggested ? h('div', { style:{fontSize:11,marginTop:8,color:t.warn} }, '助手识别到 ' + m.suggested + ' 项可能的账本更正；本界面只读，不直接写账本——请到「补录」手动录入，或让外部 Agent 走 MCP + 授权处理。') : null)) : h('div', {className:'wealth-chat-intro',style:{color:t.sub,fontSize:12,lineHeight:1.9}}, h('span',{style:{fontSize:28,color:t.accent}},'✧'), h('h3',{style:{color:t.text}},'读懂你的数据中枢'), h('p',null,'问账本、核对数据、看配置。全程只读，不会改动账本。'), ['我的资产分布如何？','哪些持仓还缺少现价？','帮我核对各账户币种和汇率'].map(q=>h('button',{key:q,style:{...T.btn(t,false),display:'block',marginTop:9,textAlign:'left',width:'100%',fontSize:11,padding:'10px 11px',background:t.card,borderRadius:10},onClick:()=>send(q),disabled:sending},q))),
           sending ? h('div',{role:'status',style:{fontSize:12,color:t.sub}},'正在处理…') : null, h('div',{ref:end})),
         error ? h('div',{role:'alert',style:{color:t.red,fontSize:12,marginBottom:8}},error) : null,
-        h('form',{onSubmit:e=>{e.preventDefault();send(text)},style:{marginTop:12}},h('textarea',{'aria-label':'向资产助手提问',value:text,onChange:e=>setText(e.target.value),placeholder:'问账本，或粘贴需要整理的数据…',rows:3,maxLength:30000,style:{...T.input(t),resize:'vertical'},onKeyDown:e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();send(text)}}}),h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,marginTop:8}},h('kbd',{style:{fontSize:10,color:t.sub,background:t.panel,borderRadius:999,padding:'3px 7px',fontFamily:'inherit'}},'Ctrl / ⌘ + Enter'),h('button',{type:'submit',disabled:sending||!text.trim(),style:{...T.btn(t,true),fontSize:12}},sending ? '思考中…' : '发送 ↗'))))
+        h('form',{onSubmit:e=>{e.preventDefault();send(text)},style:{marginTop:12}},h('textarea',{'aria-label':'向资产助手提问',value:text,onChange:e=>setText(e.target.value),placeholder:'问账本（只读），例如：跨境资产合计占比多少？',rows:3,maxLength:30000,style:{...T.input(t),resize:'vertical'},onKeyDown:e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();send(text)}}}),h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,marginTop:8}},h('kbd',{style:{fontSize:10,color:t.sub,background:t.panel,borderRadius:999,padding:'3px 7px',fontFamily:'inherit'}},'Ctrl / ⌘ + Enter'),h('button',{type:'submit',disabled:sending||!text.trim(),style:{...T.btn(t,true),fontSize:12}},sending ? '思考中…' : '发送 ↗'))))
     }
 
     // ---------- sidebar panel takeover (same pattern as market-clock) ----------
