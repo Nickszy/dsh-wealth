@@ -14,11 +14,15 @@ import { parseBillCsv, billPreview } from './bills-import.mjs'
 import { buildDigest } from './digest.mjs'
 import { inferredTransfers } from './timeline.mjs'
 import { normalizeSymbol, identityKey, resolveSecurity } from './symbols.mjs'
-import { valuationPrice } from './quotes.mjs'
+import { valuationPrice, refreshQuotes } from './quotes.mjs'
 import { computePerformance } from './performance.mjs'
 import { scanThsTransfers } from './ths-client.mjs'
-import { sourceStore } from './sync.mjs'
+import { sourceStore, createSyncService } from './sync.mjs'
+import { createHistoryService } from './history.mjs'
 import { createCredentialStore } from './credentials.mjs'
+import { withLedgerLock } from './ledger-lock.mjs'
+import { probeService, forwardOp, forwardSyncAll } from './core-client.mjs'
+import { runSyncRound } from './auto-sync.mjs'
 
 function out(obj, code = 0) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n')
@@ -31,6 +35,8 @@ function help() {
     dataFile: DATA_FILE,
     dataDir: DATA_DIR,
     usage: [
+      'node cli.mjs serve [--port=5962]            # 常驻核心服务（127.0.0.1，令牌在数据目录）',
+      'node cli.mjs sync                           # 同步一轮就退出（服务在则交给服务）',
       'node cli.mjs state                          # full ledger',
       'node cli.mjs summary                        # valued totals in base currency',
       'node cli.mjs accounts                       # account list with values (balance sheet view)',
@@ -103,8 +109,93 @@ function parseRequest(args) {
   return { op, payload }
 }
 
+// ---- 单一写入方（选 A）--------------------------------------------------------
+// 服务在跑：写操作转发给服务（它持有终身写锁，是唯一写入方）。
+// 服务不在：本进程拿跨进程锁、直接写，写完释放。绝不与另一个进程同时改写账本。
+async function serviceUp() {
+  try { return (await probeService()).up } catch { return false }
+}
+
+async function forwardOrWrite(op, payload) {
+  if (await serviceUp()) {
+    try {
+      return { source: 'service', data: await forwardOp(op, payload) }
+    } catch (error) {
+      // 只有「连接层」失败才回落本地：探测说在、转发却连不上（服务刚好退出）。
+      // 服务端明确返回的业务错误（bad-request / ledger-lock …）原样抛出，不偷偷改写本地。
+      const network = error?.name === 'AbortError' || error instanceof TypeError || error?.cause?.code === 'ECONNREFUSED'
+      if (!network) throw error
+      const { invalidateServiceProbe } = await import('./core-client.mjs')
+      invalidateServiceProbe()
+    }
+  }
+  const data = await withLedgerLock(async () => {
+    const db = load()
+    const result = applyOp(db, op, payload)
+    save(db)
+    return { ok: true, op, result, summary: summarize(db) }
+  }, { owner: 'cli' })
+  return { source: 'local', data }
+}
+
+// 服务端 api/op 的返回是 { ok, op, result, ledger, summary, analysis }；
+// CLI 一直只打印 { ok, op, result, summary }，两处保持一致的形状。
+function finishOp(op, { data }) {
+  out({ ok: true, op, result: data.result, summary: data.summary })
+}
+
+// 一轮同步：与服务共享同一段逻辑（runSyncRound）。返回码：0 全部成功，
+// 1 有来源失败或整轮抛错——用于 `dsh-wealth sync` 与定时任务判断。
+function failedSources(sync) {
+  return sync.list().sources.filter((s) => s.lastStatus === 'error' || s.lastStatus === 'syncing')
+}
+
 const arg = process.argv.slice(2)
 if (arg.length === 0 || arg[0] === 'help' || arg[0] === '--help' || arg[0] === '-h') { help() }
+else if (arg[0] === 'serve') {
+  // dsh-wealth serve [--port=N] —— 常驻核心服务（127.0.0.1，令牌在数据目录）。Ctrl+C 退出。
+  const portRaw = arg.find((a) => a.startsWith('--port='))
+  const portArg = portRaw ? Number(portRaw.split('=')[1]) : undefined // 0 = 让系统分配（测试用）
+  const { startService } = await import('./service.mjs')
+  let handle
+  try { handle = await startService({ port: portArg }) }
+  catch (error) { out({ ok: false, error: { code: error.code || 'internal', message: String(error.message || error) } }, 1); process.exit() }
+  // 先挂信号处理，再打印就绪行：测试/脚本收到就绪行时立刻发 SIGINT 也能干净退出。
+  let stopping = false
+  const stop = async () => { if (stopping) return; stopping = true; try { await handle.close() } catch { /* ignore */ } process.exit(0) }
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  // 就绪行只打印端口 / pid / 数据目录；令牌绝不进 stdout。
+  out({ ok: true, service: 'dsh-wealth', port: handle.port, pid: process.pid, dataDir: DATA_DIR, message: '账本服务已启动（127.0.0.1），Ctrl+C 退出' })
+} else if (arg[0] === 'sync') {
+  // dsh-wealth sync —— 同步一轮就退出。服务在跑就由服务同步，否则本进程拿锁直接同步。
+  try {
+    if (await serviceUp()) {
+      const data = await forwardSyncAll()
+      const failed = (data.results || []).filter((r) => !r.ok)
+      out({ ok: failed.length === 0, source: 'service', results: data.results, sources: data.sources }, failed.length ? 1 : 0)
+    } else {
+      await withLedgerLock(async () => {
+        const sync = createSyncService({ get: () => null }, { credentials: createCredentialStore(), refreshQuotes })
+        const history = createHistoryService({ sources: () => sync.list().sources, readSourceHistory: sync.readHistory })
+        try {
+          const round = await runSyncRound(sync, history)
+          const failed = failedSources(sync)
+          const sources = sync.list().sources
+          out({
+            ok: failed.length === 0,
+            source: 'local',
+            attempted: sources.filter((s) => s.lastAttemptAt).map((s) => ({ id: s.id, name: s.name, status: s.lastStatus, error: s.lastError || null })),
+            failed: failed.map((s) => ({ id: s.id, error: s.lastError || 'sync failed' })),
+            historyAttempted: round.historyAttempted,
+          }, failed.length ? 1 : 0)
+        } finally { sync.dispose(); history.dispose() }
+      }, { owner: 'cli-sync' })
+    }
+  } catch (error) {
+    out({ ok: false, error: { code: error.code || 'internal', message: String(error.message || error) } }, 1)
+  }
+}
 else if (arg[0] === 'state') {
   const db = load()
   out({ ok: true, ledger: db, summary: summarize(db) })
@@ -141,11 +232,9 @@ else if (arg[0] === 'state') {
 } else if (arg[0] === 'instrument.merge') {
   // 合并重复标的：node cli.mjs instrument.merge keepId=INS_A dropId=INS_B
   const req = parseRequest(['instrument.merge', ...arg.slice(1)])
-  const db = load()
   try {
-    const result = applyOp(db, 'instrument.merge', req.payload)
-    save(db)
-    out({ ok: true, ...result, summary: summarize(db) })
+    const { data } = await forwardOrWrite('instrument.merge', req.payload)
+    out({ ok: true, ...data.result, summary: data.summary })
   } catch (error) {
     out({ ok: false, error: { code: error.code || 'internal', message: error.message } }, 1)
   }
@@ -179,12 +268,23 @@ else if (arg[0] === 'state') {
   }
   if (!apply) { out({ ok: true, applied: false, planned, collisions }) }
   else {
+    // 每一条重命名是一次写：服务在就逐条转发，否则本进程拿一次锁全部改完再落盘。
     const renamed = []
-    for (const item of planned) {
-      try { applyOp(db, 'instrument.rename', { id: item.id, symbol: item.to.split('|')[1] }); renamed.push(item) }
-      catch (error) { renamed.push({ ...item, error: error.message }) }
+    if (await serviceUp()) {
+      for (const item of planned) {
+        try { await forwardOp('instrument.rename', { id: item.id, symbol: item.to.split('|')[1] }); renamed.push(item) }
+        catch (error) { renamed.push({ ...item, error: error.message }) }
+      }
+    } else {
+      await withLedgerLock(async () => {
+        const fresh = load()
+        for (const item of planned) {
+          try { applyOp(fresh, 'instrument.rename', { id: item.id, symbol: item.to.split('|')[1] }); renamed.push(item) }
+          catch (error) { renamed.push({ ...item, error: error.message }) }
+        }
+        if (renamed.some((r) => !r.error)) save(fresh)
+      }, { owner: 'cli' })
     }
-    if (renamed.some((r) => !r.error)) save(db)
     out({ ok: true, applied: true, renamed, collisions })
   }
 } else if (arg[0] === 'inferred-flows') {
@@ -208,9 +308,9 @@ else if (arg[0] === 'state') {
   const brief = { ...scan, events: scan.events.slice(0, 50), eventCount: scan.events.length }
   if (!apply) out({ ok: true, applied: false, ...brief })
   else {
-    const result = applyOp(db, 'transfers.import', { accountId: source.accountId, rows: scan.events, cursor: { coveredFrom: scan.coveredFrom, complete: scan.complete, scannedAt: new Date().toISOString(), requests: scan.requests } })
-    save(db)
-    out({ ok: true, applied: true, ...brief, imported: result.imported, duplicates: result.duplicates, skipped: result.skipped })
+    const cursor = { coveredFrom: scan.coveredFrom, complete: scan.complete, scannedAt: new Date().toISOString(), requests: scan.requests }
+    const { data } = await forwardOrWrite('transfers.import', { accountId: source.accountId, rows: scan.events, cursor })
+    out({ ok: true, applied: true, ...brief, imported: data.result.imported, duplicates: data.result.duplicates, skipped: data.result.skipped })
   }
 } else if (arg[0] === 'digest') {
   const horizonDays = Math.min(30, Math.max(1, Number(arg[1]) || 7))
@@ -230,10 +330,8 @@ else if (arg[0] === 'state') {
   const preview = billPreview(parsed)
   if (!apply) { out({ ok: true, applied: false, accountId, file, ...preview, rows: preview.rows.slice(0, 20) }) }
   else {
-    const db = load()
-    const result = applyOp(db, 'bills.import', { accountId, rows: parsed.rows, provider: parsed.provider })
-    save(db)
-    out({ ok: true, applied: true, ...result, summary: summarize(db) })
+    const { data } = await forwardOrWrite('bills.import', { accountId, rows: parsed.rows, provider: parsed.provider })
+    out({ ok: true, applied: true, ...data.result, summary: data.summary })
   }
 } else if (arg[0] === 'forecast') {
   const days = Math.min(365, Math.max(7, Number(arg[1]) || 30))
@@ -256,11 +354,8 @@ else if (arg[0] === 'state') {
   try { req = parseRequest(arg) } catch (e) { out({ ok: false, error: { code: 'bad-json', message: '参数解析失败: ' + e.message } }, 2); process.exit() }
   const { op, payload } = req
   if (!op) { out({ ok: false, error: { code: 'bad-request', message: '缺少 op' } }, 2); process.exit() }
-  const db = load()
   try {
-    const result = applyOp(db, op, payload)
-    save(db)
-    out({ ok: true, op, result, summary: summarize(db) })
+    finishOp(op, await forwardOrWrite(op, payload))
   } catch (error) {
     const code = error instanceof OpError ? error.code : 'internal'
     out({ ok: false, op, error: { code, message: error.message } }, 1)
