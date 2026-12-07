@@ -894,6 +894,65 @@ window.__ModuleLoader__.load({
       if (m === 'SG') return body + '.SG'
       return body
     }
+    // 成员（多用户，事项 45）：仅默认账户可见。列出本地用户、新建用户、改口令。
+    // 走 /api/users（不在 /portfolio/api 下；仅默认账户令牌身份可调用，别人 403）。
+    function Members({ t }) {
+      const [users, setUsers] = React.useState([])
+      const [note, setNote] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [form, setForm] = React.useState({ username: '', password: '' })
+      const load = React.useCallback(() => {
+        fetch('/api/users', { headers: { accept: 'application/json' } })
+          .then((r) => r.json())
+          .then((d) => { if (d && d.ok) setUsers(d.users || []); else setNote({ ok: false, text: d?.error?.message || '读取成员失败' }) })
+          .catch(() => setNote({ ok: false, text: '无法连接本机服务' }))
+      }, [])
+      React.useEffect(() => { load() }, [load])
+      const add = async () => {
+        if (busy) return
+        const username = form.username.trim()
+        if (!username || !form.password) { setNote({ ok: false, text: '请填写用户名和口令' }); return }
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/api/users', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password: form.password }) })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '创建失败')
+          setForm({ username: '', password: '' })
+          setNote({ ok: true, text: '已创建成员「' + username + '」，把用户名和口令告诉对方即可登录。' })
+          load()
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      const resetPw = async (u) => {
+        const pw = window.prompt('为「' + u.username + '」设置新口令：')
+        if (pw == null) return
+        if (!pw) { setNote({ ok: false, text: '口令不能为空' }); return }
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/api/users/' + encodeURIComponent(u.id) + '/password', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: pw }) })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '修改失败')
+          setNote({ ok: true, text: '已更新「' + u.username + '」的口令。' })
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      return h('div', { style: { ...T.card(t), marginBottom: 14 } },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', marginBottom: 6 } },
+          h('strong', { style: { fontSize: 14 } }, '成员'),
+          h('span', { style: { fontSize: 11, color: t.sub } }, '本机多用户 · 各自独立账本')),
+        h('p', { style: { color: t.sub, fontSize: 11.5, lineHeight: 1.65, margin: '0 0 12px' } },
+          '每个人用自己的用户名 + 口令登录，看到的是各自的账本、来源与券商凭据，互不可见。默认账户（你）用服务令牌进入；给家人开号后把用户名和口令告诉对方。'),
+        users.map((u) => h('div', { key: u.id, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderTop: '1px solid ' + t.border } },
+          h('span', { className: 'wealth-account-badge', style: { width: 28, height: 28, borderRadius: 9, fontSize: 12 } }, (u.username || '用').slice(0, 1).toUpperCase()),
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('strong', { style: { fontSize: 13 } }, u.displayName || u.username),
+            h('div', { style: { fontSize: 11, color: t.sub } }, u.username + (u.isDefault ? ' · 默认账户（令牌进入，无口令）' : ''))),
+          u.isDefault ? null : h('button', { style: { ...T.btn(t, false), padding: '4px 10px', minHeight: 28 }, disabled: busy, onClick: () => resetPw(u) }, '改口令'))),
+        h('div', { style: { display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginTop: 14, paddingTop: 14, borderTop: '1px solid ' + t.border } },
+          h('div', { style: { flex: '1 1 150px' } }, h('label', { style: T.label(t) }, '新成员用户名'), h('input', { value: form.username, onChange: (e) => setForm({ ...form, username: e.target.value }), placeholder: '如 wife', autoComplete: 'off', style: T.input(t) })),
+          h('div', { style: { flex: '1 1 150px' } }, h('label', { style: T.label(t) }, '初始口令'), h('input', { type: 'password', value: form.password, onChange: (e) => setForm({ ...form, password: e.target.value }), placeholder: '让对方登录后自行修改', autoComplete: 'new-password', style: T.input(t) })),
+          h('button', { style: T.btn(t, true), disabled: busy || !form.username.trim() || !form.password, onClick: add }, busy ? '请稍候…' : '创建成员')),
+        note ? h('div', { role: note.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: note.ok ? t.green : t.red } }, note.text) : null)
+    }
+
     function Settings({ t, state, call, busy, reload }) {
       const db = state.ledger, cur = db.baseCurrency
       const [baseSel, setBaseSel] = React.useState(cur)
@@ -1013,6 +1072,7 @@ window.__ModuleLoader__.load({
             h('a', { href: thsData.adminUrl || 'https://fuyao.aicubes.cn/admin', target: '_blank', rel: 'noreferrer', style: { color: t.accent } }, '签发 / 管理 API Key ↗'), '　·　同花顺金融数据 API（fuyao.aicubes.cn）'),
           dataNote ? h('div', { role: dataNote.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: dataNote.ok ? t.green : t.red } }, dataNote.text) : null,
         ),
+        h(Members, { t }),
       )
     }
 
@@ -1102,7 +1162,7 @@ window.__ModuleLoader__.load({
     const dateTimeText = v => { if (!v) return ''; const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('zh-CN', { hour12: false }) }
 
     function AccountForm({ t, account, call, busy, onDone }) {
-      const [form, setForm] = React.useState({ name: account?.name || '', type: account?.type || 'broker', currency: account?.currency || 'CNY', note: account?.note || '' })
+      const [form, setForm] = React.useState({ name: account?.name || '', type: account?.type || 'broker', currency: account?.currency || 'CNY', note: account?.note || '', includeInAggregate: account ? account.includeInAggregate !== false : true })
       const [msg, setMsg] = React.useState('')
       const submit = async () => {
         if (!form.name.trim()) { setMsg('请填写账户名'); return }
@@ -1118,6 +1178,9 @@ window.__ModuleLoader__.load({
           h('label', null, h('span', { style: T.label(t) }, '币种'), h('select', { value: form.currency, onChange: e => setForm({ ...form, currency: e.target.value }), 'aria-label': '账户币种', style: T.input(t) },
             currencyOptions([form.currency]).map(([v, l]) => h('option', { key: v, value: v }, l)))),
           fld('备注', 'note')),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 14, color: t.sub, fontSize: 12.5 } },
+          h('input', { type: 'checkbox', checked: form.includeInAggregate, onChange: e => setForm({ ...form, includeInAggregate: e.target.checked }) }),
+          '并入合并计算（总览、分析与资产构成）'),
         msg ? h('div', { role: 'alert', style: { color: t.red, fontSize: 12, marginTop: 10 } }, msg) : null,
         h('div', { style: { display: 'flex', gap: 10, marginTop: 18 } }, h('button', { style: T.btn(t, true), disabled: busy, onClick: submit }, account ? '保存账户信息' : '创建账户')))
     }
@@ -1321,7 +1384,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { minWidth: 0 } },
             h('div', { style: { fontSize: 13.5, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, a.name),
             h('div', { style: { fontSize: 11.5, color: failed ? t.red : t.sub, marginTop: 2 } },
-              (authorization ? (authorization.label || '已授权') + ' · 同步' : src ? (CONNECTOR_LABEL[src.connector] || src.connector) + ' · 自动同步' : '手动账户') + ' · ' + a.currency + (failed ? ' · 同步失败' : ''))),
+              (authorization ? (authorization.label || '已授权') + ' · 同步' : src ? (CONNECTOR_LABEL[src.connector] || src.connector) + ' · 自动同步' : '手动账户') + ' · ' + a.currency + (failed ? ' · 同步失败' : '') + (a.includeInAggregate === false ? ' · 未并入合计' : ''))),
           h('div', { className: 'wealth-alloc' },
             h('div', { style: { fontSize: 10.5, color: t.sub } }, '占净值 ' + (share * 100).toFixed(1) + '%'),
             h('div', { className: 'wealth-bar' }, h('i', { style: { width: (share * 100).toFixed(1) + '%', background: groupColor(t, gid) } }))),

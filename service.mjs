@@ -8,13 +8,15 @@ import { createServer } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { readFileSync, writeFileSync, existsSync, chmodSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { DATA_DIR, load, summarize, OpError } from './store.mjs'
+import { DATA_DIR, load as loadDir, summarize, OpError } from './store.mjs'
 import { createPortfolioRouter } from './core-routes.mjs'
 import { startAutoSync } from './auto-sync.mjs'
 import { acquireLedgerLock, releaseLedgerLock, installWriteGuard, startLockHeartbeat } from './ledger-lock.mjs'
 import { DEFAULT_PORT } from './core-client.mjs'
 import { createLedgerMcpHandler } from './mcp-ledger.mjs'
-import { createWebApp, sessionValid } from './web-app.mjs'
+import { createWebApp } from './web-app.mjs'
+import { createUserStore, createUserSessionStore, sessionUser } from './users.mjs'
+import { userDataDir, DEFAULT_OWNER_ID } from './tenancy.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -53,13 +55,31 @@ function sendJson(res, status, obj, extraHeaders = {}) {
   res.end(body)
 }
 
+// Small JSON body reader for the service-level (cross-user) endpoints.
+function readJson(req, limit = 16 * 1024) {
+  return new Promise((resolve) => {
+    let size = 0
+    const chunks = []
+    let settled = false
+    const done = (v) => { if (!settled) { settled = true; resolve(v) } }
+    req.on('data', (c) => {
+      if (settled) return
+      size += c.length
+      if (size > limit) { done({}); req.destroy(); return }
+      chunks.push(c)
+    })
+    req.on('end', () => { if (settled) return; try { const t = Buffer.concat(chunks).toString('utf8'); done(t.trim() ? JSON.parse(t) : {}) } catch { done({}) } })
+    req.on('error', () => done({}))
+  })
+}
+
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 
 // Minimal read-only status page. No amounts, no holdings, no token — only whether
 // the service is alive and how fresh the data is. Real data stays behind the token.
-function statusPage(router) {
+function statusPage(router, dir = DATA_DIR) {
   let ledger = { updatedAt: null, accounts: [], holdings: [], trades: [], historyEvents: [] }
-  try { ledger = load() } catch { /* unreadable ledger: still show the service is up */ }
+  try { ledger = loadDir(dir) } catch { /* unreadable ledger: still show the service is up */ }
   let sources = []
   try { sources = router.sync.list().sources } catch { /* sources.json may be absent */ }
   const rows = sources.map((s) => `<tr><td>${escapeHtml(s.name || s.id)}</td><td>${escapeHtml(s.lastStatus || '未同步')}</td><td>${escapeHtml(s.lastSuccessAt || '—')}</td></tr>`).join('')
@@ -87,25 +107,60 @@ export async function startService(options = {}) {
   const port = Number(options.port ?? process.env.DSH_WEALTH_PORT ?? DEFAULT_PORT)
   const host = options.host || '127.0.0.1'
   const startedAt = Date.now()
+  const root = options.dataDir || DATA_DIR
 
   // The service is the single writer: hold the ledger lock for its whole life.
+  // (One process owns every user's ledger; the guard is process-wide.)
   const lock = await acquireLedgerLock({ owner: 'service', waitMs: 30_000 })
   installWriteGuard(lock)
   const heartbeat = startLockHeartbeat(lock)
 
   const ctx = options.ctx || { get: () => null }
-  const router = createPortfolioRouter({ ctx, config: options.config || {} })
-  const autoSync = startAutoSync({ sync: router.sync, history: router.history })
-  // 只读 MCP 入口：挂在同一端口、同一令牌下（见 mcp-ledger.mjs）。
-  const mcpHandler = options.mcpHandler || createLedgerMcpHandler({ router })
+  // 多用户：每个用户一个 router，绑定到自己的数据目录（默认用户 = 根目录）。
+  // router 首次被访问时惰性构建并启动它自己的定时同步；关闭时统一 dispose。
+  const baseConfig = options.config || {}
+  const routers = new Map() // userId -> { router, autoSync }
+  const autoSyncs = new Set()
+  const routerFor = (userId) => {
+    let entry = routers.get(userId)
+    if (!entry) {
+      const dir = userDataDir(root, userId)
+      const router = createPortfolioRouter({ ctx, config: { ...baseConfig, dataDir: dir, ownerId: userId } })
+      const autoSync = startAutoSync({ sync: router.sync, history: router.history, load: () => loadDir(dir) })
+      autoSyncs.add(autoSync)
+      entry = { router, autoSync }
+      routers.set(userId, entry)
+    }
+    return entry.router
+  }
+  // 预建默认用户：与今天一致——服务启动即有一个可用账本，定时同步照旧跑。
+  const ownerRouter = routerFor(DEFAULT_OWNER_ID)
+
+  // 本地账号与会话。首次启动没有用户时写入默认用户（历史数据归它所有，不搬文件）。
+  const userStore = createUserStore(root)
+  try { userStore.ensureDefaultOwner() } catch { /* 只读磁盘：仍可用令牌进入 */ }
+  const sessions = createUserSessionStore()
+
+  // 只读 MCP 入口：绑定默认用户账本（令牌身份），挂在同一端口（见 mcp-ledger.mjs）。
+  const mcpHandler = options.mcpHandler || createLedgerMcpHandler({ router: ownerRouter })
 
   const token = loadOrCreateServiceToken(options.dataDir || DATA_DIR)
+  const isToken = (req) => tokenMatches(req.headers.authorization, token)
 
   // The web UI (standalone app) is served from this service too. It is the exact
   // same client.js the plugin loads; /app/vendor/* serves the vendored React UMD.
-  // The browser authenticates with an httpOnly session cookie (see web-app.mjs),
-  // the bearer token is only used once to mint it.
-  const app = createWebApp({ verifyToken: (header) => tokenMatches(header, token) })
+  // Two login paths (service token → default user; username+password → local
+  // account) both mint an httpOnly session cookie (see web-app.mjs).
+  const app = createWebApp({
+    verifyToken: (header) => tokenMatches(header, token),
+    userStore,
+    sessions,
+    defaultUserId: DEFAULT_OWNER_ID,
+  })
+
+  // Resolve the acting identity for a request: a valid bearer token is always the
+  // default owner; otherwise the session cookie's user. Returns null when neither.
+  const identityOf = (req) => (isToken(req) ? DEFAULT_OWNER_ID : sessionUser(sessions, req))
 
   const server = createServer((req, res) => {
     const remote = req.socket?.remoteAddress || ''
@@ -114,27 +169,63 @@ export async function startService(options = {}) {
     // Public-on-loopback: liveness only. Carries no ledger data.
     if (path === '/api/health') { sendJson(res, 200, { ok: true, version: VERSION, uptimeSec: Math.floor((Date.now() - startedAt) / 1000), pid: process.pid }); return }
     if (path === '/' || path === '/index.html') {
-      const body = Buffer.from(statusPage(router))
+      const body = Buffer.from(statusPage(ownerRouter, root))
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(body.length), 'cache-control': 'no-store' })
       res.end(body); return
     }
-    // Standalone web UI: shell/login/client/vendor assets + the token→session
+    // Standalone web UI: shell/login/client/vendor assets + the login→session
     // exchange. Public on loopback like the status page — the real data behind it
-    // still needs a session cookie (an opaque, server-minted one).
+    // still needs a session cookie (an opaque, server-minted one, owned by a user).
     if (path === '/app' || path.startsWith('/app/')) {
       Promise.resolve(app.handle(req, res)).catch(() => {
         try { if (!res.headersSent) sendJson(res, 500, { ok: false, error: { code: 'internal', message: 'app error' } }); else res.destroy() } catch { /* ignore */ }
       })
       return
     }
-    // Everything else needs the token — a Bearer header, or (for the browser UI)
-    // a valid session cookie minted from that token.
-    if (!tokenMatches(req.headers.authorization, token) && !sessionValid(app.sessions, req)) {
+    // Everything else needs an identity — a Bearer token (default owner) or a valid
+    // session cookie (a specific user).
+    const userId = identityOf(req)
+    if (!userId) {
       sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: '缺少或错误的 Bearer 令牌' } })
       return
     }
-    if (mcpHandler && path === '/mcp') { Promise.resolve(mcpHandler(req, res)).catch(() => { try { res.destroy() } catch { /* ignore */ } }); return }
+    // --- 多用户账户管理：仅默认账户（令牌身份）可建号 / 改口令 / 列用户 ---
+    if (path === '/api/users' || path.startsWith('/api/users/')) {
+      if (userId !== DEFAULT_OWNER_ID) { sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: '仅默认账户可管理本地用户' } }); return }
+      const run = async () => {
+        if (path === '/api/users') {
+          if (req.method === 'GET') { sendJson(res, 200, { ok: true, users: userStore.list() }); return }
+          if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+          const body = await readJson(req)
+          try {
+            const user = userStore.createUser({ username: body.username, password: body.password, displayName: body.displayName })
+            sendJson(res, 200, { ok: true, user })
+          } catch (error) {
+            const msg = String(error?.message || error)
+            sendJson(res, /已存在/.test(msg) ? 409 : 400, { ok: false, error: { code: 'bad-request', message: msg } })
+          }
+          return
+        }
+        // /api/users/<id>/password
+        const m = /^\/api\/users\/([^/]+)\/password$/.exec(path)
+        if (m && req.method === 'POST') {
+          const body = await readJson(req)
+          try { const user = userStore.setPassword(decodeURIComponent(m[1]), body.password); sendJson(res, 200, { ok: true, user }) }
+          catch (error) { sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: String(error?.message || error) } }) }
+          return
+        }
+        sendJson(res, 404, { ok: false, error: { code: 'not-found', message: 'not found' } })
+      }
+      Promise.resolve(run()).catch((error) => { try { sendJson(res, 500, { ok: false, error: { code: 'internal', message: String(error?.message || error) } }) } catch { res.destroy() } })
+      return
+    }
+    // Read-only MCP is bound to the default owner's ledger; only the owner may use it.
+    if (mcpHandler && path === '/mcp') {
+      if (userId !== DEFAULT_OWNER_ID) { sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'MCP 仅默认账户可用' } }); return }
+      Promise.resolve(mcpHandler(req, res)).catch(() => { try { res.destroy() } catch { /* ignore */ } }); return
+    }
     if (path === '/portfolio' || path.startsWith('/portfolio/')) {
+      const router = routerFor(userId)
       Promise.resolve(router.handler(req, res)).catch((error) => {
         const code = error instanceof OpError ? error.code : 'internal'
         try { sendJson(res, code === 'bad-request' ? 400 : 500, { ok: false, error: { code, message: String(error?.message || error) } }) } catch { res.destroy() }
@@ -154,13 +245,15 @@ export async function startService(options = {}) {
   const close = async () => {
     if (closed) return
     closed = true
-    autoSync.stop()
-    try { router.dispose() } catch { /* best effort */ }
+    for (const autoSync of autoSyncs) { try { autoSync.stop() } catch { /* best effort */ } }
+    for (const { router } of routers.values()) { try { router.dispose() } catch { /* best effort */ } }
     await new Promise((resolve) => server.close(() => resolve()))
     clearInterval(heartbeat)
     installWriteGuard(null)
     releaseLedgerLock(lock)
   }
 
-  return { server, port: actualPort, host, token, router, close }
+  // `router` / `sessions` / `users` are exposed for tests and tooling; `router` is
+  // the default owner's router (the primary ledger the token addresses).
+  return { server, port: actualPort, host, token, router: ownerRouter, routerFor, sessions, users: userStore, close }
 }
