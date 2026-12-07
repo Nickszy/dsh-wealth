@@ -4,6 +4,7 @@ import { summarize } from './store.mjs'
 import { forecast } from './forecast.mjs'
 import { billSummary } from './bills.mjs'
 import { reconcileSummary } from './reconcile.mjs'
+import { assessFreshness, freshnessLine } from './freshness.mjs'
 
 const DAY = 86400000
 const round2 = (n) => Number(n.toFixed(2))
@@ -41,6 +42,7 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7, sources =
   }
   const reconciliation = reconcileSummary(db, { sources })
   const mismatchedAccounts = reconciliation.accounts.filter((account) => account.status === 'mismatch')
+  const freshness = assessFreshness(sources, { now: (today instanceof Date ? today : new Date(today)).getTime() })
   const lines = []
   const netWorth = round2(assets - liabilities)
   lines.push('净资产 ' + fmt(netWorth) + ' ' + base + (snapshotChange !== null ? '，较上次快照 ' + (snapshotChange >= 0 ? '+' : '') + fmt(snapshotChange) : '，尚无对比快照'))
@@ -53,14 +55,16 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7, sources =
   if (quality.uncategorized) lines.push('还有 ' + quality.uncategorized + ' 笔生活流水未归类')
   if (quality.priceWarnings || quality.excluded) lines.push('数据提示：' + quality.priceWarnings + ' 项价格或汇率需要核对' + (quality.excluded ? '，' + quality.excluded + ' 条持仓暂未计入' : ''))
   if (mismatchedAccounts.length) lines.push('对账提示：' + mismatchedAccounts.map((account) => account.name + '（' + account.checks.filter((check) => check.status === 'mismatch').map((check) => check.possibleCauses.map((cause) => cause.label).join('、')).filter(Boolean).join('；') + '）').join('、') + ' 与来源对不上，可在分析页查看区间')
+  for (const item of freshness.staleItems) { const line = freshnessLine(item); if (line) lines.push('数据过期：' + line) }
   return {
     date: todayISO, baseCurrency: base,
     netWorth, totalValue: summary.totalValueBase, snapshotChange,
     upcoming,
     bills: { out: bills.totals.out, in: bills.totals.in, net: bills.totals.net, count: bills.totals.count, uncategorized: bills.uncategorized },
     budgets: bills.budgetStatus || [],
-    quality: { ...quality, reconciliation: reconciliation.summary },
+    quality: { ...quality, reconciliation: reconciliation.summary, freshness: { stale: freshness.stale, items: freshness.staleItems.map((item) => ({ id: item.id, name: item.name, days: item.days, reasonCode: item.reasonCode })) } },
     reconciliation,
+    freshness: { stale: freshness.stale, items: freshness.staleItems },
     lines,
     text: lines.join('；') + '。',
   }

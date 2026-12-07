@@ -10,6 +10,7 @@ import { getConnector, timeoutMs, resolveAuthTransport, resolveSaveTransport, de
 import { listThsAccounts, scanThsTransfers } from './ths-client.mjs'
 import { fetchNativeHistory } from './history-provider.mjs'
 import { isAuthFailure } from './auth-errors.mjs'
+import { freshnessOf } from './freshness.mjs'
 // 入库即关联：合并快照前先把新身份写进本地证券目录（产品表）。
 import { verifyInstrumentRef as verifyCatalogRef, applyVerificationResult as applyVerifiedResult, knownCatalogKeys, resolveCatalogForSnapshot, applyCatalogResolutions, pendingInstruments as pendingCatalogEntries } from './catalog.mjs'
 
@@ -347,7 +348,9 @@ export function createSyncService(ctx, options = {}) {
   const list = () => {
     const sources = config.read().map(s=>{
       const authId = s.authId || s.id
-      return {...s, authId, credentialsConfigured:vault.configured(authId,s.connector), ...(s.lastStatus === 'syncing' && !inFlight.has(s.id) ? {lastStatus:'error',lastError:'上次同步中断，可重新同步'} : {}), syncing:inFlight.has(s.id)}
+      const record = {...s, authId, credentialsConfigured:vault.configured(authId,s.connector), ...(s.lastStatus === 'syncing' && !inFlight.has(s.id) ? {lastStatus:'error',lastError:'上次同步中断，可重新同步'} : {}), syncing:inFlight.has(s.id)}
+      // 数据新鲜度：统一的「多久没更新 + 原因 + 下一步」，界面与每日摘要共用同一口径。
+      return {...record, freshness: freshnessOf(record, { now: now() })}
     })
     const authorizations = authList().map(a=>({
       ...a,
