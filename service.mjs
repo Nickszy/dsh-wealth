@@ -13,6 +13,7 @@ import { createPortfolioRouter } from './core-routes.mjs'
 import { startAutoSync } from './auto-sync.mjs'
 import { acquireLedgerLock, releaseLedgerLock, installWriteGuard, startLockHeartbeat } from './ledger-lock.mjs'
 import { DEFAULT_PORT } from './core-client.mjs'
+import { createLedgerMcpHandler } from './mcp-ledger.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -94,6 +95,8 @@ export async function startService(options = {}) {
   const ctx = options.ctx || { get: () => null }
   const router = createPortfolioRouter({ ctx, config: options.config || {} })
   const autoSync = startAutoSync({ sync: router.sync, history: router.history })
+  // 只读 MCP 入口：挂在同一端口、同一令牌下（见 mcp-ledger.mjs）。
+  const mcpHandler = options.mcpHandler || createLedgerMcpHandler({ router })
 
   const token = loadOrCreateServiceToken(options.dataDir || DATA_DIR)
 
@@ -113,7 +116,7 @@ export async function startService(options = {}) {
       sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: '缺少或错误的 Bearer 令牌' } })
       return
     }
-    if (options.mcpHandler && path === '/mcp') { options.mcpHandler(req, res); return }
+    if (mcpHandler && path === '/mcp') { Promise.resolve(mcpHandler(req, res)).catch(() => { try { res.destroy() } catch { /* ignore */ } }); return }
     if (path === '/portfolio' || path.startsWith('/portfolio/')) {
       Promise.resolve(router.handler(req, res)).catch((error) => {
         const code = error instanceof OpError ? error.code : 'internal'

@@ -21,7 +21,7 @@ import { sourceStore, createSyncService } from './sync.mjs'
 import { createHistoryService } from './history.mjs'
 import { createCredentialStore } from './credentials.mjs'
 import { withLedgerLock } from './ledger-lock.mjs'
-import { probeService, forwardOp, forwardSyncAll } from './core-client.mjs'
+import { probeService, forwardOp, forwardSyncAll, servicePort } from './core-client.mjs'
 import { runSyncRound } from './auto-sync.mjs'
 
 function out(obj, code = 0) {
@@ -37,6 +37,7 @@ function help() {
     usage: [
       'node cli.mjs serve [--port=5962]            # 常驻核心服务（127.0.0.1，令牌在数据目录）',
       'node cli.mjs sync                           # 同步一轮就退出（服务在则交给服务）',
+      'node cli.mjs mcp-stdio                      # stdio↔服务 /mcp 桥（给只支持 stdio 的 agent）',
       'node cli.mjs state                          # full ledger',
       'node cli.mjs summary                        # valued totals in base currency',
       'node cli.mjs accounts                       # account list with values (balance sheet view)',
@@ -167,7 +168,12 @@ else if (arg[0] === 'serve') {
   process.on('SIGTERM', stop)
   // 就绪行只打印端口 / pid / 数据目录；令牌绝不进 stdout。
   out({ ok: true, service: 'dsh-wealth', port: handle.port, pid: process.pid, dataDir: DATA_DIR, message: '账本服务已启动（127.0.0.1），Ctrl+C 退出' })
-} else if (arg[0] === 'sync') {
+} else if (arg[0] === 'mcp-stdio') {
+  // dsh-wealth mcp-stdio —— 给只支持 stdio 的 agent 用：对调用方说 stdio，内部带令牌转发到服务的 /mcp。
+  const { runStdioBridge } = await import('./mcp-stdio.mjs')
+  await runStdioBridge({ port: servicePort() })
+}
+else if (arg[0] === 'sync') {
   // dsh-wealth sync —— 同步一轮就退出。服务在跑就由服务同步，否则本进程拿锁直接同步。
   try {
     if (await serviceUp()) {

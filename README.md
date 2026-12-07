@@ -141,6 +141,40 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
 
 > 已交付：核与服务、CLI 转发、插件代理。只读 MCP 入口随后单独提 PR。
 
+### 只读 MCP（给 agent 用）
+
+服务在跑时，`/mcp` 提供一个只读 MCP：工具只有 `state` / `summary` / `analysis` / `digest`，字段与 `/portfolio/api/state` 等一致，不含任何写操作，凭同一 `service.token`。两种接法二选一：
+
+**A. 直接 HTTP（推荐，无需额外进程）** —— 只支持 stdio 的客户端请用 B：
+
+```jsonc
+// Claude / Codex 等支持 HTTP MCP 的客户端
+{
+  "mcpServers": {
+    "dsh-wealth": {
+      "type": "http",
+      "url": "http://127.0.0.1:5962/mcp",
+      "headers": { "authorization": "Bearer <把 service.token 的内容填这里>" }
+    }
+  }
+}
+```
+
+**B. stdio 桥** —— 客户端只认 stdio 时，用 `dsh-wealth mcp-stdio` 桥到服务的 `/mcp`（内部自动带令牌）：
+
+```jsonc
+{
+  "mcpServers": {
+    "dsh-wealth": {
+      "command": "node",
+      "args": ["<安装目录>/cli.mjs", "mcp-stdio"]
+    }
+  }
+}
+```
+
+> 令牌在数据目录 `service.token`（`%USERPROFILE%\.dsh\data\dsh-portfolio\service.token`）。stdio 桥会自动读取，无需在配置里写；HTTP 接法需要手动带上。两种都只读，不会改账本。
+
 ## 和别的工具有什么不同
 
 |  | dsh-wealth | Ghostfolio | Portfolio Performance | Wealthfolio | 随手记 / MoneyWiz |
