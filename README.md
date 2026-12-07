@@ -135,6 +135,10 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
 - **端口**：默认 `127.0.0.1:5962`，可用 `--port` 或环境变量 `DSH_WEALTH_PORT` 覆盖。
 - **令牌**：首次启动在数据目录生成 `service.token`（权限 0600）。数据端点都要 `Authorization: Bearer <token>`；令牌不会出现在日志或错误信息里。
 - **状态页**：浏览器打开 `http://127.0.0.1:5962/` 可看只读运行状态（版本、账本更新时间、来源同步状态），不含任何持仓或金额；`/api/health` 供脚本探活。
+- **独立界面（浏览器直接用）**：服务直接托管完整界面，**不需要启动 DSH / Harness**。浏览器打开 `http://127.0.0.1:5962/app`，首次会提示粘贴一次 `service.token`（或 `node cli.mjs serve` 启动时打印的令牌文件内容），粘贴后即用，与插件里是**同一份 `client.js`**（插件继续用这份，服务端是把同一文件作为单页应用入口返回，不复制）。
+  - **React 加载方式**：用仓库已 vendored 的 UMD（`brand/vendor/react.js` 10.8 KB + `react-dom.js` 132 KB，约 143 KB 原文件、浏览器缓存）由 `GET /app/vendor/*` 原样提供；页面里用一段极简 `window.__ModuleLoader__ = { load }` shim 把 `client.js` 的 factory 以全局 `React` 跑起来，再用 `ReactDOM.createRoot(...).render(...)` 挂载。无新依赖、无构建步骤。唯一对 `client.js` 的处理是一处外科式替换：在对齐的锚点上注入 `window.__WealthApp = PortfolioPage`（插件路径不变）。
+  - **令牌获取方案**：令牌**只提交一次**到 `POST /app/session`（放在请求体，不进 URL、不进日志、不进浏览器存储），服务端校验后下发一个 **httpOnly + SameSite=Strict 的短时会话 Cookie**（`wealth_session`，默认 7 天，进程内存持有，重启即失效）。之后所有 `GET/POST /portfolio/api/*` 由浏览器凭这个 Cookie 访问；`Authorization: Bearer <token>` 路径照旧可用（CLI 等非浏览器客户端）。比“把令牌塞进 localStorage 明文”更安全：令牌不落浏览器存储，Cookie 脚本不可读。
+- **同步归服务**：界面不自带同步定时器，只读写自己的账户数据；同步仍由服务（`auto-sync`）负责。
 - **只有一个写入方**：服务运行时它持有账本的跨进程写锁，是唯一写入方；CLI 的写操作和 `sync` 探测到服务就转发过去，服务不在才自己拿锁写。两个进程并发写永远不会静默丢账（要么都落盘，要么明确报错）。
 - **插件变薄壳**：服务在跑时，插件的 `/portfolio/api/*` 整段代理给服务（界面 URL 不变），插件自己的定时同步随之让位、不再写账；服务不在时才回落到进程内旧路径，且每个写请求先拿跨进程锁。端口被非本服务进程占用时明确拒绝写入，避免起第二个写入方。
 - **装成常驻**：Windows 用计划任务或 `HKCU\...\Run` 登录自启，macOS 用 `launchd`，Linux 用 `systemd --user`。命令和设计取舍见 [docs/SERVICE-DESIGN.md](docs/SERVICE-DESIGN.md)。

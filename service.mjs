@@ -14,6 +14,7 @@ import { startAutoSync } from './auto-sync.mjs'
 import { acquireLedgerLock, releaseLedgerLock, installWriteGuard, startLockHeartbeat } from './ledger-lock.mjs'
 import { DEFAULT_PORT } from './core-client.mjs'
 import { createLedgerMcpHandler } from './mcp-ledger.mjs'
+import { createWebApp, sessionValid } from './web-app.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -100,6 +101,12 @@ export async function startService(options = {}) {
 
   const token = loadOrCreateServiceToken(options.dataDir || DATA_DIR)
 
+  // The web UI (standalone app) is served from this service too. It is the exact
+  // same client.js the plugin loads; /app/vendor/* serves the vendored React UMD.
+  // The browser authenticates with an httpOnly session cookie (see web-app.mjs),
+  // the bearer token is only used once to mint it.
+  const app = createWebApp({ verifyToken: (header) => tokenMatches(header, token) })
+
   const server = createServer((req, res) => {
     const remote = req.socket?.remoteAddress || ''
     if (!LOOPBACK.has(remote)) { sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'only loopback clients' } }); return }
@@ -111,8 +118,18 @@ export async function startService(options = {}) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(body.length), 'cache-control': 'no-store' })
       res.end(body); return
     }
-    // Everything else needs the token.
-    if (!tokenMatches(req.headers.authorization, token)) {
+    // Standalone web UI: shell/login/client/vendor assets + the token→session
+    // exchange. Public on loopback like the status page — the real data behind it
+    // still needs a session cookie (an opaque, server-minted one).
+    if (path === '/app' || path.startsWith('/app/')) {
+      Promise.resolve(app.handle(req, res)).catch(() => {
+        try { if (!res.headersSent) sendJson(res, 500, { ok: false, error: { code: 'internal', message: 'app error' } }); else res.destroy() } catch { /* ignore */ }
+      })
+      return
+    }
+    // Everything else needs the token — a Bearer header, or (for the browser UI)
+    // a valid session cookie minted from that token.
+    if (!tokenMatches(req.headers.authorization, token) && !sessionValid(app.sessions, req)) {
       sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: '缺少或错误的 Bearer 令牌' } })
       return
     }

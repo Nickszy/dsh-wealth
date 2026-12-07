@@ -35,7 +35,7 @@ function help() {
     dataFile: DATA_FILE,
     dataDir: DATA_DIR,
     usage: [
-      'node cli.mjs serve [--port=5962]            # 常驻核心服务（127.0.0.1，令牌在数据目录）',
+      'node cli.mjs serve [--port=5962]            # 常驻核心服务（127.0.0.1，令牌在数据目录；界面在 /app）',
       'node cli.mjs sync                           # 同步一轮就退出（服务在则交给服务）',
       'node cli.mjs mcp-stdio                      # stdio↔服务 /mcp 桥（给只支持 stdio 的 agent）',
       'node cli.mjs state                          # full ledger',
