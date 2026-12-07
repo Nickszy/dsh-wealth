@@ -156,6 +156,20 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
 
 > 已交付：核与服务、CLI 转发、插件代理。只读 MCP 入口随后单独提 PR。
 
+### 终端界面（TUI）
+
+真正的「终端客户端」——纯终端、键盘操作、文本表格，**不依赖浏览器**。数据默认**离线直读账本文件**（与 `cli state/summary` 同一 `store.load() + summarize()/analyze()`），服务在不在跑都能用；只有加 `--serve` 时才走本地服务 API（带 `service.token`）。
+
+```bash
+node cli.mjs tui            # 离线直读账本（默认）
+node cli.mjs tui --serve    # 走本地服务 API（服务未运行会自动退回离线并提示）
+```
+
+- **五个屏**：总览（总资产 / 持仓成本 / 浮动盈亏 / 账户数 / 近 7 天变化）、账户、持仓、流水、分析。顶部状态栏显示本位币与最后同步时间，底部给出快捷键提示。
+- **导航**：`1`-`5` 切屏，`↑↓` 或 `j`/`k` 移动，`Enter` 进详情，`Esc` 返回，`r` 刷新，`q` 退出；终端 resize 自适应宽度，表格过宽时按显示宽度截断并提示。
+- **货币格式与网页一致**：千分位、货币符号、涨跌着色（绿涨红跌）；`NO_COLOR` 或非 TTY 时整帧退化为纯文本（不含任何 ANSI 转义，便于脚本/管道/截图）。
+- **零新增依赖**：纯 ANSI 手写渲染，不引入 ink/blessed；表格对齐按 CJK 全角宽度计算。渲染（`tui-render.mjs`）与导航（`tui-nav.mjs`）都是纯函数/纯归约，单独可测。
+
 ### 只读 MCP（给 agent 用）
 
 服务在跑时，`/mcp` 提供一个只读 MCP：工具只有 `state` / `summary` / `analysis` / `digest`，字段与 `/portfolio/api/state` 等一致，不含任何写操作，凭同一 `service.token`。`state` / `summary` / `analysis` 默认秒回（后台异步拉），需要最新口径时传 `{ "fresh": true }`（或 `{ "wait": true }`）显式等待刷新完成；`digest` 始终后台刷新、不等待。两种接法二选一：
