@@ -41,6 +41,8 @@ import { createThsMcpLogin } from './ths-mcp-login.mjs'
 import { createFutuLogin } from './futu-login.mjs'
 import { createHistoryService } from './history.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
+import { activeGrantsForGrantee, isActive, setGrantInclude } from './grants.mjs'
+import { appendAudit } from './audit.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -148,6 +150,205 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
     }
     return saveDir(db, dataDir)
   }
+
+  // —— 跨用户授权读视图（事项 46）——
+  // 只有在多用户服务里才生效：config.grantsDir 与 config.userDataDirOf 由 service.mjs 注入。
+  // 单租户 / 插件 / CLI / 测试都不传，行为与今天完全一致（无 shared，不审计）。
+  // 绝不把 owner 的 sources/credentials 带进 shared：只 load 账本、只裁剪账户与区间。
+  const grantsDir = config.grantsDir || null
+  const userDataDirOf = typeof config.userDataDirOf === 'function' ? config.userDataDirOf : null
+  // owner 的账本读取器（不经 router，避免构造/启动 owner 的同步器）：直接 loadDir。
+  // ownerId 标注仅用于定位，随账户 copy 带出；落盘时会被 save() 剥离。
+  const loadOwnerDb = (oid) => {
+    const db = loadDir(userDataDirOf(oid))
+    if (Array.isArray(db.accounts)) db.accounts = db.accounts.map((a) => ({ ...a, ownerId: oid }))
+    return db
+  }
+  // 时间窗过滤：flow/history 的时间落在 [from,to] 才给；空 from/to 表示该侧不限。
+  const inWindow = (dateStr, from, to) => {
+    if (!dateStr) return true // 无日期的元数据行照给（保守：不因缺日期而隐藏）
+    const d = String(dateStr).slice(0, 10)
+    if (from && d < from) return false
+    if (to && d > to) return false
+    return true
+  }
+  // 剪出某授权下可见的账本片段：只含该 accountId 的账户/持仓/流水/成交，flow 按时间窗过滤，
+  // 当前持仓快照照给（标注 asOf/只读窗口）。返回 { account, holdings, flows, asOf } 或 null。
+  const scopedSlice = (ownerDb, accountId, grant) => {
+    const account = (ownerDb.accounts || []).find((a) => a.id === accountId)
+    if (!account) return null
+    const holdings = (ownerDb.holdings || []).filter((h) => h.accountId === accountId)
+    const instruments = (ownerDb.instruments || []).filter((i) => holdings.some((h) => h.instrumentId === i.id))
+    const trades = (ownerDb.trades || []).filter((t) => t.accountId === accountId && inWindow(t.date, grant.from, grant.to))
+    const history = (ownerDb.historyEvents || []).filter((e) => e.accountId === accountId && inWindow(e.date, grant.from, grant.to))
+    return {
+      account,
+      holdings,
+      instruments,
+      trades,
+      history,
+      flows: [...history, ...trades],
+      asOf: ownerDb.updatedAt || null,
+    }
+  }
+  // 把每条 active 授权换算成 shared 项（同一 accountId 多条授权取并集去重：更宽的时间窗/可写
+  // 权限合并，取最新一条的 grantId 做标注）。逐条审计「读」——调用方在返回后写审计。
+  const buildShared = (granteeId, now = Date.now()) => {
+    if (!grantsDir || !userDataDirOf || !granteeId) return []
+    const grants = activeGrantsForGrantee(grantsDir, granteeId, now)
+    const shared = []
+    for (const grant of grants) {
+      let ownerDb
+      try { ownerDb = loadOwnerDb(grant.ownerId) } catch { continue } // owner 账本读不到：跳过，不崩
+      for (const accountId of [grant.accountId]) {
+        const slice = scopedSlice(ownerDb, accountId, grant)
+        if (!slice) continue // 账户已被删除：跳过
+        shared.push({
+          grantId: grant.id,
+          ownerId: grant.ownerId,
+          accountId,
+          readOnly: grant.readOnly !== false,
+          from: grant.from || null,
+          to: grant.to || null,
+          expiresAt: grant.expiresAt || null,
+          includeInAggregate: grant.includeInAggregate === true ? true : grant.includeInAggregate === false ? false : null,
+          asOf: slice.asOf,
+          account: slice.account,
+          holdings: slice.holdings,
+          instruments: slice.instruments,
+          flows: slice.flows,
+          history: slice.history,
+          trades: slice.trades,
+        })
+      }
+    }
+    return shared
+  }
+  // 逐条记审计（同一请求多账户各一条），主流程不等它——放在响应发出之后调用即可。
+  const auditSharedRead = (actorId, shared, via = 'http', ip = null) => {
+    if (!grantsDir || !Array.isArray(shared) || !shared.length) return
+    for (const s of shared) {
+      appendAudit(grantsDir, { actorId, ownerId: s.ownerId, accountId: s.accountId, action: 'read', via, grantId: s.grantId, ip })
+    }
+  }
+  // shared 账户的「汇总视图项」：把持仓按 B 的估值口径（fx/baseCurrency）算 valueBase，供界面
+  // 展示与「并入合并」选择。默认不并入 B 的合并总额（includeInAggregate===true 才并入）。
+  const summarizeSharedItem = (s, baseSummary) => {
+    const fx = { ...(baseSummary?.fx || {}), [baseSummary?.baseCurrency || 'CNY']: 1 }
+    const base = baseSummary?.baseCurrency || 'CNY'
+    const insById = new Map((s.instruments || []).map((i) => [i.id, i]))
+    let valueBase = 0
+    const holdings = (s.holdings || []).map((h) => {
+      const ins = insById.get(h.instrumentId) || {}
+      const cur = h.currency || ins.currency || base
+      const rate = typeof fx[cur] === 'number' ? fx[cur] : (cur === base ? 1 : null)
+      // 估值链与 store 一致：手填价 > 行情价 > 券商快照价 > 平均成本。
+      const price = h.manualPrice != null ? h.manualPrice : h.quotePrice != null ? h.quotePrice : h.sourcePrice != null ? h.sourcePrice : h.avgCost != null ? h.avgCost : null
+      const value = rate != null && price != null && Number.isFinite(h.qty) ? Number((h.qty * price * rate).toFixed(2)) : null
+      if (value != null) valueBase += value
+      return { ...h, valueBase: value, currency: cur, symbol: ins.symbol, name: ins.name }
+    })
+    return {
+      grantId: s.grantId, ownerId: s.ownerId, accountId: s.accountId, readOnly: s.readOnly,
+      from: s.from, to: s.to, expiresAt: s.expiresAt,
+      includeInAggregate: s.includeInAggregate === true,
+      asOf: s.asOf, account: s.account, holdings, valueBase: Number(valueBase.toFixed(2)),
+    }
+  }
+  // owner 的账户 id 集合（供写入前校验 accountId 归属）。
+  const ownsAccount = (oid, accountId) => {
+    if (!userDataDirOf) return false
+    try { return (loadDir(userDataDirOf(oid)).accounts || []).some((a) => a.id === accountId) } catch { return false }
+  }
+  // 某 accountId 是否指向「别人授权给我的」账户：不是自己账本里的、且有一条 active 授权指向它。
+  // 取并集：只要存在一条可写授权就按可写判定；否则退回第一条（只读）。
+  const resolveSharedGrant = (accountId) => {
+    if (!grantsDir || !accountId || ownsAccount(ownerId, accountId)) return null
+    const active = activeGrantsForGrantee(grantsDir, ownerId).filter((g) => g.accountId === accountId && isActive(g))
+    if (!active.length) return null
+    return active.find((g) => g.readOnly === false) || active[0]
+  }
+  // 写前闸门：只读 → 403；已失效 → 403；可写但没 confirm → 400。已响应则返回 true（调用方直接 return）。
+  const forbidSharedWrite = (res, grant, confirm) => {
+    if (grant.readOnly !== false) { send(res, 403, { ok: false, error: { code: 'forbidden', message: '该授权是只读的，不能写入' } }); return true }
+    if (!isActive(grant, Date.now())) { send(res, 403, { ok: false, error: { code: 'forbidden', message: '授权已失效' } }); return true }
+    if (confirm !== true) { send(res, 400, { ok: false, error: { code: 'confirm-required', message: '写入别人的账户需要显式确认（confirm: true）' } }); return true }
+    return false
+  }
+  // 把一次写落到 owner 的数据目录（saveDir 剥离内存 ownerId），并记一条 write 审计。返回 result。
+  const persistOwnerWrite = (grant, accountId, fn) => {
+    const odb = loadOwnerDb(grant.ownerId)
+    const result = fn(odb)
+    const stripped = { ...odb, accounts: odb.accounts.map((a) => { const { ownerId: _o, ...rest } = a; return rest }) }
+    saveDir(stripped, userDataDirOf(grant.ownerId))
+    appendAudit(grantsDir, { actorId: ownerId, ownerId: grant.ownerId, accountId, action: 'write', via: 'http', grantId: grant.id })
+    return result
+  }
+  // 在一份账本副本上执行「单账户写操作」，只允许作用于 accountId。
+  const applyAccountOp = (db, accountId, op, p) => {
+    if (!(db.accounts || []).some((a) => a.id === accountId)) throw new OpError('not-found', '账户不存在: ' + accountId)
+    const ensureOwn = (id) => { if (String(id || accountId) !== accountId) throw new OpError('bad-request', '该写操作只能作用于被授权的账户 ' + accountId) }
+    switch (op) {
+      case 'account.upsert': {
+        const inp = p.account || p
+        if (inp.id && inp.id !== accountId) throw new OpError('bad-request', '只能修改被授权的账户')
+        return applyOp(db, 'account.upsert', { ...p, account: { ...inp, id: accountId } })
+      }
+      case 'holding.upsert': {
+        const inp = p.holding || p
+        ensureOwn(inp.accountId)
+        return applyOp(db, 'holding.upsert', { ...p, holding: { ...inp, accountId } })
+      }
+      case 'holding.remove': {
+        const h = (db.holdings || []).find((x) => x.id === p.id)
+        if (!h || h.accountId !== accountId) throw new OpError('not-found', '持仓不存在于被授权账户')
+        return applyOp(db, 'holding.remove', p)
+      }
+      case 'trade.add': {
+        ensureOwn(p.accountId)
+        return applyOp(db, 'trade.add', { ...p, accountId })
+      }
+      case 'trade.remove': {
+        const t = (db.trades || []).find((x) => x.id === p.id)
+        if (!t || t.accountId !== accountId) throw new OpError('not-found', '流水不存在于被授权账户')
+        return applyOp(db, 'trade.remove', p)
+      }
+      case 'historyEvent.add': {
+        ensureOwn(p.accountId)
+        return applyOp(db, 'historyEvent.add', { ...p, accountId })
+      }
+      case 'bills.import': {
+        ensureOwn(p.accountId)
+        return applyOp(db, 'bills.import', { ...p, accountId })
+      }
+      default:
+        throw new OpError('bad-request', '不支持通过授权写入该操作：' + op)
+    }
+  }
+  // 跨用户写（api/op）：闸门 → 在 owner 账本副本上执行单账户 op → 落盘 + 记 audit。
+  const writeToShared = (res, op, payload, accountId, grant) => {
+    if (forbidSharedWrite(res, grant, payload.confirm)) return
+    try {
+      const result = persistOwnerWrite(grant, accountId, (odb) => applyAccountOp(odb, accountId, op, payload))
+      const myDb = load()
+      send(res, 200, { ok: true, op, result, ledger: myDb, summary: summarize(myDb), analysis: analyze(myDb), sharedAccount: { ownerId: grant.ownerId, accountId, grantId: grant.id } })
+    } catch (error) {
+      const code = error instanceof OpError ? error.code : 'internal'
+      send(res, code === 'not-found' ? 404 : code === 'bad-request' ? 400 : 500, { ok: false, op, error: { code, message: error.message } })
+    }
+  }
+  // 跨用户写（专用端点，如 bills/import）：同样的闸门与落盘/审计，返回响应体由调用方拼。
+  const runSharedWrite = (res, grant, accountId, confirm, fn, buildResponse) => {
+    if (forbidSharedWrite(res, grant, confirm)) return
+    try {
+      const result = persistOwnerWrite(grant, accountId, fn)
+      send(res, 200, { ok: true, ...buildResponse(result) })
+    } catch (error) {
+      const code = error instanceof OpError ? error.code : 'internal'
+      send(res, code === 'not-found' ? 404 : code === 'bad-request' ? 400 : 500, { ok: false, error: { code, message: error.message } })
+    }
+  }
+
 
   const vault = config.syncOptions?.credentials || createCredentialStore(dataDir)
   // 来源配置（sources.json）也必须随目录走，否则不同用户会共用一份来源。
@@ -454,7 +655,12 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         // refreshed 列出触发来源）；带 ?fresh=1 时才等拉取完成再返回最新口径（总上限 20s，失败不抛）。
         const readRefresh = await refresh.ensureFresh({ wait: readFreshParam(url) })
         const db = load()
-        send(res, 200, { ok: true, version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), dataSource: dataSourceStatus(), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed })
+        // 跨用户读视图：附上「授给我且生效中」的账户片段（只读裁剪），并逐条记审计。
+        const dbSummary = summarize(db)
+        const shared = buildShared(ownerId)
+        const sharedSummary = shared.map((s) => summarizeSharedItem(s, dbSummary))
+        send(res, 200, { ok: true, version: VERSION, ledger: db, summary: dbSummary, analysis: analyze(db), dataSource: dataSourceStatus(), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed, ...(shared.length ? { shared, sharedSummary } : {}) })
+        auditSharedRead(ownerId, shared, 'http', req.socket?.remoteAddress)
         return
       }
       if (path === 'api/settings/data-source') {
@@ -517,7 +723,9 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         // 读前刷新：与 api/state 同一钩子、同一 freshness 口径；默认秒回，?fresh=1 时等拉取完成。
         const readRefresh = await refresh.ensureFresh({ wait: readFreshParam(url) })
         const db = load()
-        send(res, 200, { ok: true, accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed })
+        const shared = buildShared(ownerId)
+        send(res, 200, { ok: true, accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed, ...(shared.length ? { shared } : {}) })
+        auditSharedRead(ownerId, shared, 'http', req.socket?.remoteAddress)
         return
       }
       if (path === 'api/forecast') {
@@ -555,6 +763,12 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         if (!body.accountId) { send(res, 400, { ok: false, error: { code: 'bad-request', message: '请选择入账账户' } }); return }
         if (typeof body.text !== 'string' || !body.text.trim()) { send(res, 400, { ok: false, error: { code: 'bad-request', message: '请提供账单文件文本' } }); return }
         const parsed = parseBillCsv(body.text)
+        // 跨用户写：入账账户是别人授权给我的 → 按授权写 owner 账本（只读则 403，需 confirm）。
+        const sharedGrant = resolveSharedGrant(body.accountId)
+        if (sharedGrant) {
+          runSharedWrite(res, sharedGrant, body.accountId, body.confirm, (odb) => applyOp(odb, 'bills.import', { accountId: body.accountId, rows: parsed.rows, provider: parsed.provider }), (result) => ({ ...result, summary: summarize(load()) }))
+          return
+        }
         const db = load()
         const result = applyOp(db, 'bills.import', { accountId: body.accountId, rows: parsed.rows, provider: parsed.provider })
         if (result.imported) save(db)
@@ -817,6 +1031,8 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
       if (path === 'api/accounts/sync') {
         if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
         const body = JSON.parse(await readBody(req))
+        // 别人的账户：同步要用 owner 自己的来源/凭据，B 无权触发（凭据不转移）→ 403。
+        if (resolveSharedGrant(body.accountId)) { send(res, 403, { ok: false, error: { code: 'forbidden', message: '不能同步别人授权的账户（凭据不转移）' } }); return }
         const source = sync.list().sources.find(s=>s.accountId===body.accountId)
         if (!source) throw new OpError('bad-request','该账户是手动账户，没有可同步的来源')
         const result = await sync.sync(source.id)
@@ -828,6 +1044,7 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
         const body = JSON.parse(await readBody(req))
         if (!body.accountId) throw new OpError('bad-request','缺少 accountId')
+        if (resolveSharedGrant(body.accountId)) { send(res, 403, { ok: false, error: { code: 'forbidden', message: '不能扫描别人授权账户的转账（凭据不转移）' } }); return }
         send(res, 200, { ok: true, ...(await sync.scanThsTransfers(body.accountId, { maxRequests: body.maxRequests })) }); return
       }
       if (path === 'api/history/capabilities') {
@@ -843,6 +1060,19 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
       if (path === 'api/model') {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
         send(res, 200, { ok: true, model: modelInfo(ctx) }); return
+      }
+      // 被授权人（B）切换「某条授权账户是否并入我的合并视图」（沿用 #7 includeInAggregate 语义）。
+      if (path === 'api/shared/merge' && req.method === 'POST') {
+        if (!grantsDir) { send(res, 404, { ok: false, error: { code: 'not-found', message: 'not found' } }); return }
+        const body = await readJsonBody(req)
+        try {
+          const grant = await setGrantInclude(grantsDir, body.grantId, ownerId, body.includeInAggregate)
+          if (!grant) { send(res, 404, { ok: false, error: { code: 'not-found', message: '授权不存在' } }); return }
+          send(res, 200, { ok: true, grant })
+        } catch (error) {
+          send(res, error?.code === 'forbidden' ? 403 : 400, { ok: false, error: { code: error?.code || 'bad-request', message: String(error?.message || error) } })
+        }
+        return
       }
       if (['api/import/preview', 'api/chat', 'api/chat/apply'].includes(path)) {
         if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
@@ -862,6 +1092,13 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         const op = req2.op
         if (!op) { send(res, 400, { ok: false, error: { code: 'bad-request', message: '缺少 op' } }); return }
         const payload = { ...req2 }; delete payload.op
+        // 跨用户写（可写授权）：请求里明确带了别人的 accountId，且本号并没有该账户、但持有一条
+        // 指向它的可写授权——就按授权写 owner 的账本（只读授权则 403）。自己账本上的账户一律走原路径。
+        const targetAccountId = payload.accountId || payload.account?.id || payload.holding?.accountId || payload.id
+        if (grantsDir && targetAccountId) {
+          const grant = resolveSharedGrant(targetAccountId)
+          if (grant) { writeToShared(res, op, payload, targetAccountId, grant); return }
+        }
         const db = load()
         try {
           const result = applyOp(db, op, payload)

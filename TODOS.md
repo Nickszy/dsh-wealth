@@ -32,6 +32,13 @@
 
 ## Completed
 
+- [x] **可撤销的细粒度授权 + 审计（事项 46）**：新增 `grants.mjs`（`grants.json`，独立文件锁）
+  与 `audit.mjs`（`audit.jsonl`，append-only）。A 把名下账户授权给 B（数据区间/有效期/只读可写，
+  默认只读）；B 的 state/summary/analysis 附 `shared`/`sharedSummary`（按时间窗裁剪 flow，
+  当前持仓快照标注 asOf，默认不并入合并视图，可用 `/portfolio/api/shared/merge` 切换）；撤销后
+  立即失效。跨用户写需 `readOnly=false` 且 `confirm:true`，只读授权写端点 403，凭据相关端点对
+  shared 账户 403。跨用户读写记审计，`GET /api/audit` 分页查询。MCP 仍四个只读工具。CLI 加
+  `grants`/`audit`。测试见 `grants.test.mjs`（13 项）。
 - [x] **来源过期提醒**：新增 `freshness.mjs` 统一「数据新鲜度」口径，按来源类型给合理间隔、
       周末等休市日不计，超过即提示「某账户 N 天没更新，原因是 X，下一步是 Y」；原因具体到
       授权失效/空结果/同步失败/从未同步/宿主未运行/已停用。进每日摘要与来源卡片。
