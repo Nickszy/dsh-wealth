@@ -3,7 +3,7 @@
   "version": "0.9.12",
   "description": "一个本机账本，聚合券商、基金与生活账单：自动同步同花顺/富途/长桥/IB，历史净值回补，AI 直接读改写账本 | One local-first ledger for brokers, funds and life bills, with an AI that reads and edits it.",
   "type": "module",
-  "main": "index.js",
+  "main": "electron/main.mjs",
   "icon": "./icon.svg",
   "bin": {
     "dsh-wealth": "./cli.mjs"
@@ -103,8 +103,49 @@
     "unpdf": "2.2.3",
     "ws": "8.22.1"
   },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.dsh.wealth.desktop",
+    "productName": "资产账本",
+    "directories": {
+      "output": "dist",
+      "buildResources": "electron"
+    },
+    "asar": false,
+    "files": [
+      "electron/**/*",
+      "package.json",
+      "index.js",
+      "client.js",
+      "ui-theme.js",
+      "*.mjs",
+      "brand/**/*",
+      "vendor/**/*",
+      "!**/*.test.mjs",
+      "!scripts/**/*",
+      "!docs/**/*",
+      "!preview/**/*",
+      "!site/**/*",
+      "!*.patch",
+      "!dist/**/*"
+    ],
+    "win": {
+      "icon": "electron/icon.ico",
+      "target": [
+        "portable"
+      ]
+    },
+    "portable": {
+      "artifactName": "dsh-wealth-${version}-portable.${ext}"
+    }
+  },
   "scripts": {
-    "test": "node --test analytics.test.mjs model.test.mjs lb-mcp.test.mjs futu-mcp.test.mjs mcp-http.test.mjs qieman-mcp.test.mjs tiger-mcp.test.mjs fosun-client.test.mjs fosun-onboard.test.mjs history-file.test.mjs history-statement.test.mjs history.test.mjs history-sync.test.mjs history-provider.test.mjs catalog.test.mjs store.test.mjs importer.test.mjs chat.test.mjs host.test.mjs connectors.test.mjs connector-registry.test.mjs refresh-fields.test.mjs refresh-on-read.test.mjs sync.test.mjs auth-errors.test.mjs login-routes.test.mjs account-import.test.mjs authorization.test.mjs credentials.test.mjs ths-client.test.mjs ths-login.test.mjs ths-mcp.test.mjs ths-mcp-login.test.mjs brokers-sdk.test.mjs ib-client.test.mjs futu-transport.test.mjs quotes.test.mjs forecast.test.mjs klines.test.mjs ths-data.test.mjs westock-mcp.test.mjs timeline.test.mjs performance.test.mjs bills.test.mjs bills-import.test.mjs digest.test.mjs reconcile.test.mjs freshness.test.mjs symbols.test.mjs client.test.mjs preview.test.mjs pack-graph.test.mjs service.test.mjs web-app.test.mjs ledger-lock.test.mjs ledger-concurrency.test.mjs service-cli.test.mjs plugin-proxy.test.mjs mcp-ledger.test.mjs mcp-stdio.test.mjs users.test.mjs multiuser.test.mjs",
+    "test": "node --test analytics.test.mjs model.test.mjs lb-mcp.test.mjs futu-mcp.test.mjs mcp-http.test.mjs qieman-mcp.test.mjs tiger-mcp.test.mjs fosun-client.test.mjs fosun-onboard.test.mjs history-file.test.mjs history-statement.test.mjs history.test.mjs history-sync.test.mjs history-provider.test.mjs catalog.test.mjs store.test.mjs importer.test.mjs chat.test.mjs host.test.mjs connectors.test.mjs connector-registry.test.mjs refresh-fields.test.mjs refresh-on-read.test.mjs sync.test.mjs auth-errors.test.mjs login-routes.test.mjs account-import.test.mjs authorization.test.mjs credentials.test.mjs ths-client.test.mjs ths-login.test.mjs ths-mcp.test.mjs ths-mcp-login.test.mjs brokers-sdk.test.mjs ib-client.test.mjs futu-transport.test.mjs quotes.test.mjs forecast.test.mjs klines.test.mjs ths-data.test.mjs westock-mcp.test.mjs timeline.test.mjs performance.test.mjs bills.test.mjs bills-import.test.mjs digest.test.mjs reconcile.test.mjs freshness.test.mjs symbols.test.mjs client.test.mjs preview.test.mjs pack-graph.test.mjs service.test.mjs web-app.test.mjs ledger-lock.test.mjs ledger-concurrency.test.mjs service-cli.test.mjs plugin-proxy.test.mjs mcp-ledger.test.mjs mcp-stdio.test.mjs users.test.mjs multiuser.test.mjs electron-desktop.test.mjs",
+    "desktop": "electron .",
+    "desktop:dist": "electron-builder --win",
     "release:dry": "npm pack --dry-run"
   },
   "keywords": [

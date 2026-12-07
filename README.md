@@ -180,6 +180,33 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
 
 > 令牌在数据目录 `service.token`（`%USERPROFILE%\.dsh\data\dsh-portfolio\service.token`）。stdio 桥会自动读取，无需在配置里写；HTTP 接法需要手动带上。两种都只读，不会改账本。
 
+## 桌面 App（原生窗口，不在浏览器里）
+
+不想放进浏览器（没有地址栏、没有标签页）时，用 Electron 把**同一份界面**装进一个本机原生窗口。它不重写界面：窗口直接加载服务已有的 `/app`（也就是同一份 `client.js` / `web-app`），Electron 层只负责「把服务和登录准备好、再开一个窗口」。完整设计与手动验证步骤见 [docs/DESKTOP-DESIGN.md](docs/DESKTOP-DESIGN.md)。
+
+```bash
+npm install          # 会装上 devDependency：electron、electron-builder
+npm run desktop      # 开发即开：一条命令拉起窗口
+```
+
+- **服务附着 / 自启**（`electron/lib.mjs` 的 `ensureService`）：开窗前先探 `GET /api/health`。
+  - **已在跑**（例如用户用 `mnt-wealth-serve.bat` 起的）：**直接附着**，不重复起、不抢端口；退出时**不**动它。
+  - **没在跑**：主进程用 `child_process` 起 `node cli.mjs serve`（以 Electron 二进制 + `ELECTRON_RUN_AS_NODE=1` 当作纯 Node 跑，避免依赖系统里另有一份 `node`），轮询 `/api/health` 就绪后再开窗口；退出时**只**关这个自己起的子进程（Windows 用 `taskkill /t` 连子进程树一起收）。
+  - 端口被非本服务进程占用时明确报错，不硬起第二个写入方。
+- **免令牌登录**（`electron/main.mjs` 的 `createWindow` + `lib.mjs` 的 `exchangeTokenForSession`）：主进程从数据目录读 `service.token`，`POST /app/session` 换成 httpOnly 会话 Cookie，写进这个窗口的 Electron `session`（`persist:dsh-wealth-desktop`），再 `loadURL('/app')`。于是**不弹令牌登录页**、开窗即已登录；令牌只在 POST 体里出现一次，**不进日志、不进窗口标题、不进渲染进程**。
+- **窗口**：`BrowserWindow` 1280×820（可放大到全屏、可最小化/关闭），标题固定「资产账本」，菜单精简为「文件 / 编辑 / 视图」（打包版不含开发者工具）。`contextIsolation`、`sandbox` 打开，`nodeIntegration` 关；外部链接交给系统浏览器。默认只连回环（`127.0.0.1`），非回环基址直接拒绝。
+- **安全边界**：只连 loopback；`service.token` 不写日志；会话 Cookie 为 httpOnly；预加载只暴露一个只读标记，不授予任何文件/网络权限。
+- **打包（Windows）**：`npm run desktop:dist` 用 electron-builder 出 **portable `.exe`**（配置在 `package.json` 的 `build` 段，`win.target: portable`，产物在 `dist/`；`dist/` 已在 `.gitignore`）。只出配置与说明，二进制品是否现场打出可选。Windows 启动方式见下。
+
+### Windows 启动方式
+
+- **开发即开**：仓库根目录 `npm install` 后 `npm run desktop`。
+- **打包便携版**：`npm run desktop:dist`，然后双击 `dist/dsh-wealth-<版本>-portable.exe`（免安装，双击即开）。它自带 Electron/Chromium 运行时，**不要求**机器上先有 `node`（服务子进程就用 App 自带的 Electron 二进制当 Node 跑）。
+- **已有服务在跑**：若你已用 `mnt-wealth-serve.bat` 起过 `cli.mjs serve`，App 会直接附着到它，不会重复起；关掉 App 也不会停掉你的服务。
+- **数据目录**：与 CLI/服务一致，默认 `%USERPROFILE%\.dsh\data\dsh-portfolio`；可用 `DSH_PORTFOLIO_DIR` 覆盖。
+
+![桌面临界：原生窗口里的资产账本](docs/shots/electron-desktop.png)
+
 ## 和别的工具有什么不同
 
 |  | dsh-wealth | Ghostfolio | Portfolio Performance | Wealthfolio | 随手记 / MoneyWiz |
