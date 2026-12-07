@@ -28,6 +28,12 @@ const EMPTY = () => ({
 
 function ensureDir() { mkdirSync(DATA_DIR, { recursive: true }) }
 
+// Optional write guard, installed by ledger-lock.mjs while this process holds the
+// cross-process write lock. It runs right before the rename so a lock stolen from a
+// stalled holder aborts the save loudly instead of overwriting another writer.
+let _writeGuard = null
+export function setWriteGuard(fn) { _writeGuard = typeof fn === 'function' ? fn : null }
+
 export function load() {
   ensureDir()
   if (!existsSync(DATA_FILE)) return EMPTY()
@@ -61,6 +67,7 @@ export function save(db) {
   else db.snapshots[previous] = snapshot
   const tmp = DATA_FILE + '.tmp'
   writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8')
+  if (_writeGuard) _writeGuard(db)
   try { if (existsSync(DATA_FILE)) copyFileSync(DATA_FILE, DATA_FILE + '.bak') } catch { /* ignore */ }
   renameSync(tmp, DATA_FILE)
   return db

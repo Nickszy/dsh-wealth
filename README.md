@@ -123,6 +123,58 @@
 - 同步只走你自己配置的券商官方接口；没有中转服务器，没有账号体系。
 - 其他 DSH 会话或本机脚本可以用 `node cli.mjs` 读取同一份账本（只读查询 / 显式写入）。
 
+## 作为独立服务运行
+
+账本核心可以脱离 DSH 常驻成一个本机服务；插件、CLI、MCP 都是它的客户端，读写同一份账本。
+
+```bash
+node cli.mjs serve [--port=5962]   # 常驻服务，只监听 127.0.0.1
+node cli.mjs sync                  # 同步一轮就退出（服务在跑则交给服务）
+```
+
+- **端口**：默认 `127.0.0.1:5962`，可用 `--port` 或环境变量 `DSH_WEALTH_PORT` 覆盖。
+- **令牌**：首次启动在数据目录生成 `service.token`（权限 0600）。数据端点都要 `Authorization: Bearer <token>`；令牌不会出现在日志或错误信息里。
+- **状态页**：浏览器打开 `http://127.0.0.1:5962/` 可看只读运行状态（版本、账本更新时间、来源同步状态），不含任何持仓或金额；`/api/health` 供脚本探活。
+- **只有一个写入方**：服务运行时它持有账本的跨进程写锁，是唯一写入方；CLI 的写操作和 `sync` 探测到服务就转发过去，服务不在才自己拿锁写。两个进程并发写永远不会静默丢账（要么都落盘，要么明确报错）。
+- **插件变薄壳**：服务在跑时，插件的 `/portfolio/api/*` 整段代理给服务（界面 URL 不变），插件自己的定时同步随之让位、不再写账；服务不在时才回落到进程内旧路径，且每个写请求先拿跨进程锁。端口被非本服务进程占用时明确拒绝写入，避免起第二个写入方。
+- **装成常驻**：Windows 用计划任务或 `HKCU\...\Run` 登录自启，macOS 用 `launchd`，Linux 用 `systemd --user`。命令和设计取舍见 [docs/SERVICE-DESIGN.md](docs/SERVICE-DESIGN.md)。
+
+> 已交付：核与服务、CLI 转发、插件代理。只读 MCP 入口随后单独提 PR。
+
+### 只读 MCP（给 agent 用）
+
+服务在跑时，`/mcp` 提供一个只读 MCP：工具只有 `state` / `summary` / `analysis` / `digest`，字段与 `/portfolio/api/state` 等一致，不含任何写操作，凭同一 `service.token`。两种接法二选一：
+
+**A. 直接 HTTP（推荐，无需额外进程）** —— 只支持 stdio 的客户端请用 B：
+
+```jsonc
+// Claude / Codex 等支持 HTTP MCP 的客户端
+{
+  "mcpServers": {
+    "dsh-wealth": {
+      "type": "http",
+      "url": "http://127.0.0.1:5962/mcp",
+      "headers": { "authorization": "Bearer <把 service.token 的内容填这里>" }
+    }
+  }
+}
+```
+
+**B. stdio 桥** —— 客户端只认 stdio 时，用 `dsh-wealth mcp-stdio` 桥到服务的 `/mcp`（内部自动带令牌）：
+
+```jsonc
+{
+  "mcpServers": {
+    "dsh-wealth": {
+      "command": "node",
+      "args": ["<安装目录>/cli.mjs", "mcp-stdio"]
+    }
+  }
+}
+```
+
+> 令牌在数据目录 `service.token`（`%USERPROFILE%\.dsh\data\dsh-portfolio\service.token`）。stdio 桥会自动读取，无需在配置里写；HTTP 接法需要手动带上。两种都只读，不会改账本。
+
 ## 和别的工具有什么不同
 
 |  | dsh-wealth | Ghostfolio | Portfolio Performance | Wealthfolio | 随手记 / MoneyWiz |
