@@ -5,8 +5,10 @@
 // long-lived process to keep alive or authenticate: one core, one port, one token,
 // and the later "revocable fine-grained authorization" can live at this one place.
 //
-// Tools are read-only and mirror the existing HTTP endpoints (no write ops, no extra
-// fields): state / summary / analysis / digest.
+// Tools are read-only and mirror the existing HTTP endpoints (no write ops): state /
+// summary / analysis / digest. Since refresh-on-read, each read first refreshes stale
+// sources through the same hook as the HTTP routes (router.refresh) and the responses
+// gain freshness/refreshed alongside the unchanged ledger/summary/analysis fields.
 import { readFileSync } from 'node:fs'
 import { load, summarize } from './store.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
@@ -37,19 +39,36 @@ function readBody(req, limit = 1_000_000) {
   })
 }
 
-function runTool(router, name, args = {}) {
-  if (name === 'state') { const db = load(); return { version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db) } }
-  if (name === 'summary') return { summary: summarize(load()) }
+// 读前刷新的兜底口径：路由没挂 refresh（极端情况）或刷新本身抛错时，
+// 只读路径照常返回本地账本——刷新永远不能阻断读。
+const NO_REFRESH = Object.freeze({ freshness: Object.freeze([]), refreshed: Object.freeze([]) })
+async function readRefresh(router, wait) {
+  try { return (await router?.refresh?.ensureFresh?.({ wait })) || NO_REFRESH } catch { return NO_REFRESH }
+}
+
+async function runTool(router, name, args = {}) {
+  if (name === 'state') {
+    const r = await readRefresh(router, true)
+    const db = load()
+    return { version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), freshness: r.freshness, refreshed: r.refreshed }
+  }
+  if (name === 'summary') {
+    const r = await readRefresh(router, true)
+    return { summary: summarize(load()), freshness: r.freshness, refreshed: r.refreshed }
+  }
   if (name === 'analysis') {
     const ids = Array.isArray(args.accounts) ? args.accounts.map((s) => String(s).trim()).filter(Boolean) : []
+    const r = await readRefresh(router, true)
     const db = load()
-    return { accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db) }
+    return { accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'digest') {
+    // digest 只触发后台刷新、不等待；digest 自带的 freshness 字段语义不变，这里只补 refreshed。
+    const r = await readRefresh(router, false)
     const horizon = Math.min(30, Math.max(1, Number(args.days) || 7))
     let sources = []
     try { sources = router?.sync?.list?.().sources || [] } catch { /* sources.json may be absent */ }
-    return buildDigest(load(), { horizonDays: horizon, sources })
+    return { ...buildDigest(load(), { horizonDays: horizon, sources }), refreshed: r.refreshed }
   }
   throw Object.assign(new Error('未知工具: ' + name), { code: 'unknown-tool' })
 }
@@ -67,7 +86,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
   }
   const rpcError = (res, id, code, message, headers) => json(res, 200, { jsonrpc: '2.0', id: id ?? null, error: { code, message } }, headers)
 
-  const handleRpc = (res, msg, sessionHeaders) => {
+  const handleRpc = async (res, msg, sessionHeaders) => {
     const { id, method, params } = msg || {}
     const isNotification = id === undefined || id === null
     if (method === 'initialize') {
@@ -89,7 +108,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
       const name = params && params.name
       const args = (params && params.arguments) || {}
       try {
-        const data = runTool(router, name, args)
+        const data = await runTool(router, name, args)
         return json(res, 200, {
           jsonrpc: '2.0', id,
           result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: false },
@@ -119,7 +138,9 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
     const sessionHeaders = sid ? { 'mcp-session-id': sid } : {}
     if (Array.isArray(parsed)) return rpcError(res, null, -32600, '不支持批量请求', sessionHeaders)
     if (!parsed || typeof parsed !== 'object' || parsed.jsonrpc !== '2.0') return rpcError(res, null, -32600, 'Invalid Request', sessionHeaders)
-    try { return handleRpc(res, parsed, sessionHeaders) }
+    // await：handleRpc 已是异步（读前刷新要等拉取），必须在这里接住它的异常，
+    // 否则 tools/call 的失败会变成未处理拒绝、响应悬挂。
+    try { return await handleRpc(res, parsed, sessionHeaders) }
     catch (error) { return rpcError(res, parsed.id, -32603, String(error?.message || error), sessionHeaders) }
   }
 }
