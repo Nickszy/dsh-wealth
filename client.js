@@ -2,6 +2,12 @@ window.__ModuleLoader__.load({
   id: 'dsh-wealth',
   factory(require) {
     const React = require('react')
+    // Reauthorization banner flag: reuse the backend's pure freshness helper when the host
+    // exposes CommonJS require (production), inline a safe fallback when it does not (tests).
+    const freshnessCjs = (() => {
+      try { const m = require('./freshness.mjs'); if (m && typeof m.needsReauth === 'function') return m } catch (_) { /* fall through */ }
+      return { needsReauth() { return { needs: false, days: null, reasons: [] } } }
+    })()
     // ---------- i18n ----------
     // 运行时字典：叶子字符串命中文案即翻译（英文界面覆盖核心页面），
     // 未收录的长句保持原文，避免机器翻译误导。语言切换后整棵树重渲染。
@@ -23,6 +29,8 @@ window.__ModuleLoader__.load({
       '读取失败': 'Load failed', '同花顺投资账本': 'THS Ledger', '文件导入': 'File import',
       '高级 API / MCP': 'Advanced API / MCP', '操作失败': 'Operation failed', '授权异常': 'Authorization issue',
       '待重新授权': 'Re-authorization needed', '重新授权': 'Re-authorize', '移除': 'Remove',
+      '授权过期提醒': 'Authorization expired', '券商授权已过期': 'Broker authorization expired',
+      '请先完成授权并读取账户': 'Finish authorization and load accounts first',
       '手动账户': 'Manual account', '负债合计': 'Total liabilities', '同步中…': 'Syncing…',
       '请选择账户并填写代码': 'Select an account and enter a symbol', '按行业': 'By sector',
       '按风格': 'By style', '按市场': 'By market', '按账户': 'By account', '操作': 'Action',
@@ -336,6 +344,9 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState(null)
       const [err, setErr] = React.useState('')
       const [busy, setBusy] = React.useState(false)
+      // 全局授权过期横幅：来源与授权来自 /sources，15s 轮询，与账户页共用同一份数据口径。
+      const [sources, refreshSources, authorizations] = useSources()
+      const [reauthAuth, setReauthAuth] = React.useState(null)
       // 语言切换：模块级 LANG + 订阅，切换后整棵树按新语言重渲染。
       const [, forceLang] = React.useState(0)
       React.useEffect(() => {
@@ -398,6 +409,7 @@ window.__ModuleLoader__.load({
                   h('button', { style: T.btn(t, false), onClick: reload, disabled: busy, title: '刷新账本' }, '刷新'),
                   h('button', { style: T.btn(t, chatOpen), onClick: () => setChatOpen(!chatOpen), 'aria-pressed': chatOpen }, chatOpen ? '收起助手' : '资产助手'))),
               err ? h('div', { role: 'alert', style: { ...T.card(t), borderColor: t.red, color: t.red, marginBottom: 12 } }, err) : null,
+              h(ReauthBanner, { t, items: reauthBanners(authorizations, sources), onReauth: (item) => setReauthAuth(authorizations.find((a) => a.id === item.authId) || { id: item.authId, connector: item.connector, label: item.label }) }),
               !state ? h('div', { className: 'wealth-empty', role: 'status' }, h('span', { className: 'wealth-empty-mark' }, '◈'), '正在整理资产全貌…') :
                 tab === 'overview' ? h(Overview, { t, state, call, busy, navigate: setTab, openAccount }) :
                 tab === 'analysis' ? h(Analysis, { t, state, navigate: setTab }) :
@@ -406,7 +418,8 @@ window.__ModuleLoader__.load({
                 tab === 'trades' ? h(Trades, { t, state, call, busy, openAccount }) :
                 h(Settings, { t, state, call, busy, reload }),
               h('footer', { style: { marginTop: 24, fontSize: 10, color: t.sub, lineHeight: 1.8 } }, '账本保存在本机 · 估值以已录入价格和汇率计算', h('br'), '资产助手使用 DSH 默认模型，提问时附带当前账本。')),
-            state && chatOpen ? h(Chat, { t, state, reload, busy }) : null)))
+            state && chatOpen ? h(Chat, { t, state, reload, busy }) : null),
+          reauthAuth ? h(AddAccountModal, { t, state, call, busy, reload, authorizations, reauthAuth, onClose: () => { setReauthAuth(null); refreshSources() }, onCreated: () => { setReauthAuth(null); refreshSources(); reload() } }) : null))
     }
 
     function Spark({ t, values, color, height = 46 }) {
@@ -427,6 +440,29 @@ window.__ModuleLoader__.load({
         h('path', { d: line, fill: 'none', stroke: color, strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' }))
     }
 
+    // 单条授权是否需要重新授权：优先用后端算好的字段；旧快照/测试桩缺失时按同一口径现算。
+    // 口径 = lastError（授权异常）/ credentialsConfigured=false（待重新授权）/ 绑定来源 needsReauth。
+    function authNeedsReauth(auth, sources) {
+      if (auth && typeof auth.requiresReauth === 'boolean') return { needs: auth.requiresReauth, days: auth.reauthDays ?? null }
+      return freshnessCjs.needsReauth(auth || {}, Array.isArray(sources) ? sources : [])
+    }
+    // 全局横幅数据：列出所有需要重新授权的授权（组件与测试共用同一纯函数）。
+    // connector 名优先用该授权下最新来源的 connector（券商），回退到授权自身 connector。
+    function reauthBanners(authorizations, sources) {
+      return (Array.isArray(authorizations) ? authorizations : []).flatMap((auth) => {
+        const state = authNeedsReauth(auth, sources)
+        if (!state.needs) return []
+        const bound = (Array.isArray(sources) ? sources : []).filter((s) => (s.authId || s.id) === auth.id)
+        const connector = auth.connector || bound[0]?.connector
+        return [{
+          authId: auth.id,
+          label: auth.label || null,
+          connector,
+          connectorName: CONNECTOR_LABEL[connector] || connector || '券商',
+          days: state.days == null ? null : state.days,
+        }]
+      })
+    }
     function Overview({ t, state, call, busy, navigate, openAccount }) {
       const s = state.summary, db = state.ledger, cur = s.baseCurrency
       const positiveTotal = s.accounts.reduce((sum, a) => sum + Math.max(0, a.valueBase || 0), 0)
@@ -1262,6 +1298,22 @@ window.__ModuleLoader__.load({
       React.useEffect(() => { refresh(); const timer = setInterval(() => { if (!document.hidden) refresh() }, 15000); return () => clearInterval(timer) }, [refresh])
       return [sources, refresh, authorizations]
     }
+    // 全局「授权过期」高亮横幅：任一授权 lastError / 待重新授权 / 来源 needsReauth 时置顶显示。
+    // 横幅内「重新授权」= 原地换凭据：以同 authId 进 re-auth 向导，保存走 createAuthorization(existing)
+    // → 同 id、保留 accounts 与已导入来源绑定，成功后 clearReauthForAuth 自动恢复同步；不改账本、无需重导。
+    function ReauthBanner({ t, items = [], onReauth, compact = false }) {
+      if (!items.length) return null
+      const daysText = (n) => (n == null ? '已暂停自动同步' : '数据已停放 ' + n + ' 天')
+      return h('div', { role: 'alert', 'aria-label': '授权过期提醒', style: { border: '1px solid ' + t.red + '55', background: t.red + '14', borderRadius: 16, padding: compact ? '10px 14px' : '14px 16px', marginBottom: 16, display: 'grid', gap: 10 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, color: t.red, fontWeight: 750, fontSize: 13.5 } },
+          h('span', { style: { width: 22, height: 22, borderRadius: 8, background: t.red + '22', display: 'grid', placeItems: 'center', flex: 'none', fontSize: 13 } }, '!'),
+          items.length > 1 ? '有 ' + items.length + ' 个券商授权已过期' : '券商授权已过期'),
+        items.map((item) => h('div', { key: item.authId, style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between', background: t.card, border: '1px solid ' + t.red + '30', borderRadius: 12, padding: '10px 12px' } },
+          h('div', { style: { minWidth: 0, flex: 1 } },
+            h('div', { style: { fontSize: 13, fontWeight: 700 } }, item.connectorName + ' 授权已过期，' + daysText(item.days) + '，请重新授权'),
+            h('div', { style: { fontSize: 11, color: t.sub, marginTop: 2 } }, '重新授权只更新登录凭据，已导入的账户与持仓原样保留，无需重新导入。')),
+          h('button', { style: { ...T.btn(t, true), background: t.red, borderColor: t.red, whiteSpace: 'nowrap' }, onClick: () => onReauth && onReauth(item) }, '重新授权'))))
+    }
     function useAccountSync(reload, refreshSources) {
       const [syncing, setSyncing] = React.useState(''), [note, setNote] = React.useState(null)
       const run = async account => {
@@ -1374,8 +1426,8 @@ window.__ModuleLoader__.load({
         authorizations.map(auth => {
           const accounts = auth.accounts || []
           const importedCount = accounts.filter(account => authImportedSource(auth, sources, account)).length
-          const status = auth.lastError ? '授权异常' : auth.credentialsConfigured ? '已授权' : '待重新授权'
-          const statusColor = auth.lastError ? t.red : auth.credentialsConfigured ? t.green : t.accent
+          const status = auth.lastError ? '授权异常' : (auth.credentialsConfigured === false || auth.requiresReauth) ? '待重新授权' : '已授权'
+          const statusColor = auth.lastError ? t.red : status === '待重新授权' ? t.red : t.green
           return h('div', { key: auth.id, style: { borderTop: '1px solid ' + t.border, paddingTop: 14, marginTop: 14 } },
             h('div', { style: { display: 'flex', gap: 10, alignItems: 'flex-start', flexWrap: 'wrap' } },
               h('span', { className: 'wealth-account-badge', style: { width: 34, height: 34, borderRadius: 11, fontSize: 12 } }, (CONNECTOR_LABEL[auth.connector] || '授').slice(0, 1)),
@@ -2647,11 +2699,15 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 8, flexWrap: 'wrap' } },
               h('strong', { style: { fontSize: 12 } }, '已有授权 · ' + authorizations.filter(a => a.connector === choice).length),
               h('span', { style: { fontSize: 11, color: t.sub } }, '直接用上次的登录导入，不必重新授权')),
+            authorizations.filter(a => a.connector === choice).some(a => (a.accounts || []).some(account => authImportedSource(a, sources, account)))
+              ? h('div', { role: 'note', 'aria-label': '已导入提醒', style: { border: '1px solid ' + t.terra + '55', background: t.terra + '12', color: t.terra, borderRadius: 10, padding: '8px 10px', fontSize: 11.5, lineHeight: 1.7, marginBottom: 8 } },
+                '你已导入过这个券商的账户。若只是登录过期，请到下方对应授权点「重新授权」（或总览顶部横幅）只更换凭据，不要在这里重复新增，否则已导入的账户会被判「已占用」而导不进来。')
+              : null,
             authorizations.filter(a => a.connector === choice).map(a => {
               const list = a.accounts || []
               const importedCount = list.filter(account => authImportedSource(a, sources, account)).length
               const active = auth?.id === a.id
-              const stateText = a.lastError ? '授权异常' : a.credentialsConfigured ? '已授权' : '待重新授权'
+              const stateText = a.lastError ? '授权异常' : (a.credentialsConfigured === false || a.requiresReauth) ? '待重新授权' : '已授权'
               return h('div', { key: a.id, style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', padding: '8px 10px', border: '1px solid ' + (active ? t.accent : t.border), borderRadius: 9, background: active ? t.soft : t.card, marginTop: 6 } },
                 h('div', { style: { minWidth: 0, flex: 1 } },
                   h('div', { style: { fontSize: 12 } }, a.label || CONNECTOR_LABEL[a.connector] || a.connector),

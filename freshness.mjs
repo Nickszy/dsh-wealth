@@ -107,3 +107,29 @@ export function freshnessLine(item) {
   const days = item.days === null ? '' : `${item.days} 天没更新，`
   return `${item.name} ${days}原因是${item.reasonLabel}，下一步是${item.nextStep ? item.nextStep.split('；')[0] : '检查同步状态'}`.replace(/\s+/g, ' ').trim()
 }
+
+// 授权过期触发横幅的三种信号（与 list() 的 status 口径一致）：授权记录 lastError → 授权异常；
+// credentialsConfigured=false → 待重新授权；其下来源 source.needsReauth → 需重新授权。
+// 纯函数：不联网、不写状态，供全局横幅与测试共用。
+export function reauthReasons(auth, sources = []) {
+  const bound = (Array.isArray(sources) ? sources : []).filter(s => (s.authId || s.id) === auth.id)
+  const reasons = []
+  if (auth.lastError) reasons.push('auth-error')
+  if (auth.credentialsConfigured === false) reasons.push('credentials-missing')
+  if (bound.some(s => s.needsReauth)) reasons.push('source-needs-reauth')
+  return reasons
+}
+
+/** 该授权是否需要「重新授权」：true 时附带原因与停放天数（沿用 freshness 的 lastSuccessAt 口径）。 */
+export function needsReauth(auth, sources = [], { now = Date.now() } = {}) {
+  const reasons = reauthReasons(auth, sources)
+  if (!reasons.length) return { needs: false, reasons, days: null }
+  const bound = (Array.isArray(sources) ? sources : []).filter(s => (s.authId || s.id) === auth.id)
+  // 「数据已停放 N 天」取最久没成功的那条来源，沿用 freshnessOf 的休市日口径。
+  let days = null
+  for (const source of bound) {
+    const own = freshnessOf(source, { now }).days
+    if (own != null && (days == null || own > days)) days = own
+  }
+  return { needs: true, reasons, days }
+}

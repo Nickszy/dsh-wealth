@@ -1,0 +1,251 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createSyncService } from './sync.mjs'
+import { needsReauth, reauthReasons } from './freshness.mjs'
+
+// 券商 MCP（老虎等）授权过期后的体验修复：全局「重新授权」横幅 + 原地换凭据不重导。
+// 后端为主：授权过期标记、同 authId 重新授权不改 id/绑定/账本、新登录不含已绑定子账户必须报错。
+
+const NOW = Date.parse('2026-12-07T00:00:00Z')
+
+// 真实的 futu mcp 授权：凭据里带 mcpToken，绑定的来源指向本地账户 ACC1，账本里已有 1 个账户与 1 条持仓。
+function fixture({ listAccounts, snapshot, authorizations: seedAuths = [], sources: seedSources = [] } = {}) {
+  let ledger = {
+    version: 1, baseCurrency: 'CNY', fx: { CNY: 1 },
+    accounts: [{ id: 'ACC1', name: '富途主账户', currency: 'CNY' }],
+    instruments: [{ id: 'IN1', symbol: '000001', name: '平安银行', market: 'CN', assetClass: 'stock', currency: 'CNY' }],
+    holdings: [{ id: 'H1', accountId: 'ACC1', instrumentId: 'IN1', qty: 100, avgCost: 10, currency: 'CNY', manualPrice: 11, syncSourceId: 'SRC_1' }],
+    trades: [], snapshots: [], updatedAt: null,
+  }
+  let sources = structuredClone(seedSources)
+  let authorizations = structuredClone(seedAuths)
+  const secrets = {}
+  const vault = {
+    get: (id) => structuredClone(secrets[id] || {}),
+    set: (id, _kind, value) => { secrets[id] = { ...(secrets[id] || {}), ...value } },
+    remove: (id) => { delete secrets[id] },
+    configured: (id) => Object.keys(secrets[id] || {}).length > 0,
+  }
+  const config = {
+    read: () => structuredClone(sources),
+    write: (rows) => { sources = structuredClone(rows) },
+    readAuths: () => structuredClone(authorizations),
+    writeAuths: (rows) => { authorizations = structuredClone(rows) },
+  }
+  const service = createSyncService({ get: () => null }, {
+    credentials: vault, config, now: () => NOW,
+    load: () => structuredClone(ledger), save: (db) => { ledger = structuredClone(db) },
+    listAccounts: listAccounts || (async () => ({ accounts: [{ id: 'A1', name: '富途证券 · 主账户' }], warnings: [] })),
+    fetchSnapshot: snapshot || (async () => ({
+      holdings: [{ symbol: '000001', name: '平安银行', market: 'CN', assetClass: 'stock', currency: 'CNY', qty: 200, avgCost: 10, manualPrice: 11 }],
+      complete: true, warnings: [], queriedAt: '2026-12-06T00:00:00Z', uploadedAt: null, quoteDate: null,
+    })),
+    catalogFetch: async () => { throw new Error('catalog offline') },
+  })
+  return { service, config, vault, secrets, sources: () => structuredClone(sources), authorizations: () => structuredClone(authorizations), db: () => structuredClone(ledger) }
+}
+
+// 一条过期授权（lastError）+ 其绑定来源（needsReauth）的通用种子。
+function seededExpired() {
+  const auth = {
+    id: 'AUTH_X', connector: 'futu', transport: 'mcp', label: '富途 · 主账户', config: {},
+    accounts: [{ id: 'A1', name: '富途证券 · 主账户' }], authorizedAt: '2026-11-01T00:00:00Z',
+    lastError: '富途 MCP 授权已失效，请重新授权',
+  }
+  const source = {
+    id: 'SRC_1', name: '主账户', connector: 'futu', transport: 'mcp', authId: 'AUTH_X',
+    brokerAccountId: 'A1', accountId: 'ACC1', schedule: { kind: 'daily', time: '21:00' }, enabled: true,
+    lastSuccessAt: '2026-12-01T00:00:00Z', needsReauth: true,
+  }
+  return { auth, source }
+}
+
+// ---- 6a：过期后 sources/authorizations 暴露「需重新授权」标记 ----
+
+test('6a: an expired authorization is flagged for re-authorization in sources and authorizations', () => {
+  const { auth, source } = seededExpired()
+  const f = fixture({ authorizations: [auth], sources: [source] })
+  f.vault.set('AUTH_X', 'futu', { mcpToken: 'stale' })
+  const listed = f.service.list()
+  const a = listed.authorizations[0]
+  assert.equal(a.requiresReauth, true, '授权记录带 requiresReauth 标记')
+  assert.ok(a.reauthReasons.includes('auth-error'), 'lastError 计为授权异常')
+  assert.ok(a.reauthReasons.includes('source-needs-reauth'), '绑定来源 needsReauth 也计入')
+  assert.equal(typeof a.reauthDays, 'number', '停放天数用 lastSuccessAt 算出')
+  // 来源侧：needsReauth → freshness 口径为 reauth（供来源卡/横幅复用）。
+  assert.equal(listed.sources[0].freshness.reasonCode, 'reauth')
+  assert.equal(listed.sources[0].needsReauth, true)
+})
+
+test('6a: pending re-auth (credentialsConfigured=false) and source needsReauth each trigger the flag via the pure helper', () => {
+  // 三种信号各自独立触发（与 list() 的 status 口径一致）。
+  assert.deepEqual(reauthReasons({ id: 'A', lastError: 'x' }, []), ['auth-error'])
+  assert.deepEqual(reauthReasons({ id: 'A', credentialsConfigured: false }, []), ['credentials-missing'])
+  assert.deepEqual(reauthReasons({ id: 'A', credentialsConfigured: true }, [{ authId: 'A', needsReauth: true }]), ['source-needs-reauth'])
+  // 干净授权不触发。
+  assert.equal(needsReauth({ id: 'A', credentialsConfigured: true }, [{ authId: 'A' }], { now: NOW }).needs, false)
+  // 停放天数取绑定来源里最久没成功的一条。
+  const r = needsReauth({ id: 'A', lastError: 'x' }, [
+    { authId: 'A', lastSuccessAt: '2026-12-05T00:00:00Z', schedule: { kind: 'daily', time: '21:00' } },
+    { authId: 'A', lastSuccessAt: '2026-11-25T00:00:00Z', schedule: { kind: 'daily', time: '21:00' } },
+  ], { now: NOW })
+  assert.equal(r.needs, true)
+  assert.ok(r.days >= 7, '取最久未成功的那条来源的天数')
+})
+
+// ---- 6b + 6e：同 authId 重新授权只换凭据，不重导；成功后恢复 ----
+
+test('6b/6e: re-authorizing with the same authId keeps id, keeps bound source, clears needsReauth, and reuses the ledger (no re-import)', async () => {
+  const { auth, source } = seededExpired()
+  const f = fixture({ authorizations: [auth], sources: [source] })
+  f.vault.set('AUTH_X', 'futu', { mcpToken: 'stale' })
+  // 浏览器授权把新凭据写进本授权 scoped 暂存槽；重新授权会消费它并覆盖旧 token。
+  f.vault.set('pending-futu-mcp:AUTH_X', 'futu', { mcpToken: 'fresh', refreshToken: 'refresh-1', clientId: 'client-1' })
+  const beforeAccounts = f.db().accounts.length
+  const beforeHoldings = f.db().holdings.length
+  const beforeSourceAuthId = f.sources()[0].authId
+
+  const out = await f.service.createAuthorization({ authId: 'AUTH_X', connector: 'futu', transport: 'mcp' })
+
+  // 同 id、同绑定：不新增授权、不改来源指向。
+  assert.equal(out.auth.id, 'AUTH_X', 'auth.id 不变')
+  assert.equal(f.sources().length, 1, '不新增来源')
+  assert.equal(f.sources()[0].authId, beforeSourceAuthId, '已导入来源的 authId 不变')
+  assert.equal(f.sources()[0].accountId, 'ACC1', '来源仍绑定原账户')
+  // needsReauth 被清、lastError 清空、凭据换新。
+  assert.equal(f.sources()[0].needsReauth, undefined, 'needsReauth 被清除')
+  assert.equal(f.authorizations()[0].lastError, null, 'lastError 清空')
+  assert.equal(f.vault.get('AUTH_X').mcpToken, 'fresh', '凭据换新')
+  // 账本原样：账户与持仓数量不变（没有重新导入）。
+  assert.equal(f.db().accounts.length, beforeAccounts, '账本账户数不变')
+  assert.equal(f.db().holdings.length, beforeHoldings, '账本持仓数不变')
+  // 横幅消失：不再需要重新授权。
+  assert.equal(f.service.list().authorizations[0].requiresReauth, false)
+
+  // 下次同步（手动/tick）数据恢复：来源回到 ok，needsReauth 仍为假。
+  const synced = await f.service.sync('SRC_1')
+  assert.equal(synced.source.lastStatus, 'ok')
+  assert.equal(synced.source.lastError, null)
+  assert.notEqual(synced.source.needsReauth, true)
+  assert.equal(f.service.list().sources[0].freshness.reasonCode !== 'reauth', true, '同步恢复后不再是 reauth 口径')
+})
+
+// ---- 6c：新登录不含已绑定子账户必须明确报错，不静默改绑 ----
+
+test('6c: a fresh login that lacks the bound sub-account fails loudly and does not silently rebind', async () => {
+  const { auth, source } = seededExpired()
+  // 新登录只看到 A9，不含已绑定的 A1。
+  const f = fixture({
+    authorizations: [auth], sources: [source],
+    listAccounts: async () => ({ accounts: [{ id: 'A9', name: '富途证券 · 其他账户' }], warnings: [] }),
+  })
+  f.vault.set('AUTH_X', 'futu', { mcpToken: 'stale' })
+  f.vault.set('pending-futu-mcp:AUTH_X', 'futu', { mcpToken: 'fresh', refreshToken: 'r', clientId: 'c' })
+
+  await assert.rejects(
+    f.service.createAuthorization({ authId: 'AUTH_X', connector: 'futu', transport: 'mcp' }),
+    /不包含已绑定的账户/,
+  )
+  // 失败后不静默改绑：来源仍指向原授权与账户，旧凭据未被覆盖。
+  assert.equal(f.sources()[0].authId, 'AUTH_X')
+  assert.equal(f.sources()[0].accountId, 'ACC1')
+  assert.equal(f.vault.get('AUTH_X').mcpToken, 'stale', '报错时不写入未经核验的新凭据')
+})
+
+// ---- 6d：前端横幅由可测字段驱动（组件存在 / 文案 / 回调） ----
+
+function scan(src, i, onCode) {
+  let mode = 'code', quote = ''
+  for (; i < src.length; i++) {
+    const c = src[i], next = src[i + 1]
+    if (mode === 'line') { if (c === '\n') mode = 'code'; continue }
+    if (mode === 'block') { if (c === '*' && next === '/') { mode = 'code'; i++ } continue }
+    if (mode === 'string') { if (c === '\\') { i++; continue } if (c === quote) mode = 'code'; continue }
+    if (c === '/' && next === '/') { mode = 'line'; i++; continue }
+    if (c === '/' && next === '*') { mode = 'block'; i++; continue }
+    if (c === '"' || c === "'" || c === '`') { mode = 'string'; quote = c; continue }
+    const jump = onCode(c, i)
+    if (jump != null) return jump
+  }
+  return -1
+}
+function extractFunction(src, name) {
+  const start = src.indexOf(`function ${name}(`)
+  assert.notEqual(start, -1, `missing function ${name}`)
+  const parenAt = src.indexOf('(', start)
+  let paren = 0
+  const paramsEnd = scan(src, parenAt, (c, i) => { if (c === '(') paren++; else if (c === ')') { paren--; if (paren === 0) return i } return null })
+  const bodyAt = src.indexOf('{', paramsEnd)
+  let depth = 0
+  const bodyEnd = scan(src, bodyAt, (c, i) => { if (c === '{') depth++; else if (c === '}') { depth--; if (depth === 0) return i } return null })
+  assert.notEqual(bodyEnd, -1, `unclosed function ${name}`)
+  return src.slice(start, bodyEnd + 1)
+}
+function textOf(node) {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (typeof node === 'object') return textOf(node.children)
+  return ''
+}
+function walk(node, visit) {
+  if (!node || typeof node !== 'object') return
+  if (Array.isArray(node)) { node.forEach((c) => walk(c, visit)); return }
+  visit(node)
+  walk(node.children, visit)
+}
+
+function loadBannerComponents() {
+  const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const h = (type, props, ...children) => ({ type, props: props || {}, children })
+  const T = { btn: () => ({}) }
+  const CONNECTOR_LABEL = { futu: '富途', tiger: '老虎证券', ths: '同花顺投资账本' }
+  // 传入真实 needsReauth，覆盖「字段缺失时按同一口径现算」的回退分支。
+  const freshnessCjs = { needsReauth }
+  const body = `${extractFunction(src, 'authNeedsReauth')}
+${extractFunction(src, 'reauthBanners')}
+${extractFunction(src, 'ReauthBanner')}
+return { authNeedsReauth, reauthBanners, ReauthBanner }`
+  return new Function('h', 'T', 'CONNECTOR_LABEL', 'freshnessCjs', body)(h, T, CONNECTOR_LABEL, freshnessCjs)
+}
+
+test('6d: the banner is driven by requiresReauth fields, lists every expired broker, and its button calls back', () => {
+  const { reauthBanners, ReauthBanner } = loadBannerComponents()
+  const sources = [
+    { id: 'S1', authId: 'AUTH_X', connector: 'futu' },
+    { id: 'S2', authId: 'AUTH_Y', connector: 'tiger' },
+    { id: 'S3', authId: 'AUTH_Z', connector: 'ths' },
+  ]
+  // 后端已算好 requiresReauth 字段（正常路径）；第三个是干净授权。
+  const authorizations = [
+    { id: 'AUTH_X', connector: 'futu', requiresReauth: true, reauthDays: 3 },
+    { id: 'AUTH_Y', connector: 'tiger', requiresReauth: true, reauthDays: 0 },
+    { id: 'AUTH_Z', connector: 'ths', requiresReauth: false, reauthDays: null },
+  ]
+  const items = reauthBanners(authorizations, sources)
+  assert.equal(items.length, 2, '只列出需要重新授权的两条')
+  assert.deepEqual(items.map((i) => i.connectorName), ['富途', '老虎证券'])
+  assert.equal(items[0].days, 3)
+
+  // 回退分支：字段缺失时用真实 needsReauth 现算（lastError → 需要）。
+  const fallback = reauthBanners([{ id: 'AUTH_W', connector: 'futu', lastError: 'token 过期' }], [{ id: 'S9', authId: 'AUTH_W', connector: 'futu' }])
+  assert.equal(fallback.length, 1, '后端字段缺失时仍按 lastError 现算出横幅')
+
+  // 渲染组件：文案 + 逐条 + 按钮回调携带 authId。
+  const fired = []
+  const t = { red: '#c00', card: '#fff', sub: '#888', border: '#ddd' }
+  const tree = ReauthBanner({ t, items, onReauth: (item) => fired.push(item.authId) })
+  const text = textOf(tree)
+  assert.ok(text.includes('券商授权已过期'), '整体标题文案存在')
+  assert.ok(text.includes('富途 授权已过期，数据已停放 3 天'), '每条含券商名、停放天数与提示')
+  assert.ok(text.includes('重新授权'), '横幅内含重新授权按钮')
+  const buttons = []
+  walk(tree, (node) => { if (node.type === 'button' && textOf(node).includes('重新授权')) buttons.push(node) })
+  assert.equal(buttons.length, 2, '每个过期授权一个按钮')
+  buttons[0].props.onClick()
+  assert.deepEqual(fired, ['AUTH_X'], '按钮以该授权的 authId 触发原地重新授权')
+
+  // 无过期授权时横幅不渲染。
+  assert.equal(ReauthBanner({ t, items: [], onReauth: () => {} }), null, '无过期时不显示横幅')
+})

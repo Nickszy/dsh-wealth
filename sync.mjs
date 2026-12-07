@@ -10,7 +10,7 @@ import { getConnector, timeoutMs, resolveAuthTransport, resolveSaveTransport, de
 import { listThsAccounts, scanThsTransfers } from './ths-client.mjs'
 import { fetchNativeHistory } from './history-provider.mjs'
 import { isAuthFailure } from './auth-errors.mjs'
-import { freshnessOf } from './freshness.mjs'
+import { freshnessOf, needsReauth } from './freshness.mjs'
 // 入库即关联：合并快照前先把新身份写进本地证券目录（产品表）。
 import { verifyInstrumentRef as verifyCatalogRef, applyVerificationResult as applyVerifiedResult, knownCatalogKeys, resolveCatalogForSnapshot, applyCatalogResolutions, pendingInstruments as pendingCatalogEntries } from './catalog.mjs'
 
@@ -357,13 +357,15 @@ export function createSyncService(ctx, options = {}) {
       // 数据新鲜度：统一的「多久没更新 + 原因 + 下一步」，界面与每日摘要共用同一口径。
       return {...record, freshness: freshnessOf(record, { now: now() })}
     })
-    const authorizations = authList().map(a=>({
-      ...a,
-      // IB 与 OpenD 在账本之外完成认证；其他登录需要库里保存的凭据。
-      credentialsConfigured: getConnector(a.connector)?.credentialsAlwaysConfigured?.(a.transport) ? true : vault.configured(a.id,a.connector),
-      status: a.lastError ? 'error' : a.authorizedAt ? 'authorized' : 'ready',
-      sources: sources.filter(s=>s.authId === a.id).map(s=>({ id:s.id, name:s.name, accountId:s.accountId, intervalMinutes:s.intervalMinutes, schedule:s.schedule, enabled:s.enabled, lastStatus:s.lastStatus, lastSuccessAt:s.lastSuccessAt, portfolioId:s.portfolioId, brokerAccountId:s.brokerAccountId, thsBookType:s.thsBookType })),
-    }))
+    const authorizations = authList().map(a=>{
+      // 授权状态口径：lastError → 授权异常；credentialsConfigured=false → 待重新授权；
+      // 其下来源 needsReauth → 需重新授权。任一成立都需要「重新授权」，全局横幅据此显示。
+      const credentialsConfigured = getConnector(a.connector)?.credentialsAlwaysConfigured?.(a.transport) ? true : vault.configured(a.id,a.connector)
+      const flagged = { ...a, credentialsConfigured, status: a.lastError ? 'error' : a.authorizedAt ? 'authorized' : 'ready',
+        sources: sources.filter(s=>s.authId === a.id).map(s=>({ id:s.id, name:s.name, accountId:s.accountId, intervalMinutes:s.intervalMinutes, schedule:s.schedule, enabled:s.enabled, lastStatus:s.lastStatus, lastSuccessAt:s.lastSuccessAt, portfolioId:s.portfolioId, brokerAccountId:s.brokerAccountId, thsBookType:s.thsBookType, needsReauth:s.needsReauth === true })) }
+      const reauth = needsReauth(flagged, sources, { now: now() })
+      return { ...flagged, requiresReauth: reauth.needs, reauthDays: reauth.days, reauthReasons: reauth.reasons }
+    })
     return { sources, authorizations, connectors: connectors() }
   }
   function secretsFor(source, credentials = {}) {
