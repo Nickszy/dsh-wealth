@@ -26,6 +26,7 @@ import { inferredTransfers } from './timeline.mjs'
 import { previewImport } from './importer.mjs'
 import { modelInfo, chatTurn, applyChatOps } from './chat.mjs'
 import { createSyncService } from './sync.mjs'
+import { createReadRefresher } from './refresh-on-read.mjs'
 import { searchCatalog } from './catalog.mjs'
 import { startTigerDeviceAuth, pollTigerDeviceToken } from './tiger-mcp.mjs'
 import { createTigerLogin } from './tiger-login.mjs'
@@ -126,6 +127,9 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
 
   const vault = config.syncOptions?.credentials || createCredentialStore()
   const sync = createSyncService(ctx, { ...config.syncOptions, credentials:vault, refreshQuotes: config.syncOptions?.refreshQuotes || refreshQuotes })
+  // 读前刷新（refresh-on-read）：state/summary/analysis 读账本前，对数据过期的启用来源
+  // 先用 sync 现成的单来源同步拉一次快照；digest 只触发不等待。见 refresh-on-read.mjs。
+  const refresh = createReadRefresher({ sync, ...(config.refreshOptions || {}) })
   // 复星开通流程的依赖注入点：线上用 fosun-client.mjs 的真实实现，
   // 路由级测试换成假网关跑完「绑定 → APIKeyCheck → 握手 → 入库」整条路径。
   const fosunApi = { fosunTicketCreate, checkFosunApiKey, verifyFosunCredentials, generateFosunClientKey, fosunClientKeyFromPrivate, ...config.fosunOptions }
@@ -408,8 +412,10 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
     try {
       if (path === 'api/state' || path === 'api/summary') {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+        // 读前刷新：过期的来源先拉一次快照再读（受最小间隔/限流约束；失败不抛，照常返回本地数据）。
+        const readRefresh = await refresh.ensureFresh()
         const db = load()
-        send(res, 200, { ok: true, version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), dataSource: dataSourceStatus() })
+        send(res, 200, { ok: true, version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), dataSource: dataSourceStatus(), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed })
         return
       }
       if (path === 'api/settings/data-source') {
@@ -469,8 +475,10 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
       if (path === 'api/analysis') {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
         const ids = String(url.searchParams.get('accounts') || '').split(',').map(s => s.trim()).filter(Boolean)
+        // 读前刷新：与 api/state 同一钩子、同一 freshness 口径。
+        const readRefresh = await refresh.ensureFresh()
         const db = load()
-        send(res, 200, { ok: true, accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db) })
+        send(res, 200, { ok: true, accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: readRefresh.freshness, refreshed: readRefresh.refreshed })
         return
       }
       if (path === 'api/forecast') {
@@ -481,8 +489,11 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
       }
       if (path === 'api/digest') {
         if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+        // 读前刷新：digest 只在后台触发刷新、不等待（摘要照常立即生成）；
+        // refreshed 列出本次触发到的来源 id。digest 自带的 freshness 字段语义不变。
+        const kicked = refresh.ensureFresh({ wait: false })
         const horizon = Math.min(30, Math.max(1, Number(url.searchParams.get('days')) || 7))
-        send(res, 200, { ok: true, ...buildDigest(load(), { horizonDays: horizon, sources: sync.list().sources }) })
+        send(res, 200, { ok: true, ...buildDigest(load(), { horizonDays: horizon, sources: sync.list().sources }), refreshed: (await kicked).refreshed })
         return
       }
       if (path === 'api/bills') {
@@ -872,6 +883,8 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
     handler,
     sync,
     history,
+    // 读前刷新器：MCP 入口（mcp-ledger.mjs）经 router.refresh.ensureFresh 使用同一钩子。
+    refresh,
     dispose() {
       while (disposers.length) {
         const dispose = disposers.pop()

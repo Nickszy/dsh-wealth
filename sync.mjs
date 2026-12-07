@@ -17,6 +17,11 @@ import { verifyInstrumentRef as verifyCatalogRef, applyVerificationResult as app
 const plain = x => x !== null && typeof x === 'object' && !Array.isArray(x)
 const keyOf = row => JSON.stringify([row.market, row.symbol, row.currency])
 
+// 服务端限流的判定口径。两个使用方：tick 的失败退避例外（限流不能提前重试——
+// 越快撞墙越严重，必须等满配置间隔），以及读前刷新（refresh-on-read.mjs：
+// 限流的来源不因为「有人来读」而提前拉）。
+export const RATE_LIMIT = /\b429\b|限流|rate.?limit|too many requests/i
+
 // 自动更新计划：宿主本地时间。daily = 每天 HH:MM，interval = 固定间隔分钟。
 // 旧来源记录只有 intervalMinutes，tick 在缺少 schedule 时按它回退。
 export const DEFAULT_DAILY_SCHEDULE = Object.freeze({ kind: 'daily', time: '21:00' })
@@ -1045,7 +1050,7 @@ export function createSyncService(ctx, options = {}) {
   // 固定间隔的失败退避：连续失败后到期间隔缩短为 min(minutes, 5*2^(failCount-1)) 分钟
   // （首次 5 分钟，之后逐次翻倍），永不超过配置的间隔；成功清零后回到完整间隔。
   // 例外：服务端限流（HTTP 429/限流）不能提前重试——越快撞墙越严重，必须等满配置间隔。
-  const RATE_LIMIT = /\b429\b|限流|rate.?limit|too many requests/i
+  // 判定口径 RATE_LIMIT 提升到了模块顶部（与读前刷新共用）。
   const dueMinutes = (source, minutes) => (source.failCount >= 1 && !RATE_LIMIT.test(String(source.lastError || '')))
     ? Math.min(minutes, 5 * 2 ** (source.failCount - 1)) : minutes
   // 每天定时：以「最近一次 HH:MM」为水位，错过就补同步（应用关闭时跨过 21:00，下次 tick 立即补）。

@@ -37,11 +37,14 @@ test('工具清单只有四个只读工具，没有写操作', async () => {
   }
 })
 
-test('state 工具字段与 api/state 一致、不多给', async () => {
+test('state 工具字段与 api/state 一致、不多给（读前刷新新增 freshness/refreshed）', async () => {
   const mcp = client(service.token)
   const state = await mcp.call('state')
   const keys = Object.keys(state).sort()
-  assert.deepEqual(keys, ['analysis', 'ledger', 'summary', 'version'])
+  assert.deepEqual(keys, ['analysis', 'freshness', 'ledger', 'refreshed', 'summary', 'version'])
+  // 读前刷新新增字段：无来源配置时 freshness 为空数组，refreshed 也是空数组
+  assert.deepEqual(state.freshness, [])
+  assert.deepEqual(state.refreshed, [])
   assert.ok(state.ledger.accounts.some((a) => a.name === 'MCP 测试账户'))
   // 与 HTTP api/state 的 ledger 一致
   const http = await fetch(base + '/portfolio/api/state', { headers: { authorization: 'Bearer ' + service.token } }).then((x) => x.json())
