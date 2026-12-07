@@ -83,6 +83,7 @@
     "proxy.mjs",
     "mcp-ledger.mjs",
     "mcp-stdio.mjs",
+    "mcp-keys.mjs",
     "cordis.patch.yml",
     "icon.svg",
     "brand/vendor",
@@ -90,6 +91,7 @@
     "docs/SERVICE-DESIGN.md",
     "docs/MULTI-USER-DESIGN.md",
     "docs/GRANTS-DESIGN.md",
+    "docs/EXTERNAL-MCP-DESIGN.md",
     "SYNC-DESIGN.md",
     "THS-NOTICE.txt",
     "BOARDUI-NOTICE.txt",
@@ -146,7 +148,7 @@
     }
   },
   "scripts": {
-    "test": "node --test analytics.test.mjs model.test.mjs lb-mcp.test.mjs futu-mcp.test.mjs mcp-http.test.mjs qieman-mcp.test.mjs tiger-mcp.test.mjs fosun-client.test.mjs fosun-onboard.test.mjs history-file.test.mjs history-statement.test.mjs history.test.mjs history-sync.test.mjs history-provider.test.mjs catalog.test.mjs store.test.mjs importer.test.mjs chat.test.mjs host.test.mjs connectors.test.mjs connector-registry.test.mjs refresh-fields.test.mjs refresh-on-read.test.mjs sync.test.mjs auth-errors.test.mjs login-routes.test.mjs account-import.test.mjs authorization.test.mjs credentials.test.mjs ths-client.test.mjs ths-login.test.mjs ths-mcp.test.mjs ths-mcp-login.test.mjs brokers-sdk.test.mjs ib-client.test.mjs futu-transport.test.mjs quotes.test.mjs forecast.test.mjs klines.test.mjs ths-data.test.mjs westock-mcp.test.mjs timeline.test.mjs performance.test.mjs bills.test.mjs bills-import.test.mjs digest.test.mjs reconcile.test.mjs freshness.test.mjs symbols.test.mjs client.test.mjs client-ia.test.mjs preview.test.mjs pack-graph.test.mjs service.test.mjs web-app.test.mjs ledger-lock.test.mjs ledger-concurrency.test.mjs service-cli.test.mjs plugin-proxy.test.mjs mcp-ledger.test.mjs mcp-stdio.test.mjs users.test.mjs multiuser.test.mjs reauth-ux.test.mjs tui.test.mjs electron-desktop.test.mjs",
+    "test": "node --test analytics.test.mjs model.test.mjs lb-mcp.test.mjs futu-mcp.test.mjs mcp-http.test.mjs qieman-mcp.test.mjs tiger-mcp.test.mjs fosun-client.test.mjs fosun-onboard.test.mjs history-file.test.mjs history-statement.test.mjs history.test.mjs history-sync.test.mjs history-provider.test.mjs catalog.test.mjs store.test.mjs importer.test.mjs chat.test.mjs host.test.mjs connectors.test.mjs connector-registry.test.mjs refresh-fields.test.mjs refresh-on-read.test.mjs sync.test.mjs auth-errors.test.mjs login-routes.test.mjs account-import.test.mjs authorization.test.mjs credentials.test.mjs ths-client.test.mjs ths-login.test.mjs ths-mcp.test.mjs ths-mcp-login.test.mjs brokers-sdk.test.mjs ib-client.test.mjs futu-transport.test.mjs quotes.test.mjs forecast.test.mjs klines.test.mjs ths-data.test.mjs westock-mcp.test.mjs timeline.test.mjs performance.test.mjs bills.test.mjs bills-import.test.mjs digest.test.mjs reconcile.test.mjs freshness.test.mjs symbols.test.mjs client.test.mjs client-ia.test.mjs preview.test.mjs pack-graph.test.mjs service.test.mjs web-app.test.mjs ledger-lock.test.mjs ledger-concurrency.test.mjs service-cli.test.mjs plugin-proxy.test.mjs mcp-ledger.test.mjs mcp-stdio.test.mjs mcp-keys.test.mjs users.test.mjs multiuser.test.mjs reauth-ux.test.mjs tui.test.mjs electron-desktop.test.mjs",
     "desktop": "electron .",
     "desktop:dist": "electron-builder --win",
     "release:dry": "npm pack --dry-run"

@@ -19,6 +19,22 @@
   （未改 cli.mjs / tui-*.mjs，未改后端 API 形状）。新增纯函数单测（导航归位、简版分析字段挑选、待补录触发条件）。
 
 ### Added
+- **对外 MCP 一等能力：Agent 专用接入密钥（事项 58）**：owner 可为「某个 Agent / 某个用途」签发
+  独立于 `service.token` 的 MCP 接入 key（`name` / `scopes`（默认只读四工具）/ `accountFilter`
+  （限定只暴露哪些账户，默认全部）/ `expiresAt` / `lastUsedAt` / `revokedAt`），key 只在签发时
+  显示一次（`dwhk_` 前缀随机串），落盘只有 sha256 哈希（`mcp-keys.json`，0600，独立文件锁），
+  不进日志/审计明文。`/mcp` 接受 Bearer = `service.token`（原有行为不变）**或**未撤销未过期的
+  agent key：用 key 时服务端强制按 `accountFilter` 过滤（`state`/`summary`/`analysis`/`digest`
+  都不含范围外账户，`full:true` 与点名要其它账户也一样；交集为空给空视图绝不回落全量），
+  `scopes` 范围外工具直接拒绝；**key 只能访问 `/mcp`**（四个只读工具），打 `/portfolio/api/*`
+  或管理面一律 401。工具仍且仅 state/summary/analysis/digest，不新增写工具。每次 key 调用记
+  审计（keyName/工具/账户范围/时间/本机或局域网 → `mcp-audit.jsonl`，0600；界面与
+  `GET /api/mcp-audit` 可查）。监听默认仍只绑 127.0.0.1；新增 `serve --host=0.0.0.0`（或
+  `DSH_WEALTH_HOST`）供局域网 Agent 接入——鉴权规则不变、状态页在局域网模式不含账本轮廓并
+  明示「已对局域网开放」，README 写明远程请走 SSH 隧道或反代 + TLS、不要直接暴露公网。
+  注册方式一键化：`mcp-stdio --key=<agent key>`（兼容缺省读 token）、HTTP 直连 URL+Bearer、
+  界面「设置 → 对外 MCP」区块（签发/撤销/审计 + 复制注册 JSON）、CLI `mcp-keys list/issue/revoke`
+  （issue 直接输出 mcpServers 注册 JSON）。见 `docs/EXTERNAL-MCP-DESIGN.md`。
 - **终端界面（TUI，事项 53）**：新增 `node cli.mjs tui`（或 `dsh-wealth tui`）——纯终端、键盘操作的
   客户端，不依赖浏览器。总览 / 账户 / 持仓 / 流水 / 分析五屏，顶部状态栏（本位币、最后同步时间），
   底部快捷键提示；`1`-`5` 切屏、`↑↓`/`jk` 移动、`Enter` 详情、`Esc` 返回、`r` 刷新、`q` 退出；
