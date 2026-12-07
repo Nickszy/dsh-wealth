@@ -39,6 +39,7 @@ function help() {
     dataFile: DATA_FILE,
     dataDir: DATA_DIR,
     usage: [
+      'node cli.mjs tui [--serve]                  # 交互式终端界面（纯终端、键盘操作；默认离线直读账本）',
       'node cli.mjs serve [--port=5962]            # 常驻核心服务（127.0.0.1，令牌在数据目录；界面在 /app）',
       'node cli.mjs sync                           # 同步一轮就退出（服务在则交给服务）',
       'node cli.mjs mcp-stdio                      # stdio↔服务 /mcp 桥（给只支持 stdio 的 agent）',
@@ -164,6 +165,12 @@ function failedSources(sync) {
 
 const arg = process.argv.slice(2)
 if (arg.length === 0 || arg[0] === 'help' || arg[0] === '--help' || arg[0] === '-h') { help() }
+else if (arg[0] === 'tui') {
+  // dsh-wealth tui [--serve] [--dir=DIR] —— 交互式终端界面。默认离线直读账本文件，
+  // 不依赖服务、绝不要求浏览器；--serve 时才走本地服务 API。
+  const { main: runTuiMain } = await import('./tui.mjs')
+  await runTuiMain(arg.slice(1))
+}
 else if (arg[0] === 'serve') {
   // dsh-wealth serve [--port=N] —— 常驻核心服务（127.0.0.1，令牌在数据目录）。Ctrl+C 退出。
   const portRaw = arg.find((a) => a.startsWith('--port='))

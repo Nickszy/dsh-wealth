@@ -156,9 +156,23 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
 
 > 已交付：核与服务、CLI 转发、插件代理。只读 MCP 入口随后单独提 PR。
 
+### 终端界面（TUI）
+
+真正的「终端客户端」——纯终端、键盘操作、文本表格，**不依赖浏览器**。数据默认**离线直读账本文件**（与 `cli state/summary` 同一 `store.load() + summarize()/analyze()`），服务在不在跑都能用；只有加 `--serve` 时才走本地服务 API（带 `service.token`）。
+
+```bash
+node cli.mjs tui            # 离线直读账本（默认）
+node cli.mjs tui --serve    # 走本地服务 API（服务未运行会自动退回离线并提示）
+```
+
+- **五个屏**：总览（总资产 / 持仓成本 / 浮动盈亏 / 账户数 / 近 7 天变化）、账户、持仓、流水、分析。顶部状态栏显示本位币与最后同步时间，底部给出快捷键提示。
+- **导航**：`1`-`5` 切屏，`↑↓` 或 `j`/`k` 移动，`Enter` 进详情，`Esc` 返回，`r` 刷新，`q` 退出；终端 resize 自适应宽度，表格过宽时按显示宽度截断并提示。
+- **货币格式与网页一致**：千分位、货币符号、涨跌着色（绿涨红跌）；`NO_COLOR` 或非 TTY 时整帧退化为纯文本（不含任何 ANSI 转义，便于脚本/管道/截图）。
+- **零新增依赖**：纯 ANSI 手写渲染，不引入 ink/blessed；表格对齐按 CJK 全角宽度计算。渲染（`tui-render.mjs`）与导航（`tui-nav.mjs`）都是纯函数/纯归约，单独可测。
+
 ### 只读 MCP（给 agent 用）
 
-服务在跑时，`/mcp` 提供一个只读 MCP：工具只有 `state` / `summary` / `analysis` / `digest`，字段与 `/portfolio/api/state` 等一致，不含任何写操作，凭同一 `service.token`。`state` / `summary` / `analysis` 默认秒回（后台异步拉），需要最新口径时传 `{ "fresh": true }`（或 `{ "wait": true }`）显式等待刷新完成；`digest` 始终后台刷新、不等待。两种接法二选一：
+服务在跑时，`/mcp` 提供一个只读 MCP：**工具仍是且仅是 `state` / `summary` / `analysis` / `digest` 四个**，不含任何写操作，凭同一 `service.token`。`state` / `summary` / `analysis` 默认秒回（后台异步拉），需要最新口径时传 `{ "fresh": true }`（或 `{ "wait": true }`）显式等待刷新完成；`digest` 始终后台刷新、不等待。两种接法二选一：
 
 **A. 直接 HTTP（推荐，无需额外进程）** —— 只支持 stdio 的客户端请用 B：
 
@@ -189,6 +203,57 @@ node cli.mjs sync                  # 同步一轮就退出（服务在跑则交�
 ```
 
 > 令牌在数据目录 `service.token`（`%USERPROFILE%\.dsh\data\dsh-portfolio\service.token`）。stdio 桥会自动读取，无需在配置里写；HTTP 接法需要手动带上。两种都只读，不会改账本。
+
+#### `state` 默认紧凑，明细按需取
+
+`state` 默认返回**紧凑摘要**，不再把整本账本（含全部 `historyEvents` / `trades` / `instruments`，真实账本可达数 MB）塞给 agent。实测同一本账本（12 账户 / 350 标的 / 108 持仓 / 3120 流水 / 16800 历史事件 / 260 快照）：**改前 6.14 MB → 改后 80 KB，约 78×（降幅 ~98.7%）**。HTTP 的 `/portfolio/api/state` 不受影响，仍返回完整 `ledger`（界面需要全量）。
+
+`state` 的可选参数（都是只读）：
+
+| 参数 | 类型 | 作用 |
+|---|---|---|
+| `full` | boolean，默认 `false` | `true` → 返回与旧版完全一致的完整 `{ version, ledger, summary, analysis, freshness, refreshed }`（向后兼容） |
+| `accounts` | string[] | 只返回这些账户 id 的数据（账户不存在则给空视图，不报错） |
+| `include` | `('trades'\|'history'\|'instruments')[]` | 紧凑模式下**附带**指定明细；默认三样都不带。`instruments` 还会给每条持仓附上整条标的信息 |
+| `fresh` / `wait` | boolean，默认 `false` | `true` → 读前刷新**等拉取完成**再返回（最多 20s）；默认秒回、后台异步拉。见上文「读刷新的等待方式」 |
+
+> 优先用 `state` 的参数拿明细，而不是新增工具——工具数保持 4。`summary` 里的净值 `history` 在紧凑模式下只保留趋势（日期 + 总额/成本/盈亏），逐账户明细请看专门的 `summary` 工具。
+
+#### 每个工具返回的字段骨架（给 agent 看的 schema 摘要）
+
+```
+state（默认紧凑）
+├─ version: string
+├─ summary: {
+│    baseCurrency, fx,
+│    totalValueBase, totalCostBase, totalPnlBase, holdingsWithoutCost,
+│    accounts[], assetClasses[], currencies[], sectors[], styles[],   // 每项含 valueBase/costBase/pnlBase/weight
+│    history[],            // 趋势：{ date, baseCurrency, totalValueBase, totalCostBase, totalPnlBase, excludedCount }
+│    warnings[], excludedHoldings[], excludedCount
+│  }
+├─ holdings: [              // 归一化持仓（通常几十~几百条）
+│    { accountId, accountName, instrumentId, symbol, name, market, assetClass, currency,
+│      qty, avgCost, price, priceSource,          // priceSource: manual|quote|source|avgCost
+│      value, cost, pnl,                          // 原币
+│      valueBase, pnlBase }                       // 基准币
+│  ]
+├─ accountsBrief: [ { id, name, type, currency, includeInAggregate, archived, holdings, valueBase, costBase, pnlBase } ]
+├─ metrics: {
+│    baseCurrency, totalValueBase, totalCostBase, totalPnlBase, pnlPct,
+│    holdingsWithoutCost, excludedCount,
+│    change7d, change7dPct, change7dFrom, change7dSampleN,   // 近 7 天变化（样本不足为 null）
+│    allocation: { byAssetClass[], byAccount[], byCurrency[] }  // { key, label, valueBase, weight }
+│  }
+├─ freshness[], refreshed[]                       // 读前刷新，见下文
+└─（仅当 include 指定时才有）historyEvents[] / trades[] / instruments[]
+
+state（full:true）= { version, ledger, summary, analysis, freshness, refreshed }   // 旧结构，完整账本
+summary = { summary, freshness, refreshed }                                       // summary 含完整 history（含逐账户明细）
+analysis = { accounts, analysis, freshness, refreshed }                           // accounts 为请求的过滤范围
+digest  = buildDigest(...) + { refreshed }                                        // 见下
+```
+
+`digest` 返回（`days` 1–30，默认 7）：`{ date, baseCurrency, netWorth, totalValue, snapshotChange, upcoming[], bills{out,in,net,count,uncategorized}, budgets[], quality{...,reconciliation,freshness}, reconciliation, freshness{stale,items}, lines[], text, refreshed }`。
 
 ## 桌面 App（原生窗口，不在浏览器里）
 

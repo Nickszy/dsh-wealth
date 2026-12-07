@@ -45,7 +45,7 @@ test('stdio 桥：initialize / tools/list / tools/call 都经服务 /mcp 走通'
   const names = byId.get(2).result.tools.map((t) => t.name).sort()
   assert.deepEqual(names, ['analysis', 'digest', 'state', 'summary'])
   const state = byId.get(3).result.structuredContent
-  assert.ok(state.ledger.accounts.some((a) => a.name === 'stdio 桥测试账户'))
+  assert.ok(state.accountsBrief.some((a) => a.name === 'stdio 桥测试账户'))
 })
 
 test('stdio 桥：服务在但令牌不对 → 明确报鉴权错误（不回显令牌）', async () => {
