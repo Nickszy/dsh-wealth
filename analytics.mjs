@@ -114,30 +114,86 @@ export function flowSummary(rows) {
   }
 }
 
+// 快照里的账户进出：账户在某天第一次出现（导入/新绑定）或消失（移除/归档）时，
+// 它的资产并不是投资收益，而是资本流入/流出。历史流水往往补不回开通前的入金
+// （券商只在账户开立后才有记录），所以必须由账户维度本身来识别，否则整仓资产
+// 会被当成一段暴利。
+function accountDeltas(prev, cur) {
+  const before = new Map((prev.accounts || []).map((a) => [String(a.id), a]))
+  const after = new Map((cur.accounts || []).map((a) => [String(a.id), a]))
+  const appearing = [], disappearing = []
+  for (const [id, row] of after) {
+    if (before.has(id)) continue
+    if (typeof row.valueBase === 'number' && Number.isFinite(row.valueBase)) appearing.push({ accountId: id, name: row.name ?? null, valueBase: row.valueBase })
+  }
+  for (const [id, row] of before) {
+    if (after.has(id)) continue
+    if (typeof row.valueBase === 'number' && Number.isFinite(row.valueBase)) disappearing.push({ accountId: id, name: row.name ?? null, valueBase: row.valueBase })
+  }
+  return { appearing, disappearing }
+}
+
+// 快照「有没有账户明细」与「有没有账户」是两回事：
+//  - 老快照根本没有 accounts 字段 → 无法推断账户进出，退回整段比值并标口径；
+//  - 账户被全部移除时 accounts 是空数组（store 照常写）→ 这是「组合清空」，
+//    最后一次出现/消失必须照常识别，否则会把清空算成 -100% 暴跌。
+const hasAccountDetail = (s) => Array.isArray(s?.accounts)
+
 // TWR：按两个快照之间的区间计算 (V1 - V0 - F) / (V0 + F)，
 // F 为该区间净外部现金流（按日初计入，近似 Modified Dietz），再链式相乘。
+// 账户首次出现/消失的资产按资本流处理，不计入收益。
 export function timeWeightedReturn(series, rows) {
   if (series.length < 2) return { value: null, complete: false, periods: 0, reason: '快照不足两个，无法计算时间加权收益' }
-  let factor = 1, periods = 0, unknownCashPeriods = 0
+  let factor = 1, periods = 0, unknownCashPeriods = 0, accountChanged = false, noAccountDetail = 0
+  const appearing = [], disappearing = []
   for (let i = 1; i < series.length; i++) {
     const prev = series[i - 1], cur = series[i]
     const from = String(prev.date), to = String(cur.date)
     const inRange = rows.filter((r) => r.date > from && r.date <= to && isExternalFlow(r.kind))
     const known = inRange.reduce((sum, r) => sum + (r.cashAmount == null ? 0 : r.cashAmount), 0)
     if (inRange.some((r) => r.cashAmount == null)) unknownCashPeriods++
-    const v0 = prev.totalValueBase, v1 = cur.totalValueBase, base = v0 + known
+    // 只有在两端都有账户明细（字段存在）时才敢推断账户进出；否则退回整段比值并标口径。
+    let added = 0, removed = 0
+    if (hasAccountDetail(prev) && hasAccountDetail(cur)) {
+      const delta = accountDeltas(prev, cur)
+      // 若某账户本轮进出已经在流水里记过出入金（历史回补过），再按「账户出现」
+      // 加一次就会重复计入——只补记流水漏掉的那部分，最小为 0。
+      const flowsByAccount = new Map()
+      for (const r of inRange) {
+        if (r.cashAmount == null) continue
+        const key = String(r.accountId ?? '')
+        flowsByAccount.set(key, (flowsByAccount.get(key) || 0) + r.cashAmount)
+      }
+      const residual = (rowsForAccount, valueBase) => {
+        const logged = flowsByAccount.get(String(rowsForAccount.accountId)) || 0
+        return Math.max(0, valueBase - logged)
+      }
+      added = delta.appearing.reduce((sum, a) => sum + residual(a, a.valueBase), 0)
+      removed = delta.disappearing.reduce((sum, a) => sum + Math.max(0, a.valueBase + (flowsByAccount.get(String(a.accountId)) || 0)), 0)
+      if (delta.appearing.length || delta.disappearing.length) accountChanged = true
+      appearing.push(...delta.appearing.map((a) => ({ ...a, date: to })))
+      disappearing.push(...delta.disappearing.map((a) => ({ ...a, date: to })))
+    } else noAccountDetail++
+    const v0 = prev.totalValueBase, v1 = cur.totalValueBase, base = v0 + known + added - removed
     if (!(base > 0)) continue
     // Modified Dietz with the flow counted at period start: 1 + r = V1 / (V0 + F).
     factor *= v1 / base
     periods++
   }
-  if (!periods) return { value: null, complete: false, periods: 0, reason: '没有可计算的区间（快照起点资产为零或缺少有效快照）' }
+  if (!periods) return { value: null, complete: false, periods: 0, accountDetail: noAccountDetail === 0, accountChanged, appearing, disappearing, reason: '没有可计算的区间（快照起点资产为零或缺少有效快照）' }
+  const reasons = []
+  if (unknownCashPeriods) reasons.push('部分出入金没有金额，收益为下限估算')
+  if (noAccountDetail) reasons.push(`${noAccountDetail} 个区间缺少账户明细，无法剔除账户进出，收益口径不完整`)
   return {
     value: round((factor - 1) * 100, 2),
     factor: round(factor, 6),
     periods,
-    complete: unknownCashPeriods === 0,
-    reason: unknownCashPeriods ? '部分出入金没有金额，收益为下限估算' : null,
+    complete: unknownCashPeriods === 0 && noAccountDetail === 0,
+    accountDetail: noAccountDetail === 0,
+    accountChanged,
+    appearing,
+    disappearing,
+    reason: reasons.length ? reasons.join('；') : null,
   }
 }
 
@@ -232,6 +288,12 @@ export function analyze(db, options = {}) {
   if (incompleteBatches.length) warnings.push(`${incompleteBatches.length} 个历史批次的覆盖不完整（如缺少银证转账）`)
 
   const twr = timeWeightedReturn(series, rows)
+  // 账户进出已从收益里剔除：明确告诉用户哪几笔是资本流入，免得把新账户的
+  // 整仓资产误读成一段行情——那正是「诊断是残的」的根源。
+  if (twr.accountChanged) {
+    const names = [...twr.appearing, ...twr.disappearing].map((a) => a.name || a.accountId)
+    warnings.push(`区间内有 ${names.length} 个账户加入或移除（${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}），其资产按资本进出处理，未计入收益`)
+  }
   return {
     version: 1,
     generatedAt: new Date().toISOString(),

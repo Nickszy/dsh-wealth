@@ -380,7 +380,7 @@ export async function fetchFosunSnapshot(source, secrets, signal, deps = {}) {
     warnings.push('FOSUN_CASH_UNAVAILABLE 未读到现金余额')
     coverage.cash = 'failed'
   }
-  if (!holdings.length) fail('复星 OpenAPI 没有返回任何持仓或现金；请确认账户内有资产')
+  if (!holdings.length) fail('复星 OpenAPI 没有返回任何持仓或现金。请确认当前子账户内有资产；若资产在别的账户，请在来源配置里改选后再同步')
 
   const sourceTotals = {}
   const total = findNumberFields(summary, TOTAL_FIELDS)

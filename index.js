@@ -44,16 +44,46 @@ export const inject = ['webServer']
 
 function readBody(req, limit = 5_000_000) {
   return new Promise((resolve, reject) => {
-    let size = 0
+    let size = 0, settled = false
     const chunks = []
+    const fail = (error) => { if (settled) return; settled = true; reject(error) }
     req.on('data', (c) => {
+      if (settled) return
       size += c.length
-      if (size > limit) { reject(new Error('body too large')); req.destroy(); return }
+      if (size > limit) { fail(new Error('请求体过大')); req.destroy(); return }
       chunks.push(c)
     })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
+    req.on('end', () => { if (settled) return; settled = true; resolve(Buffer.concat(chunks).toString('utf8')) })
+    req.on('error', fail)
+    // 客户端中途断开时 'end' 不会到达：不 settle 会让路由永远挂着（句柄泄漏）。
+    req.on('aborted', () => fail(new Error('请求已中断')))
+    req.on('close', () => { if (!req.complete) fail(new Error('请求已中断')) })
   })
+}
+
+/**
+ * 读并解析 JSON 请求体。空体按 {} 处理（这些端点本来就不需要字段）；
+ * 读失败或 JSON 非法一律抛 OpError('bad-json')，由路由层的 catch 统一回 400。
+ *
+ * 早先的写法 `JSON.parse(await readBody(req).catch(() => '{}') || '{}')` 把
+ * 「请求体读取失败」（超限、连接中断）静默当成空对象，于是坏请求照样把登录流程
+ * 起起来：超限的 body 会开出真实的 OAuth 窗口，用户看到的是「授权中」而不知道
+ * 自己的请求其实被截断了。这类错误必须显式失败。
+ */
+async function readJsonBody(req, limit = 5_000_000) {
+  let text
+  try { text = await readBody(req, limit) } catch (error) {
+    throw new OpError('bad-json', '请求体读取失败：' + String(error?.message || error))
+  }
+  if (!text.trim()) return {}
+  let parsed
+  try { parsed = JSON.parse(text) } catch (error) {
+    throw new OpError('bad-json', '请求体不是合法 JSON：' + String(error?.message || error))
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new OpError('bad-json', '请求体必须是 JSON 对象')
+  }
+  return parsed
 }
 
 function send(res, status, obj) {
@@ -90,6 +120,9 @@ function trusted(req, ctx) {
 export function apply(ctx, config = {}) {
   const vault = config.syncOptions?.credentials || createCredentialStore()
   const sync = createSyncService(ctx, { ...config.syncOptions, credentials:vault, refreshQuotes: config.syncOptions?.refreshQuotes || refreshQuotes })
+  // 复星开通流程的依赖注入点：线上用 fosun-client.mjs 的真实实现，
+  // 路由级测试换成假网关跑完「绑定 → APIKeyCheck → 握手 → 入库」整条路径。
+  const fosunApi = { fosunTicketCreate, checkFosunApiKey, verifyFosunCredentials, generateFosunClientKey, fosunClientKeyFromPrivate, ...config.fosunOptions }
   const history = createHistoryService({sources:()=>sync.list().sources,readSourceHistory:sync.readHistory,...config.historyOptions})
   ctx.effect(()=>()=>history.dispose(), 'dsh-wealth: historical import previews')
   const syncHistory = async (accountId, opts) => {
@@ -192,7 +225,13 @@ export function apply(ctx, config = {}) {
   // 复星 OpenAPI 扫码开通：本机生成客户端密钥对 -> TicketCreate 签发开通页；
   // H5 完成后再次 TicketCreate（同一 clientPubKey）即返回 apiKey + serverPubKey，
   // 存入 `pending-fosun` 供授权创建消费（照 ths/futu 的 pending 模式）。
+  // 开通会话槽。同一时刻只保留一个「当前」会话，但每次 start 都换发新的 sessionId，
+  // 轮询与完成请求必须带上自己那一轮的 sessionId；过期的请求一律 409 拒绝，
+  // 而不是静默改写到别人的会话上（两个标签页同时点「扫码开通」时，先发起那页的
+  // 二维码/macId/私钥三元组必须原子地一起失效，不能出现 A 的二维码配 B 的私钥）。
   let fosunOnboard = null
+  let fosunSessionSeq = 0
+  const FOSUN_SESSION_TTL_MS = 15 * 60 * 1000
   const appendTicketToUrl = (url, ticket) => {
     if (!ticket || url.includes('ticket=')) return url
     if (url.includes('#')) {
@@ -213,41 +252,65 @@ export function apply(ctx, config = {}) {
     openUrl: fosunOnboard.openUrl,
     qrDataUrl: fosunOnboard.qrDataUrl,
     expiresAt: fosunOnboard.expiresAt || null,
+    sessionId: fosunOnboard.sessionId,
   } : { status: 'idle', message: '' }
-  const pendingFosunOwner = () => fosunOnboard?.authId ? 'pending-fosun:' + fosunOnboard.authId : 'pending-fosun'
-  const pollFosunOnboard = async () => {
+  // 只接受「当前会话」的请求：旧标签页拿着上一轮的 sessionId 过来，明确告知
+  // 会话已被新的一轮取代，而不是让它的结果写进别人的槽。
+  // sessionId 必须精确等于当前会话；缺省（旧页面/读体失败）一律拒绝，
+  // 否则「没有带 id」会被当成「就是当前会话」，旧标签页照样能把凭据写进来。
+  const fosunSessionMismatch = (sessionId) => {
+    if (!fosunOnboard) return '开通会话已结束，请重新点「扫码开通」'
+    if (sessionId !== fosunOnboard.sessionId) return '该开通会话已被新的扫码会话取代，请用当前页面继续'
+    return null
+  }
+  const pollFosunOnboard = async (sessionId) => {
+    // 轮询只推进「当前」会话；旧会话（被顶掉的标签页）不许触发网关调用。
     if (!fosunOnboard || fosunOnboard.status !== 'waiting') return
+    if (sessionId && sessionId !== fosunOnboard.sessionId) return
+    if (fosunOnboard.expiresAt && Date.now() > fosunOnboard.expiresAt) {
+      fosunOnboard.status = 'error'
+      fosunOnboard.message = '开通链接已过期，请重新点「扫码开通」生成新的二维码'
+      return
+    }
     // 网关对 TicketCreate 有频率限制（频繁调用会返回 40012），轮询至少间隔 5 秒。
     if (Date.now() - (fosunOnboard.lastPollAt || 0) < 5000) return
     fosunOnboard.lastPollAt = Date.now()
+    // 这一轮轮询的归属：await 期间会话可能被新一轮 start 顶掉，回来后必须核对，
+    // 否则会把上一把私钥配新的 apiKey 写进凭据库。
+    const owner = fosunOnboard
+    const stillCurrent = () => fosunOnboard === owner && owner.status === 'waiting'
     try {
       // 注意：TicketCreate 首次调用就会返回 apiKey + serverPubKey，但手机端完成绑定前
       // 这个 Key 是未激活的——只有 APIKeyCheck 明确 valid 才能入库。
-      const ticket = await fosunTicketCreate({ gatewayUrl: fosunOnboard.gatewayUrl, clientPubKey: fosunOnboard.publicPem, macId: fosunOnboard.macId })
+      const ticket = await fosunApi.fosunTicketCreate({ gatewayUrl: owner.gatewayUrl, clientPubKey: owner.publicPem, macId: owner.macId })
+      if (!stillCurrent()) return
       if (!ticket.apiKey || !ticket.serverPubKey) {
-        fosunOnboard.message = '等待手机端完成绑定…'
+        owner.message = '等待手机端完成绑定…'
         return
       }
-      const check = await checkFosunApiKey({ gatewayUrl: fosunOnboard.gatewayUrl, apiKey: ticket.apiKey }).catch(() => ({ status: 'unknown' }))
+      const check = await fosunApi.checkFosunApiKey({ gatewayUrl: owner.gatewayUrl, apiKey: ticket.apiKey }).catch(() => ({ status: 'unknown' }))
+      if (!stillCurrent()) return
       if (check.status !== 'valid') {
-        fosunOnboard.message = '等待手机端完成绑定…（当前 API Key 未激活）'
+        owner.message = '等待手机端完成绑定…（当前 API Key 未激活）'
         return
       }
-      const secrets = { apiKey: ticket.apiKey, privateKey: fosunOnboard.privatePem, serverPublicKey: ticket.serverPubKey }
+      const secrets = { apiKey: ticket.apiKey, privateKey: owner.privatePem, serverPublicKey: ticket.serverPubKey }
       try {
-        await verifyFosunCredentials({ gatewayUrl: fosunOnboard.gatewayUrl }, secrets)
+        await fosunApi.verifyFosunCredentials({ gatewayUrl: owner.gatewayUrl }, secrets)
       } catch (error) {
+        if (!stillCurrent()) return
         // 网关登记的客户端公钥不是本次会话这把 → 必须重置开通常数后重新绑定。
-        fosunOnboard.status = 'error'
-        fosunOnboard.message = '握手校验未通过（' + String(error?.message || error).slice(0, 80) + '）：该账户原先绑定过别的客户端公钥，请到开通页点「忘记API参数 / OpenAPI参数重置」，重置后重新扫码或粘贴新的 Key 与公钥'
+        owner.status = 'error'
+        owner.message = '握手校验未通过（' + String(error?.message || error).slice(0, 80) + '）：该账户原先绑定过别的客户端公钥，请到开通页点「忘记API参数 / OpenAPI参数重置」，重置后重新扫码或粘贴新的 Key 与公钥'
         return
       }
-      vault.set(pendingFosunOwner(), 'fosun', secrets)
-      fosunOnboard.status = 'ready'
-      fosunOnboard.message = '复星开通完成，凭据已保存，可以读取账户'
+      if (!stillCurrent()) return
+      vault.set(owner.authId ? 'pending-fosun:' + owner.authId : 'pending-fosun', 'fosun', secrets)
+      owner.status = 'ready'
+      owner.message = '复星开通完成，凭据已保存，可以读取账户'
     } catch (error) {
       // Transient gateway errors (including 40012 rate limiting) must not kill the waiting flow.
-      fosunOnboard.message = '轮询开通状态失败，稍后自动重试：' + String(error?.message || error)
+      if (stillCurrent()) owner.message = '轮询开通状态失败，稍后自动重试：' + String(error?.message || error)
     }
   }
   // Tiger's remote MCP uses the OAuth 2.1 device flow: no redirect listener, the
@@ -491,8 +554,9 @@ export function apply(ctx, config = {}) {
         }
         if (path === 'api/sources/fosun/onboard/start') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
-          // 读体与 JSON 解析都兜底：坏请求回落空对象，避免异常请求把宿主进程带崩（unhandledRejection）。
-          const body = await readBody(req).then(text => JSON.parse(text)).catch(() => ({})) || {}
+          // 坏 JSON / 读失败统一回 400（readJsonBody），不再静默回落空对象：
+          // 回落会让一次失败的请求照样开出一个真实的开通会话。
+          const body = await readJsonBody(req)
           const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'fosun') : null
           // 客户端密钥对按授权隔离：已有授权重新绑定时复用它保存的私钥；
           // 新开通在「pending-fosun」里保留未完成会话的私钥（重试/扫码超时后
@@ -510,7 +574,7 @@ export function apply(ctx, config = {}) {
           }
           if (clientPrivatePem) {
             try {
-              key = fosunClientKeyFromPrivate(clientPrivatePem)
+              key = fosunApi.fosunClientKeyFromPrivate(clientPrivatePem)
             } catch (error) {
               if (target) {
                 send(res, 400, { ok: false, error: { code: 'client-key-invalid', message: '该授权保存的客户端私钥已损坏（' + String(error?.message || error) + '）。网关校验要求与绑定相同的私钥，请删除该授权后重新扫码开通' } })
@@ -520,30 +584,37 @@ export function apply(ctx, config = {}) {
             }
           }
           if (!key) {
-            clientPrivatePem = generateFosunClientKey().privatePem
+            clientPrivatePem = fosunApi.generateFosunClientKey().privatePem
             vault.set('pending-fosun', 'fosun', { privateKey: clientPrivatePem })
-            key = fosunClientKeyFromPrivate(clientPrivatePem)
+            key = fosunApi.fosunClientKeyFromPrivate(clientPrivatePem)
           }
           const macId = randomUUID().replace(/-/g, '')
           const gatewayUrl = String(body.gatewayUrl || '').trim() || undefined
-          const ticket = await fosunTicketCreate({ gatewayUrl, clientPubKey: key.publicPem, macId })
+          const ticket = await fosunApi.fosunTicketCreate({ gatewayUrl, clientPubKey: key.publicPem, macId })
           const openUrl = appendTicketToUrl(ticket.url, ticket.ticket)
           let expiresAt = null
           const expireNumber = Number(ticket.expireTime)
           if (Number.isFinite(expireNumber) && expireNumber > 0) expiresAt = expireNumber > 1e12 ? expireNumber : expireNumber * 1000
+          // 新一轮会话：sessionId 换发，旧标签页手里的 id 随即失效（见 fosunSessionMismatch）。
+          fosunSessionSeq += 1
           fosunOnboard = {
+            sessionId: fosunSessionSeq,
             status: 'waiting',
             message: '请用星财富 App 扫码，或点开链接完成开通',
             openUrl, ticket: ticket.ticket,
             qrDataUrl: qrDataUrlFor(openUrl),
             privatePem: key.privatePem, publicPem: key.publicPem, macId, gatewayUrl,
-            authId: target ? target.id : null, expiresAt,
+            authId: target ? target.id : null,
+            startedAt: Date.now(),
+            expiresAt: expiresAt ?? Date.now() + FOSUN_SESSION_TTL_MS,
           }
           send(res, 200, { ok: true, ...fosunOnboardStatus() }); return
         }
         if (path === 'api/sources/fosun/onboard/status') {
           if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
-          await pollFosunOnboard()
+          // 轮询带自己的 sessionId；被顶掉的旧页拿到的仍是当前会话状态，不会被改写。
+          const sessionId = Number(url.searchParams.get('sessionId')) || null
+          await pollFosunOnboard(sessionId)
           send(res, 200, { ok: true, ...fosunOnboardStatus() }); return
         }
         if (path === 'api/sources/fosun/onboard/complete') {
@@ -551,38 +622,52 @@ export function apply(ctx, config = {}) {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
           const body = JSON.parse(await readBody(req, 256 * 1024))
           if (!fosunOnboard || fosunOnboard.status !== 'waiting') { send(res, 400, { ok: false, error: { code: 'bad-request', message: '请先点「扫码开通」生成密钥对后再粘贴凭据' } }); return }
+          // 手动完成必须属于当前会话：被顶掉的标签页拿着旧 sessionId 的私钥
+          // 不能把凭据写进新一轮的槽。
+          const mismatch = fosunSessionMismatch(body.sessionId)
+          if (mismatch) { send(res, 409, { ok: false, error: { code: 'session-superseded', message: mismatch } }); return }
+          const owner = fosunOnboard
           const apiKey = String(body.apiKey || '').trim()
           const serverPublicKey = String(body.serverPublicKey || '').trim()
           if (!/^ak_/.test(apiKey)) { send(res, 400, { ok: false, error: { code: 'bad-request', message: 'API Key 应以 ak_ 开头（fsk_ 等平台型 Key 不适用于 OpenAPI）' } }); return }
           if (!serverPublicKey.includes('BEGIN PUBLIC KEY')) { send(res, 400, { ok: false, error: { code: 'bad-request', message: '服务端公钥应为 -----BEGIN PUBLIC KEY----- 开头的 PEM 文本' } }); return }
-          const check = await checkFosunApiKey({ gatewayUrl: fosunOnboard.gatewayUrl, apiKey })
+          const check = await fosunApi.checkFosunApiKey({ gatewayUrl: owner.gatewayUrl, apiKey })
+          if (fosunOnboard !== owner) { send(res, 409, { ok: false, error: { code: 'session-superseded', message: '该开通会话已被新的扫码会话取代，请用当前页面继续' } }); return }
           if (check.status !== 'valid') {
             send(res, 400, { ok: false, error: { code: 'bad-request', message: '这个 Key 还未激活（校验状态：' + check.status + '）——请在星财富 App 里把开通/绑定流程走完后再试' } })
             return
           }
           // 真正握手一次：网关登记的客户端公钥若不是本次会话这把，签名会被拒
           //（Handshake signature verification failed），此时必须让用户重置开通常数。
-          const secrets = { apiKey, privateKey: fosunOnboard.privatePem, serverPublicKey }
+          const secrets = { apiKey, privateKey: owner.privatePem, serverPublicKey }
           try {
-            await verifyFosunCredentials({ gatewayUrl: fosunOnboard.gatewayUrl }, secrets)
+            await fosunApi.verifyFosunCredentials({ gatewayUrl: owner.gatewayUrl }, secrets)
           } catch (error) {
+            if (fosunOnboard !== owner) { send(res, 409, { ok: false, error: { code: 'session-superseded', message: '该开通会话已被新的扫码会话取代，请用当前页面继续' } }); return }
             send(res, 400, { ok: false, error: { code: 'handshake-failed', message: '握手校验未通过：' + String(error?.message || error) + '。该账户原先绑定过别的客户端公钥，请到开通页点「忘记API参数 / OpenAPI参数重置」，重置后把页面显示的新 API Key 和服务端公钥重新粘贴。' } })
             return
           }
-          vault.set(pendingFosunOwner(), 'fosun', secrets)
-          fosunOnboard.status = 'ready'
-          fosunOnboard.message = '复星开通完成，凭据已保存，可以读取账户'
+          if (fosunOnboard !== owner) { send(res, 409, { ok: false, error: { code: 'session-superseded', message: '该开通会话已被新的扫码会话取代，请用当前页面继续' } }); return }
+          vault.set(owner.authId ? 'pending-fosun:' + owner.authId : 'pending-fosun', 'fosun', secrets)
+          owner.status = 'ready'
+          owner.message = '复星开通完成，凭据已保存，可以读取账户'
           send(res, 200, { ok: true, ...fosunOnboardStatus() })
           return
         }
         if (path === 'api/sources/fosun/onboard/cancel') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+          // 只取消自己那一轮：旧标签页的取消不能顺手清掉新一轮的二维码。
+          // 读体失败不再回落 {}（否则 sessionId 变 undefined，越过下面的会话校验）。
+          let body = {}
+          try { body = await readJsonBody(req) } catch { body = {} }
+          const mismatch = fosunSessionMismatch(body.sessionId)
+          if (mismatch) { send(res, 409, { ok: false, error: { code: 'session-superseded', message: mismatch } }); return }
           fosunOnboard = null
           send(res, 200, { ok: true, ...fosunOnboardStatus() }); return
         }
         if (path === 'api/sources/qieman/mcp/start') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
-          const body = JSON.parse(await readBody(req).catch(() => '{}') || '{}')
+          const body = await readJsonBody(req)
           const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'qieman') : null
           qiemanLoginTarget = target ? target.id : null
           await qiemanLogin().start()
@@ -594,7 +679,7 @@ export function apply(ctx, config = {}) {
         }
         if (path === 'api/sources/tiger/login/start') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
-          const body = JSON.parse(await readBody(req).catch(() => '{}') || '{}')
+          const body = await readJsonBody(req)
           const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'tiger') : null
           tigerAuthTarget = target ? target.id : null
           await tigerAuthLogin().start()
@@ -606,7 +691,7 @@ export function apply(ctx, config = {}) {
         }
         if (path === 'api/sources/tiger/oauth/start') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
-          const body = JSON.parse(await readBody(req).catch(() => '{}') || '{}')
+          const body = await readJsonBody(req)
           const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'tiger') : null
           const device = await startTigerDeviceAuth()
           tigerLogin = {
@@ -628,7 +713,7 @@ export function apply(ctx, config = {}) {
         }
         if (path === 'api/sources/futu/mcp/start') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
-          const body = JSON.parse(await readBody(req).catch(()=> '{}') || '{}')
+          const body = await readJsonBody(req)
           // Only a known Futu authorization may claim the captured token.
           const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'futu') : null
           futuLoginTarget = target ? target.id : null
@@ -645,6 +730,8 @@ export function apply(ctx, config = {}) {
         }
         if (path === 'api/sources/sync-all') {
           if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+          // sync-all 不需要请求体字段；读失败也不影响「同步全部」，仍然丢弃即可，
+          // 但不能让读错误变成未捕获异常。
           await readBody(req).catch(() => '')
           const sources = sync.list().sources.filter(s => s.enabled)
           // 与单个同步相同的 inFlight 去重；不同连接器可以并行，失败逐条返回。

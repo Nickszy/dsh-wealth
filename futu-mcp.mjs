@@ -368,7 +368,9 @@ export async function fetchFutuMcpSnapshot(source, secrets, signal, deps = {}) {
     if (!currencies.length) currencies.push('HKD')
     const { list: cashList, totals, failed } = await fetchCash(mcp, accId, currencies, warnings)
     const all = [...holdings, ...cashList]
-    if (!all.length) fail('富途 MCP 没有返回任何持仓或现金；请确认账户内有资产或已授权 trade:read 权限')
+    // 空结果 ≠ 授权失效：可能确实没持仓，也可能是选了别的交易账户。
+    // 措辞避免「授权」二字被误当成凭据问题（见 auth-errors.mjs）。
+    if (!all.length) fail('富途 MCP 没有返回任何持仓或现金。请确认当前交易账户内有资产；若资产在别的账户，请在来源配置里改选后再同步')
     const sourceTotals = {}
     // Mixed-currency accounts cannot be summed without FX; only report a single-currency total.
     if (totals.assets.length === 1) sourceTotals.netAssets = totals.assets[0].assets

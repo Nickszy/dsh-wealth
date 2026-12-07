@@ -410,7 +410,8 @@ export async function fetchLongbridgeMcpSnapshot(source, secrets, signal, deps =
     if (fundResult.skipped) degrade('fund', 'partial')
     if (cashResult.skipped) degrade('cash', 'partial')
     const holdings = [...stockResult.list, ...fundResult.list, ...cashResult.list]
-    if (!holdings.length) fail('长桥 MCP 没有返回任何持仓或现金；请确认账户内有资产或已授权对应权限')
+    // 空结果 ≠ 授权失效（同 tiger/futu）：给出可执行的下一步，措辞不含「授权」。
+    if (!holdings.length) fail('长桥 MCP 没有返回任何持仓或现金。请确认当前账户内有资产；若资产在别的账户，请在来源配置里改选后再同步')
     const { filtered } = pickChannel(holdings, source)
     const symbolQuotes = await fetchQuotes(mcp, filtered.filter(h => h.market !== 'CASH' && h.market !== 'FUND').map(h => h.symbol), warnings)
     let priced = 0

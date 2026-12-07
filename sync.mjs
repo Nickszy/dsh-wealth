@@ -9,6 +9,7 @@ import { getConnector, timeoutMs, resolveAuthTransport, resolveSaveTransport, de
 // 同花顺的登录/转账流程仍是独立流程，直接使用其适配器；其余来源一律经注册表分发。
 import { listThsAccounts, scanThsTransfers } from './ths-client.mjs'
 import { fetchNativeHistory } from './history-provider.mjs'
+import { isAuthFailure } from './auth-errors.mjs'
 // 入库即关联：合并快照前先把新身份写进本地证券目录（产品表）。
 import { verifyInstrumentRef as verifyCatalogRef, applyVerificationResult as applyVerifiedResult, knownCatalogKeys, resolveCatalogForSnapshot, applyCatalogResolutions, pendingInstruments as pendingCatalogEntries } from './catalog.mjs'
 
@@ -376,7 +377,9 @@ export function createSyncService(ctx, options = {}) {
       ...saved, ...typed,
     }
   }
-  const AUTH_ERROR = /\b401\b|授权|未授权|失效|过期|expired|unauthori[sz]ed|invalid token|re-?auth/i
+  // 认证失败判定见 auth-errors.mjs 的 isAuthFailure()：只认凭据失效的措辞。早先的
+  // /授权/ 宽匹配会把「请确认授权账户内有资产」这类空结果提示误判成授权过期，
+  // 写入 needsReauth 后 tick 永久跳过该来源（老虎 2026-11-17 停摆即由此而来）。
   // Sub-accounts of one login share a rotating refresh token; coalesce refreshes
   // so two concurrent syncs do not invalidate each other.
   const refreshing = new Map()
@@ -391,7 +394,8 @@ export function createSyncService(ctx, options = {}) {
       work = (async () => {
         const token = await auth.refresh({ refreshToken: secrets.refreshToken, clientId: secrets.clientId, signal: AbortSignal.timeout(20000) })
         if (!token || !token.accessToken) return null
-        const fields = auth.tokenFields(token)
+        // previous=secrets：续期响应偶尔不回 clientId，写回时沿用旧值。
+        const fields = auth.tokenFields(token, secrets)
         vault.set(owner, source.connector, fields)
         if (source.authId) { try { updateAuth(source.authId, { authorizedAt: iso(), lastError: null }) } catch { /* refreshed token is still usable */ } }
         return fields
@@ -405,7 +409,7 @@ export function createSyncService(ctx, options = {}) {
     const secrets = initialSecrets || secretsFor(source)
     try { return await fn(secrets) }
     catch (error) {
-      if (!AUTH_ERROR.test(String(error?.message || error))) throw error
+      if (!isAuthFailure(String(error?.message || error))) throw error
       let refreshed = null, refreshError = null
       try { refreshed = await refreshSecrets(source, secrets) } catch (refreshFailure) { refreshError = refreshFailure }
       if (!refreshed) {
@@ -998,7 +1002,7 @@ export function createSyncService(ctx, options = {}) {
       // 认证类失败（对脱敏后的消息判定）：停止自动轮询直到重新授权或一次成功；不计入退避。
       // 其余失败：failCount +1，供 tick 指数退避。空消息的通用提示含「授权」二字，只是
       // 排查建议，不能作为认证失败的判定依据。
-      const authFailed = message !== '' && AUTH_ERROR.test(message)
+      const authFailed = isAuthFailure(message)
       if (!message) message = '同步失败，请检查连接、授权及快照格式'
       if (authFailed) updateRecord(id, {lastStatus:'error',lastError:message,needsReauth:true})
       else updateRecord(id, {lastStatus:'error',lastError:message,failCount:(source.failCount || 0) + 1})
