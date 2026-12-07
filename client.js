@@ -1113,6 +1113,118 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // 对外 MCP（把数据给出去的一等能力）：owner 为「某个 Agent / 某个用途」签发独立
+    // 接入密钥（与 service.token 分离，默认只读四工具，可限账户范围与有效期，可撤销）。
+    // key 只在签发后显示一次，附「复制注册 JSON」（Claude Desktop / Cursor 的 mcpServers
+    // 格式，stdio 桥与 Streamable HTTP 两种）。每次 key 调用都有审计。无权限时整块不渲染。
+    function ExternalMcpSection({ t, state }) {
+      const [keys, setKeys] = React.useState(null)
+      const [audit, setAudit] = React.useState(null)
+      const [form, setForm] = React.useState({ name: '', accounts: [], expires: '' })
+      const [issued, setIssued] = React.useState(null)
+      const [note, setNote] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const accounts = (state?.ledger?.accounts || []).filter((a) => !a.archived)
+      const acctName = (id) => (accounts.find((a) => a.id === id) || {}).name || id
+      const loadAll = React.useCallback(async () => {
+        try {
+          const r = await fetch('/api/mcp-keys', { headers: { accept: 'application/json' } })
+          if (!r.ok) return // 401/403：非 owner，整块不显示
+          const d = await r.json().catch(() => null)
+          if (d && d.ok) setKeys(d.keys || [])
+          const a = await fetch('/api/mcp-audit?limit=20', { headers: { accept: 'application/json' } }).then((x) => x.json()).catch(() => null)
+          if (a && a.ok) setAudit(a)
+        } catch { /* 服务不在：区块整体不显示 */ }
+      }, [])
+      React.useEffect(() => { loadAll() }, [loadAll])
+      const copyText = async (text, label) => {
+        let ok = false
+        try { await navigator.clipboard.writeText(text); ok = true } catch { /* 无剪贴板权限时走兜底 */ }
+        if (!ok) {
+          try {
+            const ta = document.createElement('textarea')
+            ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0'
+            document.body.appendChild(ta); ta.select()
+            ok = document.execCommand('copy')
+            document.body.removeChild(ta)
+          } catch { ok = false }
+        }
+        setNote(ok ? { ok: true, text: '已复制' + label + '，粘贴到 Agent 的 mcpServers 配置即可。' } : { ok: false, text: '复制失败，请手动选择文本复制。' })
+      }
+      const issue = async () => {
+        if (busy) return
+        if (!form.name.trim()) { setNote({ ok: false, text: '请填写密钥用途（给哪个 Agent 用）' }); return }
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/api/mcp-keys', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: form.name.trim(), accountFilter: form.accounts.length ? form.accounts : null, expiresAt: form.expires || null }) })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '签发失败')
+          setIssued(d)
+          setForm({ name: '', accounts: [], expires: '' })
+          loadAll()
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      const revoke = async (k) => {
+        if (busy) return
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/api/mcp-keys/' + encodeURIComponent(k.id) + '/revoke', { method: 'POST', headers: { 'content-type': 'application/json' } })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '撤销失败')
+          if (issued && issued.record && issued.record.id === k.id) setIssued(null)
+          setNote({ ok: true, text: '已撤销「' + (k.name || k.id) + '」，该 key 立即失效。' })
+          loadAll()
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      const fmtTime = (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '—')
+      if (!keys) return null
+      return h('div', { style: { ...T.card(t), marginBottom: 14 } },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', marginBottom: 6 } },
+          h('strong', { style: { fontSize: 14 } }, '对外 MCP（把数据给 Agent）'),
+          h('span', { style: { fontSize: 11, color: t.sub } }, '独立接入密钥 · 只读 · 可限账户 · 可撤销')),
+        h('p', { style: { color: t.sub, fontSize: 11.5, lineHeight: 1.65, margin: '0 0 10px' } },
+          '给别的 AI / Agent 签发专用接入密钥（与 service.token 分开，泄露只影响这一把）。默认只读 state / summary / analysis / digest 四个工具，可限定只暴露哪些账户，可设有效期，随时撤销。每次调用都记审计。密钥不要进日志或截图。'),
+        keys.length ? keys.map((k) => h('div', { key: k.id, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderTop: '1px solid ' + t.border, flexWrap: 'wrap' } },
+          h('strong', { style: { fontSize: 13 } }, k.name),
+          h('span', { style: { fontSize: 11, color: k.active ? t.green : t.red, border: '1px solid ' + t.border, borderRadius: 6, padding: '1px 6px' } }, k.active ? '● 生效' : (k.revokedAt ? '○ 已撤销' : '○ 已过期')),
+          h('span', { style: { fontSize: 11, color: t.sub } }, (k.scopes ? k.scopes.join('/') : '只读四工具') + ' · ' + (k.accountFilter && k.accountFilter.length ? '限 ' + k.accountFilter.map(acctName).join('、') : '全部账户')),
+          h('span', { style: { fontSize: 11, color: t.sub } }, (k.expiresAt ? '有效期至 ' + String(k.expiresAt).slice(0, 10) : '长期') + ' · 最近使用 ' + fmtTime(k.lastUsedAt)),
+          k.active ? h('button', { style: { ...T.btn(t, false), padding: '3px 10px', minHeight: 26, marginLeft: 'auto' }, disabled: busy, onClick: () => revoke(k) }, '撤销') : null,
+        )) : h('div', { style: { fontSize: 11.5, color: t.sub } }, '还没有签发过接入密钥。'),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(140px,1fr))', gap: 8, marginTop: 12, paddingTop: 12, borderTop: '1px solid ' + t.border, alignItems: 'end' } },
+          h('div', { style: { gridColumn: '1 / -1' } }, h('label', { style: T.label(t) }, '用途 / 给哪个 Agent（必填）'), h('input', { value: form.name, onChange: (e) => setForm({ ...form, name: e.target.value }), placeholder: '如：Claude 桌面版只读', autoComplete: 'off', style: T.input(t) })),
+          h('div', { style: { gridColumn: '1 / -1' } },
+            h('label', { style: T.label(t) }, '限定账户（不选 = 全部）'),
+            accounts.length ? h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 12 } },
+              accounts.map((a) => h('label', { key: a.id, style: { display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' } },
+                h('input', { type: 'checkbox', checked: form.accounts.includes(a.id), onChange: (e) => setForm({ ...form, accounts: e.target.checked ? form.accounts.concat(a.id) : form.accounts.filter((x) => x !== a.id) }) }),
+                a.name))) : h('div', { style: { fontSize: 11.5, color: t.sub } }, '还没有账户。')),
+          h('div', null, h('label', { style: T.label(t) }, '有效期至（可选）'), h('input', { type: 'date', value: form.expires, onChange: (e) => setForm({ ...form, expires: e.target.value }), style: T.input(t) })),
+          h('button', { style: T.btn(t, true), disabled: busy || !form.name.trim(), onClick: issue }, busy ? '请稍候…' : '签发密钥')),
+        issued ? h('div', { style: { marginTop: 12, padding: 12, border: '1px solid ' + (t.green || '#2e7d32'), borderRadius: 10, background: 'rgba(46,125,50,0.06)' } },
+          h('div', { style: { fontSize: 12.5, fontWeight: 650 } }, '密钥已签发：' + (issued.record ? issued.record.name : '')),
+          h('div', { style: { margin: '8px 0', fontFamily: 'ui-monospace,Menlo,monospace', fontSize: 12, wordBreak: 'break-all', userSelect: 'all' } }, issued.key),
+          h('div', { style: { fontSize: 11, color: t.red, marginBottom: 8 } }, '⚠ 这把密钥只显示这一次，请立即保存（它不进日志，之后无法再查看）。'),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('button', { style: T.btn(t, true), onClick: () => copyText(issued.registration.stdioJson, 'stdio 注册 JSON') }, '复制注册 JSON（Claude Code / Codex 等 stdio）'),
+            h('button', { style: T.btn(t, false), onClick: () => copyText(issued.registration.httpJson, 'HTTP 注册 JSON') }, '复制注册 JSON（Streamable HTTP）')),
+          h('details', { style: { marginTop: 8 } },
+            h('summary', { style: { fontSize: 11, color: t.sub, cursor: 'pointer' } }, '预览注册 JSON'),
+            h('pre', { style: { fontSize: 11, background: 'rgba(0,0,0,0.04)', padding: 8, borderRadius: 8, overflowX: 'auto', whiteSpace: 'pre-wrap' } }, issued.registration.stdioJson + '\n\n' + issued.registration.httpJson))) : null,
+        note ? h('div', { role: note.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: note.ok ? t.green : t.red } }, note.text) : null,
+        audit && audit.total ? h('div', { style: { marginTop: 12, paddingTop: 12, borderTop: '1px solid ' + t.border } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 4 } },
+            h('strong', { style: { fontSize: 12.5 } }, '谁在用这些密钥（审计）'),
+            h('span', { style: { fontSize: 11, color: t.sub } }, '最近 ' + (audit.entries || []).length + ' 条 · 共 ' + audit.total)),
+          (audit.entries || []).map((e, i) => h('div', { key: i, style: { display: 'flex', gap: 10, padding: '4px 0', fontSize: 11, color: t.sub, flexWrap: 'wrap' } },
+            h('span', { style: { color: t.text } }, e.keyName || e.keyId),
+            h('span', null, '调 ' + e.tool),
+            h('span', null, e.accounts && e.accounts.length ? '限 ' + e.accounts.map(acctName).join('、') : '全部账户'),
+            h('span', null, e.loopback === false ? '局域网' : '本机'),
+            h('span', { style: { marginLeft: 'auto' } }, String(e.at).replace('T', ' ').slice(0, 19))))) : null,
+      )
+    }
+
     function Settings({ t, state, call, busy, reload }) {
       const db = state.ledger, cur = db.baseCurrency
       const [baseSel, setBaseSel] = React.useState(cur)
@@ -1234,6 +1346,7 @@ window.__ModuleLoader__.load({
         ),
         h(Members, { t }),
         h(SharingSection, { t, state }),
+        h(ExternalMcpSection, { t, state }),
       )
     }
 

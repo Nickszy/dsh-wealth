@@ -40,9 +40,12 @@ function help() {
     dataDir: DATA_DIR,
     usage: [
       'node cli.mjs tui [--serve]                  # 交互式终端界面（纯终端、键盘操作；默认离线直读账本）',
-      'node cli.mjs serve [--port=5962]            # 常驻核心服务（127.0.0.1，令牌在数据目录；界面在 /app）',
+      'node cli.mjs serve [--port=5962] [--host=127.0.0.1]  # 常驻核心服务（默认只绑回环；界面在 /app）',
       'node cli.mjs sync                           # 同步一轮就退出（服务在则交给服务）',
-      'node cli.mjs mcp-stdio                      # stdio↔服务 /mcp 桥（给只支持 stdio 的 agent）',
+      'node cli.mjs mcp-stdio [--key=<agent key>]  # stdio↔服务 /mcp 桥（给只支持 stdio 的 agent；--key=对外接入密钥，缺省读 service.token）',
+      'node cli.mjs mcp-keys list                  # 列出对外 MCP 接入密钥（脱敏）',
+      'node cli.mjs mcp-keys issue --name=<用途> [--accounts=ACC_A,ACC_B] [--scopes=state,summary,analysis,digest] [--expires=ISO] [--note=...]',
+      'node cli.mjs mcp-keys revoke <id|name>      # 撤销密钥（立即失效）',
       'node cli.mjs state                          # full ledger',
       'node cli.mjs summary                        # valued totals in base currency',
       'node cli.mjs accounts                       # account list with values (balance sheet view)',
@@ -172,24 +175,73 @@ else if (arg[0] === 'tui') {
   await runTuiMain(arg.slice(1))
 }
 else if (arg[0] === 'serve') {
-  // dsh-wealth serve [--port=N] —— 常驻核心服务（127.0.0.1，令牌在数据目录）。Ctrl+C 退出。
+  // dsh-wealth serve [--port=N] [--host=ADDR] —— 常驻核心服务。默认只绑 127.0.0.1；
+  // --host=0.0.0.0（或环境变量 DSH_WEALTH_HOST）才对局域网开放，鉴权规则不变。
   const portRaw = arg.find((a) => a.startsWith('--port='))
   const portArg = portRaw ? Number(portRaw.split('=')[1]) : undefined // 0 = 让系统分配（测试用）
+  const hostRaw = arg.find((a) => a.startsWith('--host='))
+  const hostArg = hostRaw ? String(hostRaw.split('=')[1] || '').trim() : (String(process.env.DSH_WEALTH_HOST || '').trim() || undefined)
   const { startService } = await import('./service.mjs')
   let handle
-  try { handle = await startService({ port: portArg }) }
+  try { handle = await startService({ port: portArg, host: hostArg }) }
   catch (error) { out({ ok: false, error: { code: error.code || 'internal', message: String(error.message || error) } }, 1); process.exit() }
   // 先挂信号处理，再打印就绪行：测试/脚本收到就绪行时立刻发 SIGINT 也能干净退出。
   let stopping = false
   const stop = async () => { if (stopping) return; stopping = true; try { await handle.close() } catch { /* ignore */ } process.exit(0) }
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
-  // 就绪行只打印端口 / pid / 数据目录；令牌绝不进 stdout。
-  out({ ok: true, service: 'dsh-wealth', port: handle.port, pid: process.pid, dataDir: DATA_DIR, message: '账本服务已启动（127.0.0.1），Ctrl+C 退出' })
+  // 就绪行只打印端口 / pid / 数据目录；令牌与接入密钥绝不进 stdout。
+  out({
+    ok: true, service: 'dsh-wealth', port: handle.port, pid: process.pid, dataDir: DATA_DIR, host: handle.host, lanOpen: handle.lanOpen,
+    message: handle.lanOpen
+      ? '账本服务已启动（对局域网开放 ' + handle.host + '：数据接口仍全部要求鉴权；不要直接暴露公网，远程请走 SSH 隧道或反代 + TLS），Ctrl+C 退出'
+      : '账本服务已启动（127.0.0.1），Ctrl+C 退出',
+  })
 } else if (arg[0] === 'mcp-stdio') {
-  // dsh-wealth mcp-stdio —— 给只支持 stdio 的 agent 用：对调用方说 stdio，内部带令牌转发到服务的 /mcp。
+  // dsh-wealth mcp-stdio [--key=<agent key>] —— 给只支持 stdio 的 agent 用：对调用方说
+  // stdio，内部带凭据转发到服务的 /mcp。--key 走对外接入密钥（受限范围 + 审计）；
+  // 缺省读 service.token（owner 全量，行为不变）。
   const { runStdioBridge } = await import('./mcp-stdio.mjs')
-  await runStdioBridge({ port: servicePort() })
+  const keyRaw = arg.find((a) => a.startsWith('--key='))
+  await runStdioBridge({ port: servicePort(), key: keyRaw ? keyRaw.split('=').slice(1).join('=') : undefined })
+} else if (arg[0] === 'mcp-keys') {
+  // 对外 MCP 接入密钥（与 service.token 分离）：list / issue / revoke。
+  // key 本体只在签发输出里出现一次，落盘的只有 sha256 哈希；不进日志。
+  const { issueMcpKey, revokeMcpKey, listMcpKeys, buildRegistration } = await import('./mcp-keys.mjs')
+  const { fileURLToPath } = await import('node:url')
+  const sub = arg[1]
+  const flagOf = (name) => { const f = arg.find((a) => a.startsWith('--' + name + '=')); return f ? f.slice(name.length + 3) : undefined }
+  const cliPath = fileURLToPath(import.meta.url)
+  const usage = '用法: node cli.mjs mcp-keys list | issue --name=<用途> [--accounts=ACC_A,ACC_B] [--scopes=state,summary,analysis,digest] [--expires=ISO] [--note=...] | revoke <id|name>'
+  if (sub === 'list') {
+    out({ ok: true, keys: listMcpKeys(DATA_DIR) })
+  } else if (sub === 'issue') {
+    const name = flagOf('name')
+    if (!name) { out({ ok: false, error: { code: 'bad-request', message: usage } }, 2); process.exit() }
+    const accounts = flagOf('accounts')
+    const scopes = flagOf('scopes')
+    try {
+      const { record, key } = await issueMcpKey(DATA_DIR, {
+        name,
+        accountFilter: accounts ? accounts.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+        scopes: scopes ? scopes.split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+        expiresAt: flagOf('expires'),
+        note: flagOf('note'),
+      })
+      const registration = buildRegistration({ key, cliPath, baseUrl: 'http://127.0.0.1:' + servicePort() + '/mcp' })
+      out({ ok: true, key, record: { ...record, keyHash: undefined }, registration, note: '密钥只在本次输出显示一次，请立即保存；泄露只影响这一把 key，可随时 mcp-keys revoke。' })
+    } catch (error) { out({ ok: false, error: { code: error?.code || 'bad-request', message: String(error?.message || error) } }, 1) }
+  } else if (sub === 'revoke') {
+    const id = arg.slice(2).find((a) => !a.startsWith('--'))
+    if (!id) { out({ ok: false, error: { code: 'bad-request', message: usage } }, 2); process.exit() }
+    try {
+      const record = await revokeMcpKey(DATA_DIR, id)
+      if (!record) { out({ ok: false, error: { code: 'not-found', message: '密钥不存在: ' + id } }, 1); process.exit() }
+      out({ ok: true, record: { ...record, keyHash: undefined } })
+    } catch (error) { out({ ok: false, error: { code: error?.code || 'bad-request', message: String(error?.message || error) } }, 1) }
+  } else {
+    out({ ok: false, error: { code: 'bad-request', message: usage } }, 2)
+  }
 }
 else if (arg[0] === 'sync') {
   // dsh-wealth sync —— 同步一轮就退出。服务在跑就由服务同步，否则本进程拿锁直接同步。

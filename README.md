@@ -204,6 +204,35 @@ node cli.mjs tui --serve    # 走本地服务 API（服务未运行会自动退�
 
 > 令牌在数据目录 `service.token`（`%USERPROFILE%\.dsh\data\dsh-portfolio\service.token`）。stdio 桥会自动读取，无需在配置里写；HTTP 接法需要手动带上。两种都只读，不会改账本。
 
+#### 对外把数据给出去：Agent 专用接入密钥（API Key）
+
+`service.token` 是主令牌——一给就是整本账本 + 全部权限，而且没法单独撤销。要「把数据给出去」，用 **Agent 专用接入密钥**（与 `service.token` 分离，泄露只影响这一把）：
+
+- **签发**：界面「设置 → 对外 MCP（把数据给 Agent）」区块，或 CLI
+  `node cli.mjs mcp-keys issue --name="给 Claude 的只读 key" [--accounts=ACC_A,ACC_B] [--expires=2030-01-01T00:00:00Z] [--scopes=state,summary,analysis,digest]`。
+  字段：`name`（用途）、`scopes`（默认只读四工具）、`accountFilter`（限定只暴露哪些账户，默认全部）、`expiresAt`（可空）、`lastUsedAt`、`revokedAt`。
+- **key 只在签发时显示一次**（`dwhk_` 开头一串随机），落盘只有 sha256 哈希（`mcp-keys.json`，0600），不进日志/审计明文。
+- **撤销 / 过期立即失效**：`node cli.mjs mcp-keys revoke <id|name>`；列表 `mcp-keys list`。
+- **服务端强制 accountFilter**：限甲的 key，`state` / `summary` / `analysis` / `digest` 都不含乙——即使 agent 在参数里点名要乙、即使 `full:true`。scopes 范围外的工具直接拒绝。
+- **审计**：每次 key 调用记一条（keyName、工具、账户范围、时间、本机/局域网）到 `mcp-audit.jsonl`；界面同区块可查「哪个 Agent 在什么时候拉了什么」，CLI 用 `node cli.mjs` 调 `GET /api/mcp-audit`（owner 身份）。
+
+key 只能访问 `/mcp` 这一条路由（四个只读工具）——拿 key 打 `/portfolio/api/*` 或管理面一律 401。
+
+**给 Agent 的注册 JSON**（签发后有「复制注册 JSON」按钮；CLI `mcp-keys issue` 也直接输出）：
+
+```jsonc
+// Claude Desktop / Cursor 等 mcpServers 格式 —— stdio（Claude Code / Codex 等）
+{ "mcpServers": { "dsh-wealth": { "command": "node", "args": ["<安装目录>/cli.mjs", "mcp-stdio", "--key=dwhk_<KEY>"] } } }
+// Streamable HTTP（支持远程 MCP 的客户端）
+{ "mcpServers": { "dsh-wealth": { "url": "http://127.0.0.1:5962/mcp", "headers": { "authorization": "Bearer dwhk_<KEY>" } } } }
+```
+
+**监听范围（默认只绑 127.0.0.1，不变）**：
+
+- **本机 Agent**：什么都不用改——按上面的注册 JSON 接 `127.0.0.1:5962/mcp` 或 stdio 桥即可。
+- **局域网其它机器上的 Agent**：显式 `node cli.mjs serve --host=0.0.0.0`（或环境变量 `DSH_WEALTH_HOST`）才会对局域网开放。鉴权规则一条不变：所有数据路由仍要求令牌/会话，`/mcp` 要求 token 或接入 key；状态页在局域网模式下**不显示任何账本信息**，并明示「已对局域网开放」。
+- **不要把本机服务直接暴露到公网。** 远程访问请走 SSH 隧道（`ssh -L 5962:127.0.0.1:5962 <主机>` 后照本机方式接）或反向代理 + TLS + 自己的鉴权层。本服务没有为公网暴露设计防爆破/限流。
+
 #### `state` 默认紧凑，明细按需取
 
 `state` 默认返回**紧凑摘要**，不再把整本账本（含全部 `historyEvents` / `trades` / `instruments`，真实账本可达数 MB）塞给 agent。实测同一本账本（12 账户 / 350 标的 / 108 持仓 / 3120 流水 / 16800 历史事件 / 260 快照）：**改前 6.14 MB → 改后 80 KB，约 78×（降幅 ~98.7%）**。HTTP 的 `/portfolio/api/state` 不受影响，仍返回完整 `ledger`（界面需要全量）。

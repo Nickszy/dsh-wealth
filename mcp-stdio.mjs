@@ -1,14 +1,17 @@
 // stdio↔HTTP bridge for agents that only speak MCP over stdio.
 //
 // The single source of truth is the HTTP MCP at the service's /mcp (same bearer
-// token). This bridge speaks the stdio transport (newline-delimited JSON-RPC) to
+// auth). This bridge speaks the stdio transport (newline-delimited JSON-RPC) to
 // the calling agent and forwards each message to /mcp, so both transports hit the
 // exact same read-only tool set and the same auth — no second tool implementation.
+//
+// 凭据两条路：--key=<agent key>（对外 MCP 专用接入密钥，受限范围 + 审计）；
+// 不给 key 时沿用数据目录里的 service.token（owner 全量，行为与从前一致）。
 import { createInterface } from 'node:readline'
 import { readServiceToken, serviceBaseUrl } from './core-client.mjs'
 
-export async function runStdioBridge({ port, input = process.stdin, output = process.stdout } = {}) {
-  const token = readServiceToken()
+export async function runStdioBridge({ port, key, input = process.stdin, output = process.stdout } = {}) {
+  const token = String(key || '').trim() || readServiceToken()
   let sessionId = null
   const write = (obj) => output.write(JSON.stringify(obj) + '\n')
   const rl = createInterface({ input, crlfDelay: Infinity })

@@ -17,11 +17,18 @@
 // real ledger (multi-MB). Full detail is opt-in via full:true (byte-for-byte the old
 // shape) or include:['trades'|'history'|'instruments']; accounts:[ids] narrows the scope.
 // The HTTP /portfolio/api/state keeps returning the full ledger unchanged (the UI needs it).
+//
+// 对外接入（agent key）：handler 的第三个参数是可选的 auth 上下文——service.token 走 owner
+// 全量路径（auth 为 null，行为与从前逐字节一致）；agent key 走受限路径：scopes 决定
+// tools/list 透出哪些工具、tools/call 拒绝范围外的工具；accountFilter 由服务端强制
+// （请求里的 accounts 与 key 的过滤取交集，full:true 也只在过滤后的账本里展开），
+// 并把每次 tools/call 写进 mcp-audit（keyName / 工具 / 账户范围 / 回环或局域网）。
 import { readFileSync } from 'node:fs'
 import { load, summarize } from './store.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
 import { buildDigest } from './digest.mjs'
 import { valuationPrice } from './quotes.mjs'
+import { MCP_TOOLS } from './mcp-keys.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -206,26 +213,56 @@ function freshArg(args = {}) {
   return raw === true || String(raw).trim().toLowerCase() === 'true' || raw === 1 || String(raw).trim() === '1'
 }
 
-async function runTool(router, name, args = {}) {
+// —— agent key 的服务端强制过滤（导出仅为单测边界）——
+
+// scopes → tools/list 应透出的工具。null/缺省 = 全部四个只读工具。
+export function toolsForScopes(scopes) {
+  if (!Array.isArray(scopes) || !scopes.length) return TOOLS
+  const allowed = new Set(scopes)
+  return TOOLS.filter((t) => allowed.has(t.name))
+}
+
+// 请求里的 accounts 与 key 的 accountFilter 取交集（服务端强制：key 限 A 就绝不含 B）。
+// 未指定 accounts 时看到的是整个过滤范围（限 A → 就是 A）；restricted=true 时即使交集
+// 为空也不得回落全量（返回空视图，而不是整本账本）。
+export function resolveMcpAccounts(args, auth) {
+  const requested = Array.isArray(args?.accounts) ? args.accounts.map((s) => String(s).trim()).filter(Boolean) : []
+  const filter = auth && Array.isArray(auth.accountIds) ? auth.accountIds.map(String).filter(Boolean) : null
+  if (!filter || !filter.length) return { ids: requested, restricted: false }
+  if (!requested.length) return { ids: filter.slice(), restricted: true }
+  const allowed = new Set(filter)
+  return { ids: requested.filter((id) => allowed.has(id)), restricted: true }
+}
+
+// 账本按解析出的账户范围收窄。scopeLedger 对空集合会原样返回整本——受限 key 必须
+// 显式造一个空账本，绝不允许「过滤后为空 → 看到全部」的回落。
+function scopedDb(db, { ids, restricted }) {
+  if (!restricted) return ids.length ? scopeLedger(db, ids) : db
+  if (!ids.length) {
+    return { ...db, accounts: [], holdings: [], trades: [], historyEvents: [], historyBatches: [], snapshots: [] }
+  }
+  return scopeLedger(db, ids)
+}
+
+async function runTool(router, name, args = {}, auth = null) {
+  const scope = resolveMcpAccounts(args, auth)
   if (name === 'state') {
     const r = await readRefresh(router, freshArg(args))
-    const accounts = Array.isArray(args.accounts) ? args.accounts.map((s) => String(s).trim()).filter(Boolean) : []
     const include = Array.isArray(args.include) ? args.include.map((s) => String(s).trim().toLowerCase()).filter((s) => ['trades', 'history', 'instruments'].includes(s)) : []
-    const db = accounts.length ? scopeLedger(load(), accounts) : load()
-    // full:true → 与旧版完全一致的完整账本（向后兼容）。
+    const db = scopedDb(load(), scope)
+    // full:true → 与旧版完全一致的完整账本（向后兼容）；受限 key 只能在过滤后的账本里展开。
     if (args.full === true) return { version: VERSION, ledger: db, summary: summarize(db), analysis: analyze(db), freshness: r.freshness, refreshed: r.refreshed }
     // 默认紧凑：summary/holdings/accountsBrief/metrics（+ 可选明细），绝不含整本账本。
-    return { ...buildCompactState(db, { accounts, include }), freshness: r.freshness, refreshed: r.refreshed }
+    return { ...buildCompactState(db, { accounts: scope.ids, include }), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'summary') {
     const r = await readRefresh(router, freshArg(args))
-    return { summary: summarize(load()), freshness: r.freshness, refreshed: r.refreshed }
+    return { summary: summarize(scopedDb(load(), scope)), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'analysis') {
-    const ids = Array.isArray(args.accounts) ? args.accounts.map((s) => String(s).trim()).filter(Boolean) : []
     const r = await readRefresh(router, freshArg(args))
-    const db = load()
-    return { accounts: ids, analysis: analyze(ids.length ? scopeLedger(db, ids) : db), freshness: r.freshness, refreshed: r.refreshed }
+    const db = scopedDb(load(), scope)
+    return { accounts: scope.ids, analysis: analyze(db), freshness: r.freshness, refreshed: r.refreshed }
   }
   if (name === 'digest') {
     // digest 只触发后台刷新、不等待；digest 自带的 freshness 字段语义不变，这里只补 refreshed。
@@ -233,13 +270,16 @@ async function runTool(router, name, args = {}) {
     const horizon = Math.min(30, Math.max(1, Number(args.days) || 7))
     let sources = []
     try { sources = router?.sync?.list?.().sources || [] } catch { /* sources.json may be absent */ }
-    return { ...buildDigest(load(), { horizonDays: horizon, sources }), refreshed: r.refreshed }
+    return { ...buildDigest(scopedDb(load(), scope), { horizonDays: horizon, sources }), refreshed: r.refreshed }
   }
   throw Object.assign(new Error('未知工具: ' + name), { code: 'unknown-tool' })
 }
 
 // Minimal Streamable-HTTP MCP server (JSON responses; no server-initiated SSE).
 // Read-only: exposes only the four tools above and no write method.
+//
+// 第三参 auth（可选）：service.token / owner 会话不传（null，全量路径，行为不变）；
+// agent key 时由 service.mjs 传入 { keyId, keyName, scopes, accountIds, loopback, ip, audit }。
 export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
   const sessions = new Map() // sessionId -> lastSeen
   const touch = (id) => { if (id) sessions.set(id, Date.now()) }
@@ -251,7 +291,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
   }
   const rpcError = (res, id, code, message, headers) => json(res, 200, { jsonrpc: '2.0', id: id ?? null, error: { code, message } }, headers)
 
-  const handleRpc = async (res, msg, sessionHeaders) => {
+  const handleRpc = async (res, msg, sessionHeaders, auth) => {
     const { id, method, params } = msg || {}
     const isNotification = id === undefined || id === null
     if (method === 'initialize') {
@@ -268,17 +308,32 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
     }
     if (method === 'notifications/initialized' || (isNotification && method)) { res.writeHead(202); res.end(); return }
     if (method === 'ping') return json(res, 200, { jsonrpc: '2.0', id, result: {} }, sessionHeaders)
-    if (method === 'tools/list') return json(res, 200, { jsonrpc: '2.0', id, result: { tools: TOOLS } }, sessionHeaders)
+    if (method === 'tools/list') return json(res, 200, { jsonrpc: '2.0', id, result: { tools: toolsForScopes(auth?.scopes) } }, sessionHeaders)
     if (method === 'tools/call') {
       const name = params && params.name
       const args = (params && params.arguments) || {}
+      // key 的 scopes 只允许四个只读工具的子集；范围外的工具一律拒绝（不执行）。
+      if (auth && Array.isArray(auth.scopes) && !auth.scopes.includes(name)) {
+        return json(res, 200, {
+          jsonrpc: '2.0', id,
+          result: { content: [{ type: 'text', text: '该接入密钥无权调用工具 ' + name + '（授权范围: ' + auth.scopes.join('/') + '）' }], isError: true },
+        }, sessionHeaders)
+      }
+      const scope = resolveMcpAccounts(args, auth)
       try {
-        const data = await runTool(router, name, args)
+        const data = await runTool(router, name, args, auth)
+        // 审计只在响应发出前写：哪个 key、哪个工具、账户范围（null=全部）、回环还是局域网。
+        if (auth && typeof auth.audit === 'function') {
+          auth.audit({ keyId: auth.keyId, keyName: auth.keyName, tool: String(name || ''), accounts: scope.restricted ? scope.ids : null, loopback: auth.loopback !== false, ip: auth.ip })
+        }
         return json(res, 200, {
           jsonrpc: '2.0', id,
           result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: false },
         }, sessionHeaders)
       } catch (error) {
+        if (auth && typeof auth.audit === 'function') {
+          auth.audit({ keyId: auth.keyId, keyName: auth.keyName, tool: String(name || ''), accounts: scope.restricted ? scope.ids : null, loopback: auth.loopback !== false, ip: auth.ip, error: String(error?.message || error).slice(0, 200) })
+        }
         return json(res, 200, {
           jsonrpc: '2.0', id,
           result: { content: [{ type: 'text', text: String(error?.message || error) }], isError: true },
@@ -288,7 +343,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
     return rpcError(res, id, -32601, '未知方法: ' + method, sessionHeaders)
   }
 
-  return async (req, res) => {
+  return async (req, res, auth = null) => {
     if (req.method === 'GET' || req.method === 'DELETE') {
       // No server-initiated SSE stream; stateless JSON responses only.
       res.writeHead(405, { allow: 'POST' }); res.end(); return
@@ -305,7 +360,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
     if (!parsed || typeof parsed !== 'object' || parsed.jsonrpc !== '2.0') return rpcError(res, null, -32600, 'Invalid Request', sessionHeaders)
     // await：handleRpc 已是异步（读前刷新要等拉取），必须在这里接住它的异常，
     // 否则 tools/call 的失败会变成未处理拒绝、响应悬挂。
-    try { return await handleRpc(res, parsed, sessionHeaders) }
+    try { return await handleRpc(res, parsed, sessionHeaders, auth) }
     catch (error) { return rpcError(res, parsed.id, -32603, String(error?.message || error), sessionHeaders) }
   }
 }
