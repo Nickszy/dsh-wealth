@@ -2278,27 +2278,31 @@ window.__ModuleLoader__.load({
         return act('fosun-onboard', async current => {
           const r = await post('sources/fosun/onboard/start', { authId: auth?.id || reauth?.id, gatewayUrl: form.gatewayUrl.trim() || undefined })
           if (!current() || attempt !== loginAttempt.current) return
-          setLogin({ status: r.status || 'waiting', message: r.message, openUrl: r.openUrl, qrDataUrl: r.qrDataUrl, expiresAt: r.expiresAt })
+          setLogin({ status: r.status || 'waiting', message: r.message, openUrl: r.openUrl, qrDataUrl: r.qrDataUrl, expiresAt: r.expiresAt, sessionId: r.sessionId })
         })
       }
       React.useEffect(() => {
         if (choice !== 'fosun' || login?.status !== 'waiting') return
         let live = true, inflight = false
         const version = generation.current
+        // 带上本轮的 sessionId：被新会话顶掉的旧标签页拿到的仍是「当前会话」状态，
+        // 不会把自己的结果写进新一轮。
+        const sessionId = login?.sessionId
         const current = () => live && mounted.current && version === generation.current
         const timer = setInterval(async () => {
           if (inflight || !current()) return
           inflight = true
           try {
-            const r = await get('sources/fosun/onboard/status')
-            if (current() && r.status !== 'waiting') setLogin({ status: r.status, message: r.message, openUrl: login?.openUrl, qrDataUrl: login?.qrDataUrl })
+            const query = sessionId ? '?sessionId=' + encodeURIComponent(sessionId) : ''
+            const r = await get('sources/fosun/onboard/status' + query)
+            if (current() && r.status !== 'waiting') setLogin({ status: r.status, message: r.message, openUrl: login?.openUrl, qrDataUrl: login?.qrDataUrl, sessionId: r.sessionId ?? sessionId })
           } catch { /* keep waiting; transient polling errors stay silent */ }
           finally { inflight = false }
         }, 3000)
         return () => { live = false; clearInterval(timer) }
-      }, [login?.status, choice])
+      }, [login?.status, login?.sessionId, choice])
       const completeFosunManual = () => act('fosun-complete', async () => {
-        await post('sources/fosun/onboard/complete', { apiKey: (credentials.apiKey || '').trim(), serverPublicKey: (credentials.serverPublicKey || '').trim() })
+        await post('sources/fosun/onboard/complete', { sessionId: login?.sessionId, apiKey: (credentials.apiKey || '').trim(), serverPublicKey: (credentials.serverPublicKey || '').trim() })
       })
       const startQiemanAuth = () => {
         if (disabled || lock.current) return

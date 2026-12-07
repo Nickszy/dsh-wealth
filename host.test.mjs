@@ -122,10 +122,12 @@ test('fosun onboard reuses the pending client key and survives junk bodies (regr
     r=await request('sources/fosun/onboard/start',{gatewayUrl:'https://gateway.example.com'})
     assert.equal(r.status,200)
     assert.equal(tickets[1].clientPubKey,tickets[0].clientPubKey)
-    // 坏 JSON 体兜底为空对象，处理器不抛未捕获异常
+    // 坏 JSON 体现在明确回 400：既不能抛未捕获异常，也不能把一次坏请求
+    // 静默当成空体、照样开出一个真实的开通会话（见 login-routes.test.mjs）。
     r=await request('sources/fosun/onboard/start','{broken json')
-    assert.equal(r.status,200)
-    assert.equal(tickets[2].clientPubKey,tickets[0].clientPubKey)
+    assert.equal(r.status,400)
+    assert.equal(r.data.error.code,'bad-json')
+    assert.equal(tickets.length,2,'a malformed body must not allocate another ticket')
   }finally{globalThis.fetch=realFetch}
 })
 test('fosun onboard refuses a corrupt bound key with a clear 400',async()=>{

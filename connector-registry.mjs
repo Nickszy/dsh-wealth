@@ -135,7 +135,12 @@ export const CONNECTORS = {
         auth: {
           validate: secrets => secrets.accessToken ? null : '请先点击一键授权',
           refresh: ({ refreshToken, clientId, signal }) => refreshTzzbToken({ refreshToken, clientId, signal }),
-          tokenFields: token => ({ accessToken: token.accessToken, ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}), ...(token.clientId ? { clientId: token.clientId } : {}) }),
+          // 与其它 MCP 一致：续期响应不回 clientId 时沿用旧值。
+          tokenFields: (token, previous = {}) => ({
+            accessToken: token.accessToken,
+            ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}),
+            ...(token.clientId || previous.clientId ? { clientId: token.clientId || previous.clientId } : {}),
+          }),
         },
       },
     },
@@ -220,7 +225,13 @@ export const CONNECTORS = {
         auth: {
           validate: secrets => secrets.mcpToken ? null : '请先完成富途浏览器授权',
           refresh: ({ refreshToken, clientId, signal }) => refreshFutuToken({ refreshToken, clientId, signal }),
-          tokenFields: token => ({ mcpToken: token.accessToken, ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}) }),
+          // 续期若返回轮换后的 clientId，写回以新值为准；没返回则沿用旧值。
+          // （vault.set 是合并语义，漏写不会抹掉旧值，但显式保留更稳。）
+          tokenFields: (token, previous = {}) => ({
+            mcpToken: token.accessToken,
+            ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}),
+            ...(token.clientId || previous.clientId ? { clientId: token.clientId || previous.clientId } : {}),
+          }),
           reprobeBound: true,
           historyGuard: secrets => secrets.mcpToken ? null : '富途 MCP 未授权，请先完成浏览器授权',
         },
@@ -308,7 +319,12 @@ export const CONNECTORS = {
         auth: {
           validate: secrets => (secrets.apiKey || secrets.bearerToken) ? null : '请填写且慢 MCP API Key（ai.yingmi.com 申请，长期有效）',
           refresh: ({ refreshToken, clientId, signal }) => refreshQiemanToken({ refreshToken, clientId, signal }),
-          tokenFields: token => ({ bearerToken: token.accessToken, ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}) }),
+          // 续期若返回轮换后的 clientId，写回以新值为准；没返回则沿用旧值。
+          tokenFields: (token, previous = {}) => ({
+            bearerToken: token.accessToken,
+            ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}),
+            ...(token.clientId || previous.clientId ? { clientId: token.clientId || previous.clientId } : {}),
+          }),
         },
       },
     },
@@ -344,7 +360,12 @@ export const CONNECTORS = {
             : !(secrets.refreshToken && secrets.clientId) ? '老虎授权缺少 refresh token，请重新授权以获得长期登录'
             : null,
           refresh: ({ refreshToken, clientId, signal }) => refreshTigerToken({ refreshToken, clientId, signal }),
-          tokenFields: token => ({ accessToken: token.accessToken, ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}) }),
+          // 续期若返回轮换后的 clientId，写回以新值为准；没返回则沿用旧值。
+          tokenFields: (token, previous = {}) => ({
+            accessToken: token.accessToken,
+            ...(token.refreshToken ? { refreshToken: token.refreshToken } : {}),
+            ...(token.clientId || previous.clientId ? { clientId: token.clientId || previous.clientId } : {}),
+          }),
           reprobeBound: true,
           historyGuard: secrets => secrets.accessToken ? null : '老虎 MCP 未授权，请先完成浏览器设备码授权',
         },

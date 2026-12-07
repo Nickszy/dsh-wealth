@@ -526,7 +526,9 @@ export async function fetchTigerSnapshot(source, secrets, signal, deps = {}) {
       seen.add(key)
       holdings.push({ symbol: 'CASH:' + row.currency, name: row.currency + ' cash', market: 'CASH', assetClass: 'cash', currency: row.currency, qty: row.cash, avgCost: 1, manualPrice: 1, externalId: key })
     }
-    if (!holdings.length) fail('老虎 MCP 没有返回任何持仓或现金；请确认授权账户内有资产')
+    // 空结果不是授权失效：可能只是账户里确实没有资产，或授权的交易账户选错了。
+    // 文案要给出可执行的下一步，也不能带容易被误判成凭据失效的措辞。
+    if (!holdings.length) fail('老虎 MCP 没有返回任何持仓或现金。请确认该账户（' + String(account || '未指定') + '）内有资产；若资产在别的账户，请在来源配置里改选对应的交易账户后重试')
 
     const sourceTotals = {}
     if (summary.total !== null) sourceTotals.totalAsset = summary.total

@@ -43,16 +43,21 @@ test('flow summary aggregates by kind and year without inventing amounts', () =>
   assert.equal(f.byKind.find((k) => k.kind === 'dividend').unknownCash, 1)
 })
 
+// 真实快照总带账户明细（store.save 写入 summary.accounts），测试默认也带上，
+// 否则会走「缺少账户明细」的降级口径。
+const acct = (id, valueBase) => ({ id, name: id, valueBase })
+const mkA = (date, totalValueBase, accounts) => mk(date, totalValueBase, { accounts })
+
 test('TWR chains snapshot periods, treating deposits as external cash', () => {
   // V0=100, deposit 50 at period start, V1=160: return = 160/150 - 1 = 6.67%
-  const series = [mk('2026-01-01', 100), mk('2026-02-01', 160)]
+  const series = [mkA('2026-01-01', 100, [acct('a', 100)]), mkA('2026-02-01', 160, [acct('a', 160)])]
   const rows = [{ date: '2026-01-15', kind: 'deposit', cashAmount: 50, currency: 'CNY' }]
   const r = timeWeightedReturn(series, rows)
   assert.equal(r.complete, true)
   assert.equal(r.periods, 1)
   assert.ok(Math.abs(r.value - 6.67) < 0.05, 'TWR should be ~6.67%, got ' + r.value)
   // No flows: plain ratio.
-  const plain = timeWeightedReturn([mk('2026-01-01', 100), mk('2026-02-01', 110)], [])
+  const plain = timeWeightedReturn([mkA('2026-01-01', 100, [acct('a', 100)]), mkA('2026-02-01', 110, [acct('a', 110)])], [])
   assert.ok(Math.abs(plain.value - 10) < 0.01)
   // Unknown cash marks incomplete.
   const unk = timeWeightedReturn(series, [{ date: '2026-01-15', kind: 'deposit', cashAmount: null, currency: 'CNY' }])
@@ -60,6 +65,77 @@ test('TWR chains snapshot periods, treating deposits as external cash', () => {
   assert.ok(/下限/.test(unk.reason))
   // Too few snapshots.
   assert.equal(timeWeightedReturn([mk('2026-01-01', 100)], []).value, null)
+})
+
+test('an account appearing mid-series is a capital flow, not investment return', () => {
+  // 事故复现（真实账本 2026-11-07..11-08）：新导入的券商账户会带着整仓资产
+  // 突然出现在快照里，但历史流水只回补到账户开通前的一段，入金记录并不存在。
+  // 旧实现把 totalValueBase 的跳升整段当成收益，得到 29 天 +149% 的荒谬 TWR。
+  const series = [
+    mk('2026-11-06', 100, { accounts: [{ id: 'a', valueBase: 100 }] }),
+    mk('2026-11-07', 110, { accounts: [{ id: 'a', valueBase: 110 }] }), // 纯市场变动 +10%
+    mk('2026-11-08', 1110, { accounts: [{ id: 'a', valueBase: 110 }, { id: 'b', valueBase: 1000 }] }), // b 首次出现
+    mk('2026-11-09', 999, { accounts: [{ id: 'a', valueBase: 99 }, { id: 'b', valueBase: 900 }] }), // 两账户各跌 10%
+  ]
+  const r = timeWeightedReturn(series, [])
+  // 逐段：110/100 * 1110/(110+1000) * 999/(1110*0.9 + ...) —— 关键在于 b 的 1000 不算收益。
+  assert.equal(r.periods, 3)
+  assert.equal(r.appearing.length, 1)
+  assert.equal(r.appearing[0].accountId, 'b')
+  assert.equal(r.appearing[0].valueBase, 1000)
+  // +10% -> 0% -> -10% => 1.1 * 1.0 * 0.9 = 0.99
+  assert.ok(Math.abs(r.value - -1) < 0.01, 'TWR should be about -1%, got ' + r.value)
+})
+
+test('an account disappearing mid-series is also a capital flow', () => {
+  const series = [
+    mk('2026-01-01', 200, { accounts: [{ id: 'a', valueBase: 100 }, { id: 'b', valueBase: 100 }] }),
+    mk('2026-01-02', 110, { accounts: [{ id: 'a', valueBase: 110 }] }), // b 被移除
+  ]
+  const r = timeWeightedReturn(series, [])
+  assert.equal(r.disappearing.length, 1)
+  assert.equal(r.disappearing[0].accountId, 'b')
+  // b 的 100 离场；剩余资产 110 对应期初 100 → +10%。
+  assert.ok(Math.abs(r.value - 10) < 0.01, 'TWR should be ~10%, got ' + r.value)
+})
+
+test('snapshots without per-account detail keep the plain ratio and say so', () => {
+  // 旧快照根本没有 accounts 字段（不是空数组）→ 无法推断账户进出，
+  // 退回整段比值并在 complete/reason 里标明口径，而不是静默给出乐观收益。
+  const noAcct = (date, total) => { const s = mk(date, total); delete s.accounts; return s }
+  const series = [noAcct('2026-01-01', 100), noAcct('2026-01-02', 160)]
+  const r = timeWeightedReturn(series, [])
+  assert.ok(Math.abs(r.value - 60) < 0.01)
+  assert.equal(r.accountDetail, false)
+  assert.ok(/账户/.test(r.reason || ''))
+})
+
+test('an appearing account whose deposit is ALSO in the flow rows is not double counted', () => {
+  // 新账户 b 带着 5000 出现，同时历史流水里已有 b 的 5000 入金：
+  // 真实收益应为 0%（期末 6000 = 期初 1000 + 入金 5000），不能重复加两次。
+  const series = [
+    mk('2026-01-01', 1000, { accounts: [{ id: 'a', valueBase: 1000 }] }),
+    mk('2026-01-02', 6000, { accounts: [{ id: 'a', valueBase: 1000 }, { id: 'b', valueBase: 5000 }] }),
+  ]
+  const flows = [{ date: '2026-01-02', kind: 'deposit', cashAmount: 5000, accountId: 'b', currency: 'CNY' }]
+  const r = timeWeightedReturn(series, flows)
+  assert.ok(Math.abs(r.value - 0) < 0.01, 'TWR should be ~0%, got ' + r.value)
+  assert.equal(r.appearing.length, 1)
+})
+
+test('removing the last account closes the book instead of booking a -100% crash', () => {
+  // store 在账户被全部移除后，下一次 save 写的是 accounts: [] 且 totalValueBase: 0。
+  // 这是「组合清空」，不是一天亏光；必须识别为账户消失，不能算成 -100%。
+  const series = [
+    mk('2026-01-01', 1000, { accounts: [{ id: 'a', valueBase: 1000 }] }),
+    mk('2026-01-02', 0, { accounts: [] }),
+  ]
+  const r = timeWeightedReturn(series, [])
+  assert.equal(r.accountChanged, true)
+  assert.equal(r.disappearing.length, 1)
+  assert.notEqual(r.value, -100)
+  // 唯一区间因资产清零无法给出比率 → 明确拒绝，而不是伪造一个 -100%。
+  assert.equal(r.value, null)
 })
 
 test('XIRR solves a simple deposit-then-growth case', () => {

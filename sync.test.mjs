@@ -528,6 +528,34 @@ test('re-authorization clears needsReauth on bound sources only; fresh credentia
   assert.equal(rows.find(s=>s.id===other.id).failCount,0)
  }finally{rmSync(dir,{recursive:true,force:true})}
 })
+test('an empty-result message mentioning 授权 keeps the source scheduled instead of freezing it',async()=>{
+ // 事故复现（2026-11-17 老虎）：adapter 在「没读到持仓或现金」时报
+ //   「老虎 MCP 没有返回任何持仓或现金；请确认授权账户内有资产」
+ // 旧判定用 /授权/ 宽匹配整条消息，把它当成凭据失效写入 needsReauth，
+ // tick 从此永久跳过该来源，同步静默停摆、账本停在旧数据。
+ let calls=0,done=false
+ const f=setup({fetchSnapshot:async()=>{calls++;if(!done)throw Error('老虎 MCP 没有返回任何持仓或现金；请确认授权账户内有资产');return snapshot()}})
+ f.add({connector:'tiger',transport:'mcp',brokerAccountId:'T1',intervalMinutes:30})
+ await f.service.tick();assert.equal(calls,1)
+ let record=f.config.read()[0]
+ assert.equal(record.lastStatus,'error')
+ assert.notEqual(record.needsReauth,true) // 不能锁死调度
+ assert.equal(record.failCount,1) // 按普通失败退避重试
+ // 退避 5 分钟后自动重试；读到资产后恢复正常。
+ done=true;f.advance(5*60000);await f.service.tick();assert.equal(calls,2)
+ record=f.config.read()[0]
+ assert.equal(record.lastStatus,'ok');assert.equal(record.failCount,0)
+})
+test('a genuine token rejection still freezes scheduling until re-authorization',async()=>{
+ // 反向要求：真的凭据失效必须停止自动轮询，否则每轮都撞同样的墙。
+ let calls=0
+ const f=setup({fetchSnapshot:async()=>{calls++;throw Error('富途 MCP 授权已失效或未授权，请重新进行浏览器授权')}})
+ f.add({connector:'futu',transport:'mcp',brokerAccountId:'F1',tradeEnvironment:'REAL',intervalMinutes:30})
+ await f.service.tick();assert.equal(calls,1)
+ const record=f.config.read()[0]
+ assert.equal(record.needsReauth,true)
+ f.advance(600*60000);await f.service.tick();assert.equal(calls,1) // 不再自动重试
+})
 test('empty sync errors use the generic hint without being treated as auth failures',async()=>{
  const f=setup({fetchSnapshot:async()=>{throw ''}}),src=f.add({intervalMinutes:5})
  await assert.rejects(f.service.sync(src.id),/同步失败，请检查连接/)
