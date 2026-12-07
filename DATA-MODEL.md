@@ -266,7 +266,7 @@ cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花
 | 外部现金流切段 | Portfolio Performance | 只有 deposit/withdrawal 进入 TWR/XIRR 现金流；分红/利息/费税是内部现金流 |
 | 估值事件一等公民 | Maybe（仅概念，AGPL 已归档不抄代码） | 快照序列（snapshots）直接驱动净值曲线与收益，无流水也能算 |
 | 快照账户与流水账户共存 | Wealthfolio Tracking Mode | 快照型来源（爱基金）与流水型来源（长桥）同一套 Account/Holding 模型 |
-| balance 断言思想 | Beancount | 数据健康：来源 sourceTotals vs 持仓求和、coverage.complete、缺价/缺汇率计数集中在 `quality` |
+| balance 断言思想 | Beancount | 数据健康：来源 sourceTotals vs 持仓求和、coverage.complete、缺价/缺汇率计数集中在 `quality`；逐账户三方对账见 §6 quality.reconciliation |
 | 指标精选 | QuantStats | maxDrawdown + 集中度（HHI/Top1/Top3）；后续可加 CAGR/波动/Sharpe（需日频序列，快照插值并标注置信度） |
 | 统一行模型 | OpenBB | 本文档 + model.mjs 即标准 schema，各来源适配器只做映射 |
 | 导入去重 | Actual Budget / Wealthfolio | 强键（唯一编号）+ 弱键（经济字段+出现次数），见 §4.2 |
@@ -279,7 +279,7 @@ cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花
   "allocation": { "byClass": […], "byAccount": […], "byCurrency": […], "concentration": {hhi, top1, top3, count} },
   "flows": { "byKind": […], "byYear": […], "totals": {externalIn, externalOut, netExternal, dividends, interest, fees, taxes}, "unknownCashRows": … },
   "performance": { "twr": {value, complete, periods, reason}, "xirr": {value, complete, reason}, "maxDrawdown": {value, peakDate, troughDate}, "note": … },
-  "quality": { "snapshotCount", "unpricedHoldings", "excludedHoldings", "unknownCashFlows", "historyBatches", "incompleteBatches", "warnings": [...] },
+  "quality": { "snapshotCount", "unpricedHoldings", "excludedHoldings", "unknownCashFlows", "historyBatches", "incompleteBatches", "reconciliation": { "checkedAt", "baseCurrency", "summary": { "accounts", "mismatched", "unchecked" }, "accounts": [ { "accountId", "name", "status", "checks": [ { "id", "status", "currency", "detail", "diff", "possibleCauses" } ] } ] }, "warnings": [...] },
   "catalog": { "kinds": [{kind,label,category,cashSign}], "categories": [...] }
 }
 ```
