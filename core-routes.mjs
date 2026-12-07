@@ -100,7 +100,7 @@ function isLoopback(hostname) {
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
 }
 
-function trusted(req, ctx) {
+export function trusted(req, ctx) {
   const raw = req.headers.host
   if (!raw) return false
   let hostUrl

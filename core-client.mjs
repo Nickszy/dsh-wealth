@@ -21,6 +21,9 @@ export function readServiceToken(dir = DATA_DIR) {
 }
 
 let probeCache = { at: 0, port: 0, up: false, version: '' }
+// A 404/401 from the health path still means *something* is listening on the port,
+// which matters when the plugin proxies to a foreign process that isn't our service.
+let seen = null
 
 // Is a service listening right now? A 200 from the loopback health endpoint means
 // yes; connection refused / timeout / odd status means no. Cached briefly so a page
@@ -35,13 +38,26 @@ export async function probeService({ port, timeoutMs = 400, fresh = false } = {}
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     const response = await fetch(`${serviceBaseUrl(p)}/api/health`, { signal: controller.signal })
     clearTimeout(timer)
-    if (response.ok) { up = true; try { version = (await response.json()).version || '' } catch { /* version optional */ } }
-  } catch { up = false }
+    let body = null
+    try { body = await response.json() } catch { /* empty/non-JSON */ }
+    // Only a 200 *with our health envelope* counts — a foreign process on the port
+    // must not be mistaken for the service.
+    if (response.ok && body && body.ok === true) { up = true; version = body.version || '' }
+    seen = { port: p, at: Date.now(), listens: true }
+  } catch { up = false; seen = { port: p, at: Date.now(), listens: false } }
   probeCache = { at: Date.now(), port: p, up, version }
   return probeCache
 }
 
 export function invalidateServiceProbe() { probeCache = { at: 0, port: 0, up: false, version: '' } }
+
+// Did we recently see *anything* listening on the port (even a non-service answer)?
+// Used to tell "service down → fall back in-process" apart from "port taken by a
+// foreign process → don't silently spin up a second writer".
+export function servicePortInUse(port) {
+  const p = servicePort(port)
+  return !!seen && seen.port === p && seen.listens && Date.now() - seen.at < PROBE_TTL_MS
+}
 
 // One authenticated JSON request to the service. Returns { ok, status, data }.
 export async function serviceRequest(path, { method = 'GET', body, port, timeoutMs = 30_000 } = {}) {

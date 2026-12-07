@@ -7,7 +7,7 @@
 // holds the lock across the whole read-modify-write, and save() verifies ownership
 // right before writing (setWriteGuard in store.mjs) so a stolen lock aborts the
 // write loudly instead of overwriting another writer.
-import { openSync, writeSync, closeSync, readFileSync, unlinkSync, chmodSync } from 'node:fs'
+import { openSync, writeSync, closeSync, ftruncateSync, readFileSync, unlinkSync, chmodSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { DATA_DIR, setWriteGuard, OpError } from './store.mjs'
@@ -105,10 +105,13 @@ export function startLockHeartbeat(handle, intervalMs = HEARTBEAT_MS) {
     const held = readLock(handle.path)
     if (!held || held.id !== handle.id) return // stolen; the write guard aborts writes
     try {
-      // Rewrite in place (the file is ours). A crash mid-write leaves a corrupt or
-      // expired lock, which the steal path recovers from.
+      // Rewrite in place. Expiry/heartbeat are fixed-width numbers so the JSON never
+      // shrinks — but truncate to the new length anyway so a shorter write can never
+      // leave a stale tail that makes the next readLock() fail to parse (which the
+      // steal path would mistake for an expired lock).
+      const json = JSON.stringify({ ...held, ...stamp() })
       const fd = openSync(handle.path, 'r+')
-      try { writeSync(fd, JSON.stringify({ ...held, ...stamp() }), 0) } finally { closeSync(fd) }
+      try { writeSync(fd, json, 0); ftruncateSync(fd, Buffer.byteLength(json)) } finally { closeSync(fd) }
     } catch { /* transient; the next tick retries */ }
   }, intervalMs)
   timer.unref?.()
@@ -117,13 +120,28 @@ export function startLockHeartbeat(handle, intervalMs = HEARTBEAT_MS) {
 
 // Acquire → arm the guard → run → release. The unit every writer uses for its whole
 // read-modify-write so no reader ever sees a half-applied change.
+//
+// Same-process re-entrancy: the plugin holds the lock for a whole request, and that
+// request's handler may call a sync routine that also wants the lock. A second file
+// lock in the same process would deadlock against ourselves, so a nested call reuses
+// the handle already held (one process = still one writer).
+let heldDepth = 0
+let heldHandle = null
 export async function withLedgerLock(fn, opts = {}) {
+  if (heldDepth > 0) {
+    heldDepth += 1
+    try { return await fn(heldHandle) } finally { heldDepth -= 1 }
+  }
   const handle = await acquireLedgerLock(opts)
+  heldHandle = handle
+  heldDepth = 1
   installWriteGuard(handle)
   try {
     return await fn(handle)
   } finally {
     installWriteGuard(null)
+    heldDepth = 0
+    heldHandle = null
     releaseLedgerLock(handle)
   }
 }
