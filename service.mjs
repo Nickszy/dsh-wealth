@@ -17,6 +17,8 @@ import { createLedgerMcpHandler } from './mcp-ledger.mjs'
 import { createWebApp } from './web-app.mjs'
 import { createUserStore, createUserSessionStore, sessionUser } from './users.mjs'
 import { userDataDir, DEFAULT_OWNER_ID } from './tenancy.mjs'
+import { createGrant, revokeGrant, listGrantsForOwner, listGrantsForGrantee, isActive } from './grants.mjs'
+import { readAudit } from './audit.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -125,7 +127,7 @@ export async function startService(options = {}) {
     let entry = routers.get(userId)
     if (!entry) {
       const dir = userDataDir(root, userId)
-      const router = createPortfolioRouter({ ctx, config: { ...baseConfig, dataDir: dir, ownerId: userId } })
+      const router = createPortfolioRouter({ ctx, config: { ...baseConfig, dataDir: dir, ownerId: userId, grantsDir: root, userDataDirOf: (oid) => userDataDir(root, oid) } })
       const autoSync = startAutoSync({ sync: router.sync, history: router.history, load: () => loadDir(dir) })
       autoSyncs.add(autoSync)
       entry = { router, autoSync }
@@ -189,6 +191,12 @@ export async function startService(options = {}) {
       sendJson(res, 401, { ok: false, error: { code: 'unauthorized', message: '缺少或错误的 Bearer 令牌' } })
       return
     }
+    // 当前登录身份（前端据此决定是否显示「成员」「共享」「审计」区块）。
+    if (path === '/api/me') {
+      const me = userStore.findById(userId)
+      sendJson(res, 200, { ok: true, user: me ? { id: me.id, username: me.username, displayName: me.displayName || me.username, isDefault: !!me.isDefault } : { id: userId, username: userId, isDefault: userId === DEFAULT_OWNER_ID } })
+      return
+    }
     // --- 多用户账户管理：仅默认账户（令牌身份）可建号 / 改口令 / 列用户 ---
     if (path === '/api/users' || path.startsWith('/api/users/')) {
       if (userId !== DEFAULT_OWNER_ID) { sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: '仅默认账户可管理本地用户' } }); return }
@@ -217,6 +225,61 @@ export async function startService(options = {}) {
         sendJson(res, 404, { ok: false, error: { code: 'not-found', message: 'not found' } })
       }
       Promise.resolve(run()).catch((error) => { try { sendJson(res, 500, { ok: false, error: { code: 'internal', message: String(error?.message || error) } }) } catch { res.destroy() } })
+      return
+    }
+    // --- 授权管理（事项 46）--- owner 才能建/撤自己账户的授权；grantee 可列「授给我的」。
+    if (path === '/api/grants' || path === '/api/grants/incoming' || path.startsWith('/api/grants/')) {
+      const run = async () => {
+        // GET /api/grants：我授出的；GET /api/grants/incoming：授给我的。
+        if (req.method === 'GET') {
+          if (path === '/api/grants/incoming') { const incoming = listGrantsForGrantee(root, userId).map((g) => ({ ...g, active: isActive(g) })); sendJson(res, 200, { ok: true, grants: incoming }); return }
+          if (path === '/api/grants') { const granted = listGrantsForOwner(root, userId).map((g) => ({ ...g, active: isActive(g) })); sendJson(res, 200, { ok: true, grants: granted }); return }
+          sendJson(res, 404, { ok: false, error: { code: 'not-found', message: 'not found' } }); return
+        }
+        // POST /api/grants：建授权（owner 把自己名下某账户授给某人）。
+        if (req.method === 'POST' && path === '/api/grants') {
+          const body = await readJson(req)
+          const grantee = body.granteeId ? userStore.findById(String(body.granteeId)) : body.grantee ? userStore.findByUsername(String(body.grantee)) : null
+          if (!grantee) { sendJson(res, 404, { ok: false, error: { code: 'not-found', message: '被授权用户不存在' } }); return }
+          if (grantee.id === userId) { sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: '不能授权给自己' } }); return }
+          // accountId 必须属于 owner（读 owner 自己的账本核对）。
+          let accounts = []
+          try { accounts = loadDir(userDataDir(root, userId)).accounts || [] } catch { accounts = [] }
+          const accountId = String(body.accountId || '')
+          if (!accounts.some((a) => a.id === accountId)) { sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: '只能授权自己名下的账户' } }); return }
+          try {
+            const grant = await createGrant(root, { ownerId: userId, granteeId: grantee.id, accountId, from: body.from, to: body.to, readOnly: body.readOnly, expiresAt: body.expiresAt, includeInAggregate: body.includeInAggregate, note: body.note })
+            sendJson(res, 200, { ok: true, grant })
+          } catch (error) { sendJson(res, 400, { ok: false, error: { code: 'bad-request', message: String(error?.message || error) } }) }
+          return
+        }
+        // POST /api/grants/:id/revoke：撤授权（幂等，仅 owner 能撤自己授出的）。
+        const m = /^\/api\/grants\/([^/]+)\/revoke$/.exec(path)
+        if (m && req.method === 'POST') {
+          try {
+            const grant = await revokeGrant(root, decodeURIComponent(m[1]), userId)
+            if (!grant) { sendJson(res, 404, { ok: false, error: { code: 'not-found', message: '授权不存在' } }); return }
+            sendJson(res, 200, { ok: true, grant })
+          } catch (error) {
+            const code = error?.code === 'forbidden' ? 403 : 400
+            sendJson(res, code, { ok: false, error: { code: error?.code || 'bad-request', message: String(error?.message || error) } })
+          }
+          return
+        }
+        sendJson(res, 404, { ok: false, error: { code: 'not-found', message: 'not found' } })
+      }
+      Promise.resolve(run()).catch((error) => { try { sendJson(res, 500, { ok: false, error: { code: 'internal', message: String(error?.message || error) } }) } catch { res.destroy() } })
+      return
+    }
+    // --- 审计（事项 46）：owner 查自己账户被谁访问。分页 ?limit&offset，可按 ?accountId 过滤。
+    if (path === '/api/audit') {
+      if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams
+      const limit = Math.min(500, Math.max(1, Number(q.get('limit')) || 50))
+      const offset = Math.max(0, Number(q.get('offset')) || 0)
+      const accountId = q.get('accountId') || undefined
+      const result = readAudit(root, { ownerId: userId, accountId, limit, offset })
+      sendJson(res, 200, { ok: true, entries: result.entries, total: result.total, limit, offset })
       return
     }
     // Read-only MCP is bound to the default owner's ledger; only the owner may use it.

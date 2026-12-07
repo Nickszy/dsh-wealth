@@ -953,6 +953,130 @@ window.__ModuleLoader__.load({
         note ? h('div', { role: note.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: note.ok ? t.green : t.red } }, note.text) : null)
     }
 
+    // 共享（事项 46）：owner 把名下账户授权给别人（时间窗/有效期/只读可写，可撤销）；
+    // grantee 看到「共享给我的账户」（只读徽标 + 合并开关）；owner 看审计（谁看过我的账户）。
+    // 单人 / 无授权时整块不渲染（返回 null），对现有体验零影响。
+    function SharingSection({ t, state }) {
+      const [me, setMe] = React.useState(null)
+      const [users, setUsers] = React.useState([])
+      const [outgoing, setOutgoing] = React.useState([])
+      const [incoming, setIncoming] = React.useState([])
+      const [audit, setAudit] = React.useState(null)
+      const [note, setNote] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [form, setForm] = React.useState({ accountId: '', grantee: '', from: '', to: '', expires: '', readOnly: true })
+      const accounts = (state?.ledger?.accounts || []).filter((a) => !a.archived)
+      const loadAll = React.useCallback(async () => {
+        try {
+          const meR = await fetch('/api/me', { headers: { accept: 'application/json' } }).then((r) => r.json()).catch(() => null)
+          if (meR && meR.ok) setMe(meR.user)
+          const [gR, iR] = await Promise.all([
+            fetch('/api/grants', { headers: { accept: 'application/json' } }).then((r) => r.json()).catch(() => null),
+            fetch('/api/grants/incoming', { headers: { accept: 'application/json' } }).then((r) => r.json()).catch(() => null),
+          ])
+          if (gR && gR.ok) setOutgoing(gR.grants || [])
+          if (iR && iR.ok) setIncoming(iR.grants || [])
+          if (meR && meR.ok && meR.user.isDefault) {
+            const uR = await fetch('/api/users', { headers: { accept: 'application/json' } }).then((r) => r.json()).catch(() => null)
+            if (uR && uR.ok) setUsers(uR.users || [])
+            const aR = await fetch('/api/audit?limit=50', { headers: { accept: 'application/json' } }).then((r) => r.json()).catch(() => null)
+            if (aR && aR.ok) setAudit(aR)
+          }
+        } catch { /* 忽略：区块整体不显示 */ }
+      }, [])
+      React.useEffect(() => { loadAll() }, [loadAll])
+      const createGrant = async () => {
+        if (busy) return
+        if (!form.accountId || !form.grantee.trim()) { setNote({ ok: false, text: '请选择账户并填写被授权用户名' }); return }
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/api/grants', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ accountId: form.accountId, grantee: form.grantee.trim(), from: form.from || null, to: form.to || null, expiresAt: form.expires || null, readOnly: form.readOnly }) })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '创建授权失败')
+          setForm({ accountId: '', grantee: '', from: '', to: '', expires: '', readOnly: true })
+          setNote({ ok: true, text: '已授权，对方下一次请求即可看到。' })
+          loadAll()
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      const revoke = async (g) => {
+        if (busy) return
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/api/grants/' + encodeURIComponent(g.id) + '/revoke', { method: 'POST', headers: { 'content-type': 'application/json' } })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '撤销失败')
+          setNote({ ok: true, text: '已撤销，立即失效。' })
+          loadAll()
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      const toggleMerge = async (g, on) => {
+        setBusy(true); setNote(null)
+        try {
+          const r = await fetch('/portfolio/api/shared/merge', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ grantId: g.id, includeInAggregate: on }) })
+          const d = await r.json().catch(() => null)
+          if (!r.ok || !d?.ok) throw new Error(d?.error?.message || '切换失败')
+          setIncoming((prev) => prev.map((x) => (x.id === g.id ? { ...x, includeInAggregate: on } : x)))
+        } catch (e) { setNote({ ok: false, text: e.message }) } finally { setBusy(false) }
+      }
+      const sharedName = (id) => { const it = (state?.shared || []).find((s) => s.accountId === id); return it && it.account ? it.account.name : null }
+      const acctName = (id) => (accounts.find((a) => a.id === id) || {}).name || sharedName(id) || id
+      const fmtRange = (g) => (g.from || '不限') + ' ~ ' + (g.to || '不限')
+      const fmtExp = (g) => (g.expiresAt ? '至 ' + String(g.expiresAt).slice(0, 10) : '长期')
+      const hasIncoming = incoming.length > 0
+      const canGrantToOthers = users.length > 1 || outgoing.length > 0
+      const showAudit = audit && (audit.total > 0 || outgoing.length > 0)
+      if (!hasIncoming && !canGrantToOthers && !showAudit) return null
+      return h('div', null,
+        hasIncoming ? h('div', { style: { ...T.card(t), marginBottom: 14 } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 6 } },
+            h('strong', { style: { fontSize: 14 } }, '共享给我的账户'),
+            h('span', { style: { fontSize: 11, color: t.sub } }, '别人授权 · 按授权窗口/权限可见')),
+          incoming.map((g) => h('div', { key: g.id, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderTop: '1px solid ' + t.border, flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: 13 } }, acctName(g.accountId)),
+            h('span', { style: { fontSize: 11, color: g.readOnly ? t.sub : t.green, border: '1px solid ' + t.border, borderRadius: 6, padding: '1px 6px' } }, g.readOnly ? '只读' : '可写'),
+            h('span', { style: { fontSize: 11, color: t.sub } }, fmtRange(g) + ' · ' + fmtExp(g)),
+            g.active === false ? h('span', { style: { fontSize: 11, color: t.red } }, '已失效') : null,
+            h('label', { style: { fontSize: 11, color: t.sub, display: 'inline-flex', alignItems: 'center', gap: 5, marginLeft: 'auto' } },
+              h('input', { type: 'checkbox', checked: !!g.includeInAggregate, disabled: busy || g.active === false, onChange: (e) => toggleMerge(g, e.target.checked) }),
+              '并入我的合并视图')))
+        ) : null,
+        canGrantToOthers ? h('div', { style: { ...T.card(t), marginBottom: 14 } },
+          h('strong', { style: { fontSize: 14 } }, '共享（把我名下的账户授权给别人）'),
+          h('p', { style: { color: t.sub, fontSize: 11.5, lineHeight: 1.6, margin: '6px 0 10px' } },
+            '授权只转移「读/写被授权账户数据」的权利，不转移你的券商同步凭据；可限定数据时间窗、有效期，可随时撤销（立即失效）。'),
+          outgoing.length ? outgoing.map((g) => h('div', { key: g.id, style: { display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderTop: '1px solid ' + t.border, flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: 13 } }, acctName(g.accountId)),
+            h('span', { style: { fontSize: 11, color: t.sub } }, '→ ' + g.granteeId),
+            h('span', { style: { fontSize: 11, color: g.readOnly ? t.sub : t.green } }, g.readOnly ? '只读' : '可写'),
+            h('span', { style: { fontSize: 11, color: t.sub } }, fmtRange(g) + ' · ' + fmtExp(g)),
+            h('span', { style: { fontSize: 11, color: g.active ? t.green : t.red, marginLeft: 'auto' } }, g.active ? '● 生效' : '○ 已失效'),
+            g.revokedAt ? null : h('button', { style: { ...T.btn(t, false), padding: '3px 10px', minHeight: 26 }, disabled: busy, onClick: () => revoke(g) }, '撤销'))) : h('div', { style: { fontSize: 11.5, color: t.sub } }, '还没有授出任何授权。'),
+          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(130px,1fr))', gap: 8, marginTop: 12, paddingTop: 12, borderTop: '1px solid ' + t.border, alignItems: 'end' } },
+            h('div', null, h('label', { style: T.label(t) }, '账户'), h('select', { value: form.accountId, onChange: (e) => setForm({ ...form, accountId: e.target.value }), style: T.input(t) },
+              [['', '请选择']].concat(accounts.map((a) => [a.id, a.name])).map(([v, l]) => h('option', { key: v, value: v }, l)))),
+            h('div', null, h('label', { style: T.label(t) }, '授权给（用户名）'), h('input', { value: form.grantee, onChange: (e) => setForm({ ...form, grantee: e.target.value }), placeholder: '如 wife', list: 'sharing-users', autoComplete: 'off', style: T.input(t) })),
+            h('div', null, h('label', { style: T.label(t) }, '数据起（可选）'), h('input', { type: 'date', value: form.from, onChange: (e) => setForm({ ...form, from: e.target.value }), style: T.input(t) })),
+            h('div', null, h('label', { style: T.label(t) }, '数据止（可选）'), h('input', { type: 'date', value: form.to, onChange: (e) => setForm({ ...form, to: e.target.value }), style: T.input(t) })),
+            h('div', null, h('label', { style: T.label(t) }, '有效期（可选）'), h('input', { type: 'date', value: form.expires, onChange: (e) => setForm({ ...form, expires: e.target.value }), style: T.input(t) })),
+            h('div', null, h('label', { style: T.label(t) }, '权限'), h('select', { value: form.readOnly ? 'ro' : 'rw', onChange: (e) => setForm({ ...form, readOnly: e.target.value === 'ro' }), style: T.input(t) },
+              h('option', { value: 'ro' }, '只读'), h('option', { value: 'rw' }, '可写'))),
+            h('button', { style: T.btn(t, true), disabled: busy || !form.accountId || !form.grantee.trim(), onClick: createGrant }, '授权')),
+          users.length ? h('datalist', { id: 'sharing-users' }, users.map((u) => h('option', { key: u.id, value: u.username }))) : null,
+          note ? h('div', { role: note.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: note.ok ? t.green : t.red } }, note.text) : null
+        ) : null,
+        showAudit ? h('div', { style: { ...T.card(t) } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 6 } },
+            h('strong', { style: { fontSize: 14 } }, '谁看过我的账户（审计）'),
+            h('span', { style: { fontSize: 11, color: t.sub } }, '最近 ' + ((audit.entries || []).length) + ' 条 · 共 ' + audit.total)),
+          (audit.entries || []).length ? (audit.entries || []).map((e, i) => h('div', { key: i, style: { display: 'flex', gap: 10, padding: '6px 0', borderTop: '1px solid ' + t.border, fontSize: 11.5, color: t.sub, flexWrap: 'wrap' } },
+            h('span', { style: { color: t.text } }, acctName(e.accountId)),
+            h('span', null, (e.action === 'write' ? '写入' : '查看') + ' · 由 ' + e.actorId),
+            h('span', null, '经 ' + (e.via || 'http')),
+            h('span', { style: { marginLeft: 'auto' } }, String(e.at).replace('T', ' ').slice(0, 19)))) : h('div', { style: { fontSize: 11.5, color: t.sub } }, '暂无访问记录。')
+        ) : null
+      )
+    }
+
     function Settings({ t, state, call, busy, reload }) {
       const db = state.ledger, cur = db.baseCurrency
       const [baseSel, setBaseSel] = React.useState(cur)
@@ -1073,6 +1197,7 @@ window.__ModuleLoader__.load({
           dataNote ? h('div', { role: dataNote.ok ? 'status' : 'alert', style: { marginTop: 8, fontSize: 11.5, color: dataNote.ok ? t.green : t.red } }, dataNote.text) : null,
         ),
         h(Members, { t }),
+        h(SharingSection, { t, state }),
       )
     }
 
