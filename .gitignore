@@ -1,5 +1,8 @@
 node_modules/
 *.tgz
+
+# electron-builder output (npm run desktop:dist)
+dist/
 .env
 .env.*
 !.env.example

@@ -12,6 +12,17 @@
   同源，复用 `store.load()+summarize()/analyze()`），服务不在也能用；`--serve` 才走本地服务 API
   （服务未运行自动退回离线并提示）。货币格式与网页一致（千分位、货币符号、涨跌着色），`NO_COLOR`
   或非 TTY 时整帧退化为纯文本。零新增依赖（纯 ANSI 手写渲染）；渲染与导航都是纯函数/纯归约，单独单测。
+- **桌面 App（Electron 原生窗口，事项 47）**：把账本装进本机原生窗口，不再是浏览器里的网页——
+  **没有地址栏、没有标签页**。用 Electron 包一层，窗口直接加载服务已有的 `/app`（同一份
+  `client.js` / `web-app`，**不重写界面**），只加主进程 / 预加载 / 构建配置 / 文档。开窗前先探
+  `GET /api/health`：**已在跑就附着**（如用户 `mnt-wealth-serve.bat` 起的，不重复起、不抢端口），
+  **没在跑才**用 `child_process` 起 `node cli.mjs serve`（以 Electron 二进制当 Node 跑，打包版
+  不要求另装 `node`）并轮询就绪；**退出只关自己起的那个子进程**，附着的服务不动。**免令牌登录**：
+  主进程读数据目录 `service.token` → `POST /app/session` 换 httpOnly 会话 Cookie 写进窗口的
+  Electron session，再加载 `/app`，不弹令牌登录页，令牌不进日志/标题/渲染进程。默认窗口约
+  1280×820、标题「资产账本」、菜单精简为文件/编辑/视图；只连 loopback。`npm run desktop`
+  开发即开；`npm run desktop:dist` 用 electron-builder 出 Windows 便携 `.exe`。服务附着/自启与
+  令牌换会话抽成纯函数单测（注入假探活/假 spawn；假服务真 socket）。见 `docs/DESKTOP-DESIGN.md`。
 - **可撤销的细粒度授权 + 审计（事项 46）**：A 可把名下某个账户授权给 B，限定数据区间
   （`from`/`to`）、有效期（`expiresAt`，到期自动失效）、只读/可写（默认只读）；B 只在
   「被授权且未过期且未撤销」的窗口内看到 /（可写时）写入该账户，**撤销后下一次请求立即失效**。
