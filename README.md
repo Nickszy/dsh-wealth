@@ -108,7 +108,7 @@
 | **且慢（盈米）** | 官方 MCP，用户级 OAuth | 总账户与四笔钱子账户、市值、收益 |
 | **老虎证券** | 官方远程 MCP，浏览器授权 | 账户、资产、持仓、历史订单 |
 | **复星证券 / 星财富** | 官方 OpenAPI，App 扫码开通 | 交易账户、现金汇总、持仓、资金流水 |
-| **Interactive Brokers** | 本机 Client Portal Gateway | 账户、持仓、原币现金 |
+| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金；Flex 通道另可回补成交/资金历史（日终报表，单请求 ≤365 天） |
 | 手工 / 文件 / 高级 API·MCP | 内置 | CSV / XLSX、标准快照接口，兜底任何来源 |
 
 连接一次后每天 **21:00** 自动同步（时间可改，也可设为仅手动）。

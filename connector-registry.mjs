@@ -11,6 +11,7 @@ import { listQiemanAccounts, fetchQiemanSnapshot, refreshQiemanToken } from './q
 import { listTigerAccounts, fetchTigerSnapshot, refreshTigerToken, fetchTigerHistory } from './tiger-mcp.mjs'
 import { listFosunAccounts, fetchFosunSnapshot, fetchFosunHistory } from './fosun-client.mjs'
 import { listIbAccounts, fetchIbSnapshot } from './ib-client.mjs'
+import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory } from './ib-flex.mjs'
 
 export const bad = message => new OpError('bad-request', message)
 const secretKey = /^(?:password|secret|token|api[_-]?key|cookie|authorization|access[_-]?token|refresh[_-]?token)$/i
@@ -35,9 +36,12 @@ function mcpEndpointUrl(raw) {
 export { endpoint }
 
 // 超时按接入方式区分（目前与连接器无关）：账户列表 / 同步 / 首次导入 / 历史。
+// flex 沿用 mcp 档：Flex Web Service 要轮询报表生成（限速 1 次/秒、10 次/分/令牌），
+// native 的 45s 预算装不下一次「SendRequest + 等生成 + GetStatement」。
 export const TRANSPORT_TIMEOUT_MS = Object.freeze({
   mcp: Object.freeze({ list: 180000, sync: 240000, connect: 240000, history: 600000 }),
   native: Object.freeze({ list: 45000, sync: 45000, connect: 45000, history: 180000 }),
+  flex: Object.freeze({ list: 180000, sync: 240000, connect: 240000, history: 600000 }),
 })
 export function timeoutMs(kind, transport) {
   return (TRANSPORT_TIMEOUT_MS[transport] || TRANSPORT_TIMEOUT_MS.native)[kind]
@@ -79,6 +83,12 @@ const optionalMcpEndpoint = (raw, extraCheck) => {
     fields.mcpEndpoint = mcpEndpoint
   }
   return fields
+}
+// IB Flex Query ID 是非秘密配置（正整数）；flexToken 才是凭据，走加密 vault。
+function positiveQueryId(raw) {
+  const queryId = Number(raw)
+  if (!Number.isSafeInteger(queryId) || queryId < 1) throw bad('请填写 IBKR Flex Query ID（Portal 中 Flex 查询的正整数 ID）')
+  return queryId
 }
 
 export const CONNECTORS = {
@@ -412,9 +422,15 @@ export const CONNECTORS = {
     description: 'IB 官方 Client Portal Gateway；需要在官方网关完成登录。',
     defaultTransport: 'native',
     accountIdField: 'brokerAccountId',
-    credentialsAlwaysConfigured: () => true,
+    // Gateway 会话不落凭据（保持旧口径）；flex 通道的凭据是 Flex Token，缺失即待重新授权。
+    credentialsAlwaysConfigured: transport => transport !== 'flex',
+    // queryId 进入指纹：同一账户不同 Flex 查询是不同数据源。token 不参与指纹，
+    // 重新粘贴令牌不会让已导入来源被识别成新来源。
     fingerprintParts(source) {
-      return ['ib', String(source.brokerAccountId || ''), '', '', '', '']
+      const parts = ['ib', String(source.brokerAccountId || ''), '', '', '', '']
+      const queryId = Number(source.queryId)
+      if (Number.isInteger(queryId) && queryId > 0) parts.push(String(queryId))
+      return parts
     },
     connectCurrency: accountCurrency(false),
     transports: {
@@ -433,6 +449,21 @@ export const CONNECTORS = {
             gatewayUrl: endpoint(input.gatewayUrl || 'https://localhost:5000/v1/api').replace(/\/$/,''),
             trustLocalGateway: input.trustLocalGateway === true,
           }
+        },
+      },
+      flex: {
+        listAccounts: listIbFlexAccounts,
+        fetchSnapshot: fetchIbFlexSnapshot,
+        fetchHistory: fetchIbFlexHistory,
+        timeoutMs: TRANSPORT_TIMEOUT_MS.flex,
+        authConfig(raw) {
+          return { queryId: positiveQueryId(raw.queryId) }
+        },
+        sourceFields(input) {
+          return { queryId: positiveQueryId(input.queryId) }
+        },
+        auth: {
+          validate: secrets => secrets.flexToken ? null : '请先在 IBKR Portal 生成 Flex Token 并粘贴到本插件',
         },
       },
     },

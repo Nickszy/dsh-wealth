@@ -95,13 +95,14 @@ export function createHistoryService(options = {}) {
   let disposed=false
   const sources=()=>options.sources?.() || []
   function capability(source) {
-    if (!source || (source.transport !== 'native' && source.transport !== 'mcp')) return {apiAvailable:false,description:'支持上传券商账单补录历史流水'}
+    if (!source || (source.transport !== 'native' && source.transport !== 'mcp' && source.transport !== 'flex')) return {apiAvailable:false,description:'支持上传券商账单补录历史流水'}
     if (source.connector==='futu' && source.transport==='mcp') return {apiAvailable:true,description:'读取富途官方 MCP 的历史成交与资金流水（存取、股息、利息、费税等）；未成交订单与费用分摊仍需账单补录'}
     if (source.connector==='futu' && source.tradeEnvironment==='SIMULATE') return {apiAvailable:false,description:'富途模拟账户不支持此历史成交接口，请使用文件补录'}
     if (source.connector==='futu') return {apiAvailable:true,description:'从本机 OpenD 读取历史成交；范围受券商权限和可查期限限制，费用未知时保留未知'}
     if (source.connector==='longbridge' && source.transport==='mcp') return {apiAvailable:true,description:'读取长桥官方 MCP 的历史成交与资金流水（存入取出、股息等）；未成交订单与费用分摊仍需账单补录'}
     if (source.connector==='longbridge') return {apiAvailable:true,description:'读取长桥历史成交；分段获取并核验账户通道，非成交流水仍需账单补录'}
-    if (source.connector==='ib') return {apiAvailable:false,description:'现有 Gateway 持仓接口不提供完整历史流水；请导出成交/资金账单上传，Flex 为后续独立接入'}
+    if (source.connector==='ib' && source.transport==='flex') return {apiAvailable:true,description:'读取 IBKR Flex Web Service 的成交（Executions）、资金流水（出入金/分红/利息/费税）与公司行动；Flex 为日终报表，当日业务须等报表生成，超过 365 天按窗口分段回补'}
+    if (source.connector==='ib') return {apiAvailable:false,description:'现有 Gateway 持仓接口不提供完整历史流水；请导出成交/资金账单上传，或改用 Flex 通道（粘贴 Flex Token）回补'}
     if (source.connector==='ths') return {apiAvailable:true,description:'读取同花顺投资账本资金流水（买卖、回购、派息、缴税、入账）；银证转账等银行侧记录仍需文件补录。基金账本支持申购、定投、赎回、分红与转入转出记录'}
     return {apiAvailable:false,description:'此来源暂不支持历史 API，请通过导出的 Excel / CSV 账单文件回补'}
   }
@@ -177,8 +178,14 @@ export function createHistoryService(options = {}) {
         from=d.toISOString().slice(0,10) < HISTORY_EPOCH ? HISTORY_EPOCH : d.toISOString().slice(0,10)
       }
       // 本机 OpenD 的历史成交按 90 天窗口分段且有调用预算，首次只回看约两年；其余来源从最早可查日期开始。
+      // IB Flex 同理：首次全量只回看约两年（2 个 365 天窗口，稳在单次请求预算内），
+      // 更早的年份用「历史回补」按区间手动补；避免半途预算耗尽却把 lastTo 记到今天。
       if(source.connector==='futu' && source.transport==='native') {
         const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-800)
+        if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
+      }
+      if(source.connector==='ib' && source.transport==='flex') {
+        const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-730)
         if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
       }
       const parsed=await options.readSourceHistory(accountId,{from,to:today})

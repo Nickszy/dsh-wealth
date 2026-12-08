@@ -13,7 +13,9 @@ const FIELDS = {
   // 应用级密钥（不属于任何来源授权）：同花顺金融数据 API、腾讯自选股 westock-mcp。
   finapi:['token'],
   westock:['accessToken','refreshToken','clientId','expiresAt'],
-  ib:[],
+  // IB：native Gateway 会话不落凭据；flex 通道的 Flex Token 存加密 vault
+  // （queryId 是非秘密配置，保存在 source 配置里，不进凭据库）。
+  ib:['flexToken'],
   custom:[],
 }
 const bad = message => new OpError('bad-request', message)
@@ -66,6 +68,7 @@ export function createCredentialStore(dir = DATA_DIR) {
       if(connector==='fosun')return ['apiKey','privateKey','serverPublicKey'].every(k=>!!value[k])
       if(connector==='finapi')return !!value.token
       if(connector==='westock')return !!value.accessToken
+      if(connector==='ib')return !!value.flexToken
       return false
     },
   }
