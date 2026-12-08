@@ -19,6 +19,27 @@
   （未改 cli.mjs / tui-*.mjs，未改后端 API 形状）。新增纯函数单测（导航归位、简版分析字段挑选、待补录触发条件）。
 
 ### Added
+- **IBKR Flex Web Service 只读连接器（IB 双通道之二）**：为现有 IB 连接器新增 `flex` 传输通道，
+  实现 IBKR Flex Web Service 官方只读接口（`ib-flex.mjs`）；现有 Client Portal Gateway 原生通道
+  （`ib-client.mjs`）保持原样。两步流 `SendRequest(Flex Token + Query ID) → ReferenceCode →
+  GetStatement`，官方 v3 错误码语义齐备：HTTP 200 内嵌 Fail 控制文档按官方表分类——
+  令牌失效/过期（1011/1012/1015）文案命中 needsReauth 判定（提示重贴 Flex Token），
+  生成中/结算未就绪/限流等暂时性错误按官方节奏轮询（默认 10 秒一次、上限 12 次），
+  其余（Query ID 无效、IP 限制等）明确报错。令牌维度滚动窗口限速（≥1 秒/次、≤10 次/分，
+  官方上限），时钟与等待可注入。XML 解析为零依赖严格扫描器（Flex 行全是属性键值对），
+  遇 DTD/CDATA/未知实体/标签不配对一律拒绝；响应沿用 8MiB 上限不截断。
+  **快照**：OpenPositions（LoD=Positions）+ Cash Report 期末现金 → 股票/ETF/基金 + CASH:XXX
+  多币种现金（口径对齐 Gateway 通道、跨币种不加总），quoteDate 用报告期末日并标注
+  「日终数据、非实时」；期权/期货/债券/空头/负现金（杠杆）fail-closed。
+  **历史**：Trades=Executions 成交（订单/批次汇总与撤销行跳过并告警）+ Cash Transactions
+  （出入金/分红/利息/费税，未知类型 other+告警）+ Corporate Actions（拆股/送股等留档不改账），
+  externalId 用 tradeID/transactionID 跨窗口去重；单请求窗口 ≤365 天，更长范围分段拆窗、
+  预算耗尽即停并报告水位；账户列举用一次查询去重提取。凭据接线：flexToken 走本机
+  AES-256-GCM 加密 vault（粘贴式录入与 needsReauth 后重贴令牌复用现有授权路由与横幅，
+  未新增 API），queryId 为非秘密来源配置并参与指纹（换令牌不换指纹，不影响已导入账户去重）。
+  授权失效横幅、超时预算（flex 用 mcp 档：报表生成要轮询，native 的 45 秒装不下）全部接通。
+  全部测试用合成 XML 夹具（虚构账号/代码/金额）。**待办：等待真实 Flex Token / Query ID
+  实盘联调**（官方文档已核对：ibkrguides Flex Web Service 配置/错误码/限速/成交字段）。
 - **对外 MCP 一等能力：Agent 专用接入密钥（事项 58）**：owner 可为「某个 Agent / 某个用途」签发
   独立于 `service.token` 的 MCP 接入 key（`name` / `scopes`（默认只读四工具）/ `accountFilter`
   （限定只暴露哪些账户，默认全部）/ `expiresAt` / `lastUsedAt` / `revokedAt`），key 只在签发时

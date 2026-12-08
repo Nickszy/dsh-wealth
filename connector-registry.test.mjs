@@ -23,6 +23,7 @@ const FINGERPRINT_PINS = {
   "tiger": { source: {"connector":"tiger","transport":"mcp","brokerAccountId":"123","mcpEndpoint":"https://mcp.tigerfintech.com/mcp"}, secrets: {"accessToken":"at","refreshToken":"rt","clientId":"client-7"}, hash: '0c42dd9cf7b86dfe927d16fef1299c1a547ac29a33ef457b755d1ea94baa98d6' },
   "fosun": { source: {"connector":"fosun","transport":"native","brokerAccountId":"666","gatewayUrl":"https://openapi.fosunxcz.com"}, secrets: {"apiKey":"ak_1","privateKey":"p","serverPublicKey":"s"}, hash: 'dbc38c8559c058113b55dd3ffcc0c0443109b0721aef6ba8eb57539958c61be9' },
   "ib": { source: {"connector":"ib","transport":"native","brokerAccountId":"U777","gatewayUrl":"https://localhost:5000/v1/api","trustLocalGateway":false}, secrets: {}, hash: 'a95dd889d29ea2804d67f0082769f4d45e45afe9e1bb902a719917b323af0fc8' },
+  "ib-flex": { source: {"connector":"ib","transport":"flex","brokerAccountId":"U777","queryId":123456}, secrets: {"flexToken":"tok"}, hash: '0aa0256c5907b8d0f7c34365b0bb81d587b8a65e63d95c47a6d2881733a2bf6c' },
 }
 
 test('source fingerprints stay byte-identical per connector/transport (re-import dedup relies on them)', () => {
@@ -41,6 +42,9 @@ test('fingerprint parts are assembled per connector exactly as the pre-refactor 
   assert.deepEqual(CONNECTORS.tiger.fingerprintParts({ brokerAccountId: '1' }, { clientId: 'cid' }), ['tiger', '1', '', '', 'cid', ''])
   assert.deepEqual(CONNECTORS.fosun.fingerprintParts({ brokerAccountId: '2' }, { apiKey: 'ak_1' }), ['fosun', '2', '', '', '', '', 'ak_1'])
   assert.deepEqual(CONNECTORS.ib.fingerprintParts({ brokerAccountId: 'U1' }, {}), ['ib', 'U1', '', '', '', ''])
+  // flex 通道：queryId 参与指纹（不同 Flex 查询是不同数据源）；token 不参与。
+  assert.deepEqual(CONNECTORS.ib.fingerprintParts({ brokerAccountId: 'U1', queryId: 123456 }, { flexToken: 'tok' }), ['ib', 'U1', '', '', '', '', '123456'])
+  assert.deepEqual(CONNECTORS.ib.fingerprintParts({ brokerAccountId: 'U1', queryId: 'not-a-number' }, {}), ['ib', 'U1', '', '', '', ''])
 })
 
 test('registry keys and display metadata are complete and unique', () => {
@@ -53,7 +57,7 @@ test('registry keys and display metadata are complete and unique', () => {
     assert.ok(['portfolioId', 'brokerAccountId'].includes(entry.accountIdField), entry.id)
     const transports = Object.keys(entry.transports)
     assert.ok(transports.length >= 1, entry.id)
-    for (const key of transports) assert.ok(['native', 'mcp'].includes(key), `${entry.id} has unknown transport ${key}`)
+    for (const key of transports) assert.ok(['native', 'mcp', 'flex'].includes(key), `${entry.id} has unknown transport ${key}`)
     assert.ok(entry.transports[entry.defaultTransport], `${entry.id} defaultTransport is not implemented`)
     for (const [key, transport] of Object.entries(entry.transports)) {
       for (const method of ['listAccounts', 'fetchSnapshot', 'authConfig', 'sourceFields']) {
@@ -71,10 +75,14 @@ test('per-transport timeouts keep the historical literal values', () => {
   assert.deepEqual(TRANSPORT_TIMEOUT_MS, {
     mcp: { list: 180000, sync: 240000, connect: 240000, history: 600000 },
     native: { list: 45000, sync: 45000, connect: 45000, history: 180000 },
+    // flex 用 mcp 档：轮询报表生成装不进 native 的 45 秒。
+    flex: { list: 180000, sync: 240000, connect: 240000, history: 600000 },
   })
   assert.equal(timeoutMs('list', 'mcp'), 180000)
   assert.equal(timeoutMs('sync', 'http'), 45000)
   assert.equal(timeoutMs('history', 'native'), 180000)
+  assert.equal(timeoutMs('sync', 'flex'), 240000)
+  assert.equal(timeoutMs('history', 'flex'), 600000)
 })
 
 test('transport inference matches the pre-refactor rules', () => {
@@ -98,6 +106,13 @@ test('transport inference matches the pre-refactor rules', () => {
   assert.equal(resolveSaveTransport('futu', 'banana'), 'banana')
   assert.equal(resolveSaveTransport('custom', undefined), 'http')
   assert.equal(resolveSaveTransport('custom', 'mcp'), 'mcp')
+  // ib 双通道：flex 显式选择生效，未识别值回落 native（默认通道不变）。
+  assert.equal(resolveAuthTransport('ib', 'flex'), 'flex')
+  assert.equal(resolveAuthTransport('ib', undefined), 'native')
+  assert.equal(resolveAuthTransport('ib', 'banana'), 'native')
+  assert.equal(resolveSaveTransport('ib', 'flex'), 'flex')
+  assert.equal(resolveSaveTransport('ib', undefined), 'native')
+  assert.equal(resolveSaveTransport('ib', 'banana'), 'native')
 })
 
 test('getConnectorStatus output is byte-identical to the pre-refactor catalogue', () => {
@@ -114,7 +129,7 @@ test('getConnectorStatus output is byte-identical to the pre-refactor catalogue'
 })
 
 test('adapter modules never import the registry (dependency is one-way)', () => {
-  for (const file of ['ths-client.mjs', 'ths-mcp.mjs', 'brokers-sdk.mjs', 'lb-mcp.mjs', 'futu-mcp.mjs', 'qieman-mcp.mjs', 'tiger-mcp.mjs', 'fosun-client.mjs', 'ib-client.mjs', 'credentials.mjs']) {
+  for (const file of ['ths-client.mjs', 'ths-mcp.mjs', 'brokers-sdk.mjs', 'lb-mcp.mjs', 'futu-mcp.mjs', 'qieman-mcp.mjs', 'tiger-mcp.mjs', 'fosun-client.mjs', 'ib-client.mjs', 'ib-flex.mjs', 'credentials.mjs']) {
     assert.doesNotMatch(readFileSync(new URL('./' + file, import.meta.url), 'utf8'), /connector-registry/, file)
   }
 })

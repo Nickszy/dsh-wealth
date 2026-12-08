@@ -1563,7 +1563,7 @@ window.__ModuleLoader__.load({
       ['qieman', '且慢', '盈米官方 MCP · 长期 API Key', '且'],
       ['tiger', '老虎证券', '官方远程 MCP · 浏览器授权', '虎'],
       ['fosun', '复星证券', '星财富 OpenAPI · 长期密钥', '复'],
-      ['ib', 'Interactive Brokers', 'Client Portal Gateway', 'IB'],
+      ['ib', 'Interactive Brokers', 'Gateway 登录 / Flex Token', 'IB'],
       ['manual', '手动添加', '自己录入持仓和流水', '✎'],
       ['file', '文件导入', 'CSV / TSV 表格', '↥'],
       ['custom', '高级 API / MCP', '标准化快照接口', '⌘'],
@@ -2723,14 +2723,15 @@ window.__ModuleLoader__.load({
         ['qieman', '且慢', '盈米官方 MCP · 长期 API Key', '且'],
         ['tiger', '老虎证券', '官方远程 MCP · 浏览器授权', '虎'],
         ['fosun', '复星证券', '星财富 OpenAPI · 长期密钥', '复'],
-        ['ib', 'Interactive Brokers', '官方 Client Portal Gateway', 'IB'],
+        ['ib', 'Interactive Brokers', '官方 Client Portal Gateway / Flex', 'IB'],
         ['custom', '高级 API / MCP', '标准化快照接口或只读工具', '⌘'],
       ]
       // 自动更新默认每天 21:00（用户要求把默认更新放到晚上 9 点）。
-      const emptyForm = connector => ({ name: '', connector, transport: connector === 'custom' ? 'http' : 'native', lbInterface: 'mcp', futuInterface: 'mcp', accountId: '', portfolioId: '', thsBookType: 'common', brokerAccountId: '', scheduleKind: 'daily', scheduleTime: '21:00', scheduleMinutes: '15', enabled: true, host: '127.0.0.1', port: '33333', tls: false, tradeEnvironment: 'REAL', tradeMarket: 'HK', currency: 'HKD', gatewayUrl: connector === 'ib' ? 'https://localhost:5000/v1/api' : '', trustLocalGateway: false, mcpEndpoint: '', url: '', toolName: '', args: '{}', credentialRef: '' })
+      const emptyForm = connector => ({ name: '', connector, transport: connector === 'custom' ? 'http' : 'native', lbInterface: 'mcp', futuInterface: 'mcp', ibInterface: 'gateway', accountId: '', portfolioId: '', thsBookType: 'common', brokerAccountId: '', queryId: '', scheduleKind: 'daily', scheduleTime: '21:00', scheduleMinutes: '15', enabled: true, host: '127.0.0.1', port: '33333', tls: false, tradeEnvironment: 'REAL', tradeMarket: 'HK', currency: 'HKD', gatewayUrl: connector === 'ib' ? 'https://localhost:5000/v1/api' : '', trustLocalGateway: false, mcpEndpoint: '', url: '', toolName: '', args: '{}', credentialRef: '' })
+      const ibInterfaceOf = row => (row?.connector === 'ib' && row?.transport === 'flex') ? 'flex' : 'gateway'
       const [choice, setChoice] = React.useState(reauth ? reauth.connector : (initialChoice || 'manual'))
       const [form, setForm] = React.useState(() => {
-        if (reauth) return { ...emptyForm(reauth.connector), ...(reauth.config || {}), name: reauth.label || '', lbInterface: reauth.connector === 'longbridge' ? (reauth.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp', futuInterface: reauth.connector === 'futu' ? (reauth.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp' }
+        if (reauth) return { ...emptyForm(reauth.connector), ...(reauth.config || {}), name: reauth.label || '', lbInterface: reauth.connector === 'longbridge' ? (reauth.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp', futuInterface: reauth.connector === 'futu' ? (reauth.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp', ibInterface: ibInterfaceOf(reauth) }
         return emptyForm(initialChoice && initialChoice !== 'manual' ? initialChoice : 'ths')
       })
       const [credentials, setCredentials] = React.useState({}), [sources, setSources] = React.useState([])
@@ -2783,7 +2784,7 @@ window.__ModuleLoader__.load({
       const disabled = busy || loading || !!working
       const act = async (key, fn) => { if (lock.current || busy || loading || !mounted.current) return; const version = generation.current; const current = () => mounted.current && generation.current === version; lock.current = true; setWorking(key); setError(''); setMessage(''); try { await fn(current) } catch(e) { if (current()) setError(e.message || '操作失败') } finally { lock.current = false; if (mounted.current) setWorking('') } }
       const invalidate = () => { generation.current++; setLogin(null); setAccounts([]); setDiscovered(false); setWarnings([]); setImported(null) }
-      const update = (key, value) => { setForm(old => ({ ...old, [key]: value, ...(['host','port','tls','tradeEnvironment','tradeMarket','currency','gatewayUrl','trustLocalGateway','lbInterface','futuInterface'].includes(key) ? { portfolioId: '', brokerAccountId: '' } : {}) })); if (['host','port','tls','tradeEnvironment','tradeMarket','currency','gatewayUrl','trustLocalGateway','lbInterface','futuInterface'].includes(key)) { invalidate(); if (!reauth) setAuth(null) } }
+      const update = (key, value) => { setForm(old => ({ ...old, [key]: value, ...(['host','port','tls','tradeEnvironment','tradeMarket','currency','gatewayUrl','trustLocalGateway','lbInterface','futuInterface','ibInterface','queryId'].includes(key) ? { portfolioId: '', brokerAccountId: '' } : {}) })); if (['host','port','tls','tradeEnvironment','tradeMarket','currency','gatewayUrl','trustLocalGateway','lbInterface','futuInterface','ibInterface','queryId'].includes(key)) { invalidate(); if (!reauth) setAuth(null) } }
       const choose = id => { if (disabled) return; setChoice(id); setForm(emptyForm(id)); setCredentials({}); invalidate(); if (!reauth) setAuth(null); setAuthFromList(false); setError(''); setMessage(''); setLogin(null) }
       const cleanCredentials = () => Object.fromEntries(Object.entries(credentials).filter(([, value]) => typeof value === 'string' && value.trim()))
       // 预填来源记录里的 schedule；旧记录只有 intervalMinutes 时按它回退。
@@ -2813,7 +2814,13 @@ window.__ModuleLoader__.load({
         if (choice === 'futu' && !mcp) Object.assign(source, { host: form.host.trim(), port: Number(form.port), tls: !!form.tls, tradeEnvironment: form.tradeEnvironment, tradeMarket: form.tradeMarket, currency: form.currency })
         if (choice === 'futu' && mcp && form.currency) source.currency = form.currency
         if (choice === 'fosun') source.gatewayUrl = form.gatewayUrl.trim()
-        if (choice === 'ib') Object.assign(source, { gatewayUrl: form.gatewayUrl.trim(), trustLocalGateway: !!form.trustLocalGateway })
+        if (choice === 'ib') {
+          if (form.ibInterface === 'flex') {
+            const queryId = Number(form.queryId)
+            if (!Number.isInteger(queryId) || queryId < 1) throw new Error('请填写 IBKR Flex Query ID（Portal 中 Flex 查询的正整数 ID）')
+            source.queryId = queryId
+          } else Object.assign(source, { gatewayUrl: form.gatewayUrl.trim(), trustLocalGateway: !!form.trustLocalGateway })
+        }
         if (choice === 'custom') { if (form.transport === 'http') Object.assign(source, { url: form.url.trim(), credentialRef: form.credentialRef.trim() || undefined }); else { let args; try { args = JSON.parse(form.args) } catch (_) { throw new Error('工具参数须为有效 JSON 对象') }; if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('工具参数须为 JSON 对象'); Object.assign(source, { toolName: form.toolName.trim(), args }) } }
         return source
       }
@@ -2826,6 +2833,7 @@ window.__ModuleLoader__.load({
           if (form.id && form.transport) return form.transport
           return 'mcp'
         }
+        if (choice === 'ib') return form.ibInterface === 'flex' ? 'flex' : 'native'
         return (choice === 'qieman' || choice === 'tiger' || ((choice === 'longbridge' && form.lbInterface === 'mcp') || (choice === 'futu' && form.futuInterface === 'mcp')) ? 'mcp' : 'native')
       }
       const authSettings = () => {
@@ -2833,7 +2841,13 @@ window.__ModuleLoader__.load({
         if (choice === 'futu' && form.futuInterface === 'mcp') { if (form.currency) out.currency = form.currency }
         if (choice === 'futu' && form.futuInterface !== 'mcp') Object.assign(out, { host: form.host.trim(), port: Number(form.port), tls: !!form.tls, tradeEnvironment: form.tradeEnvironment, tradeMarket: form.tradeMarket, currency: form.currency })
         if (choice === 'fosun' && form.gatewayUrl.trim()) out.gatewayUrl = form.gatewayUrl.trim().replace(/\/+$/,'')
-        if (choice === 'ib') Object.assign(out, { gatewayUrl: form.gatewayUrl.trim(), trustLocalGateway: !!form.trustLocalGateway })
+        if (choice === 'ib') {
+          if (form.ibInterface === 'flex') {
+            const queryId = Number(form.queryId)
+            if (!Number.isInteger(queryId) || queryId < 1) throw new Error('请填写 IBKR Flex Query ID（Portal 中 Flex 查询的正整数 ID）')
+            out.queryId = queryId
+          } else Object.assign(out, { gatewayUrl: form.gatewayUrl.trim(), trustLocalGateway: !!form.trustLocalGateway })
+        }
         return out
       }
       const occupied = a => state.ledger.holdings.some(x => x.accountId === a.id) || state.ledger.trades.some(x => x.accountId === a.id) || (state.ledger.historyEvents || []).some(x => x.accountId === a.id)
@@ -2869,6 +2883,7 @@ window.__ModuleLoader__.load({
         if (!auth && choice === 'qieman' && !credentials.apiKey && !credentials.bearerToken && login?.status !== 'ready') throw new Error('请先完成且慢浏览器授权（账户与资产工具只对 OAuth 授权开放）')
         if (!auth && choice === 'tiger' && !credentials.accessToken) throw new Error('请先完成老虎浏览器授权')
         if (!auth && choice === 'fosun' && !(credentials.apiKey && credentials.privateKey && credentials.serverPublicKey) && login?.status !== 'ready') throw new Error('请先扫码开通，或填入 API Key（ak_ 开头）、客户端私钥与服务端公钥')
+        if (!auth && choice === 'ib' && form.ibInterface === 'flex' && !credentials.flexToken) throw new Error('请先在 IBKR Portal 生成 Flex Token 并粘贴到本页（Flex Queries → Flex Web Service Configuration）')
         const out = await requestAuth()
         if (!current()) return
         applyAuth(out)
@@ -2887,7 +2902,7 @@ window.__ModuleLoader__.load({
         return sources.find(s => s.connector === choice && String(s[choice === 'ths' ? 'portfolioId' : 'brokerAccountId']) === String(account.id) && (choice !== 'ths' || (s.thsBookType || 'common') === (account.thsType || 'common')) && (choice !== 'futu' || (s.tradeEnvironment || 'REAL') === form.tradeEnvironment))
       }
       const openImported = source => act('open-source', async current => { const r = await get('sources'); if (!current()) return; accept(r); const latest = r.sources?.find(s => s.id === source.id); if (latest) edit(latest); else throw new Error('此账户状态已变化，请重新读取账户列表') })
-      const formFromAuth = target => ({ ...emptyForm(target.connector), ...(target.config || {}), name: target.label || '', lbInterface: target.connector === 'longbridge' ? (target.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp', futuInterface: target.connector === 'futu' ? (target.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp' })
+      const formFromAuth = target => ({ ...emptyForm(target.connector), ...(target.config || {}), name: target.label || '', lbInterface: target.connector === 'longbridge' ? (target.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp', futuInterface: target.connector === 'futu' ? (target.transport === 'mcp' ? 'mcp' : 'sdk') : 'mcp', ibInterface: ibInterfaceOf(target) })
       // Reuse a saved login instead of forcing another browser authorization.
       const pickAuthorization = target => act('pick-auth', async current => {
         const found = await post('sources/auth/accounts', { authId: target.id })
@@ -3036,7 +3051,7 @@ window.__ModuleLoader__.load({
       const edit = source => { setChoice(source.connector); setForm({ ...emptyForm(source.connector), ...source, lbInterface: source.connector === 'longbridge' ? (source.transport === 'mcp' ? 'mcp' : 'sdk') : emptyForm(source.connector).lbInterface, futuInterface: source.connector === 'futu' ? (source.transport === 'mcp' ? 'mcp' : 'sdk') : emptyForm(source.connector).futuInterface, args: JSON.stringify(source.args || {}, null, 2), ...scheduleFields(source) }); setCredentials({}); invalidate(); setLogin(null); setMessage('凭据留空将保留已保存的凭据。'); setError('') }
       React.useEffect(() => { if (mode === 'edit' && editSource) edit(editSource) }, [])
       const safeSource = source => {
-        const allowed = ['id','name','connector','transport','accountId','intervalMinutes','schedule','enabled','portfolioId','thsBookType','host','port','tls','tradeEnvironment','tradeMarket','currency','brokerAccountId','mcpEndpoint','gatewayUrl','trustLocalGateway','url','toolName','args','credentialRef']
+        const allowed = ['id','name','connector','transport','accountId','intervalMinutes','schedule','enabled','portfolioId','thsBookType','host','port','tls','tradeEnvironment','tradeMarket','currency','brokerAccountId','mcpEndpoint','gatewayUrl','trustLocalGateway','queryId','url','toolName','args','credentialRef']
         return Object.fromEntries(allowed.filter(key => source[key] !== undefined).map(key => [key,source[key]]))
       }
       const sync = source => act('sync:' + source.id, async current => { await post('sources/sync', { id: source.id }); if (!current()) return; await reload(); if (!current()) return; const r = await get('sources'); if (!current()) return; accept(r); setMessage('「' + source.name + '」已同步，请核对来源警告与行情日期。') })
@@ -3080,7 +3095,7 @@ window.__ModuleLoader__.load({
         qieman: '盈米 / 且慢官方 MCP。点「浏览器授权」用且慢账号登录，插件通过官方 OAuth（动态注册 + PKCE + 本机回环）获取长期凭据并自动续期，读取总账户 / 子账户的基金持仓、资产与收益。且慢不提供逐笔流水，历史记录可用账单文件补录。',
         tiger: '老虎官方远程 MCP（mcp.tigerfintech.com）。点「浏览器授权」登录老虎账户、勾选全部 5 项权限并选择授权账户；官方 OAuth（动态注册 + PKCE + 本机回环）与官方客户端同款。授权记录最长 15 天，到期后重新授权一次即可。无需安装 OpenD。',
         fosun: '复星证券 / 星财富官方 OpenAPI（默认网关 openapi.fosunxcz.com）。点「扫码开通」，用星财富 App 扫码完成授权，插件本机生成密钥对并自动保存 API Key、服务端公钥与客户端私钥；之后按官方 ECDH + 签名 + AES-GCM 协议读取账户、持仓、现金与资金流水。',
-        ib: '需先启动并登录官方 IB Client Portal Gateway。本插件使用其账户接口；本地自签名证书须明确勾选信任。',
+        ib: '两种接入：本机 Client Portal Gateway（需启动并登录官方网关，本地自签名证书须明确勾选信任）；或 IBKR Flex Web Service（粘贴 Portal 生成的 Flex Token 与 Query ID，只读日终报表，可回补历史流水）。',
         custom: '高级选项：连接标准化持仓快照接口或已有只读 MCP 工具。请勿将密钥写入 URL 或工具参数。',
       }
       return h('div', { className: 'wealth-source-panel' },
@@ -3179,7 +3194,15 @@ window.__ModuleLoader__.load({
             h('div', { className: 'wealth-source-fields', style: { marginTop: 12 } },
               field('OpenAPI 网关地址（默认官方网关）', 'gatewayUrl', { type: 'url', placeholder: 'https://openapi.fosunxcz.com', autoComplete: 'off' })),
             h('small', { style: { display: 'block', marginTop: 10, color: t.sub, fontSize: 11 } }, '扫码后插件在本机生成密钥对并自动保存三元组（API Key、服务端公钥、本机私钥）——私钥只存在你电脑的加密库里，页面不显示、也不需要手动输入。平台型 Key（fsk_ 等）不适用于 OpenAPI。')) : null,
-          choice === 'ib' ? h('div', { className: 'wealth-source-fields', style: { marginTop: 18 } }, field('Client Portal Gateway URL', 'gatewayUrl', { type: 'url' }), check('信任本机 Gateway 的自签名证书', 'trustLocalGateway')) : null,
+          choice === 'ib' ? h('div', { style: { marginTop: 18 } },
+            selectField('接入方式', 'ibInterface', [['gateway','本机 Client Portal Gateway（浏览器登录网关）'],['flex','IBKR Flex Web Service（Flex Token + Query ID）']]),
+            form.ibInterface === 'flex' ? h('div', null,
+              h('div', { className: 'wealth-source-fields', style: { marginTop: 12 } },
+                field('Flex Query ID（正整数）', 'queryId', { type: 'number', min: 1, step: 1, placeholder: 'Portal 中 Flex 查询的 ID' }),
+                secret('Flex Token（整段粘贴）', 'flexToken')),
+              h('small', { style: { display: 'block', marginTop: 8, color: t.sub, fontSize: 11, lineHeight: 1.7 } },
+                '在 IBKR Portal「Performance & Reports → Flex Queries」开通 Flex Web Service：生成 Flex Token，选择 Activity 查询（需包含 Positions、Cash Report、Trades=Executions、Cash Transactions、Corporate Actions 章节）。Token 不经手任何云端，只存在本机加密库；报表为日终数据，非实时。')) :
+              h('div', { className: 'wealth-source-fields', style: { marginTop: 12 } }, field('Client Portal Gateway URL', 'gatewayUrl', { type: 'url' }), check('信任本机 Gateway 的自签名证书', 'trustLocalGateway'))) : null,
           choice !== 'custom' ? h('div', { style: { marginTop: 18 } },
             h('button', { style: T.btn(t, false), disabled: disabled || ['opening','waiting'].includes(login?.status), onClick: discover }, (working === 'accounts' || working === 'adopt') ? '读取中…' : auth ? '读取/更新账户' : choice === 'ths' ? '登录并读取账本' : '授权并读取账户'),
             form.id ? h('div', { style: { marginTop: 12, color: t.sub, fontSize: 12 } }, '来源账户：' + form[accountKey]) : null,

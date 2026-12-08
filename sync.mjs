@@ -477,7 +477,7 @@ export function createSyncService(ctx, options = {}) {
   }
   function existingImport(source, secrets) {
     const key = fingerprint(source,secrets)
-    return config.read().find(s=>s.connector === source.connector && (s.transport === 'native' || s.transport === 'mcp') && (s.remoteFingerprint || fingerprint(s,vault.get(s.authId || s.id))) === key)
+    return config.read().find(s=>s.connector === source.connector && ['native','mcp','flex'].includes(s.transport) && (s.remoteFingerprint || fingerprint(s,vault.get(s.authId || s.id))) === key)
   }
   async function listAccounts(input, credentials = {}) {
     if (!plain(input)) throw bad('请选择独立账户连接来源')
@@ -775,7 +775,7 @@ export function createSyncService(ctx, options = {}) {
     if (source.connector === 'ths' && all.some(s=>s.id !== source.id && s.connector === 'ths' && s.portfolioId === source.portfolioId && String(s.thsBookType || 'common') === source.thsBookType)) throw bad('该同花顺账本已绑定，重复连接会重复计算资产')
     const accountIdentity = s => JSON.stringify([s.connector,s.thsBookType || 'common',s.portfolioId,s.brokerAccountId,s.tradeEnvironment,s.tradeMarket])
     if (previous && source.transport === 'native' && accountIdentity(previous) !== accountIdentity(source) && db.holdings.some(h=>h.syncSourceId === source.id)) throw bad('已有持仓的连接不可更换来源账户或市场；请为新账户创建独立连接')
-    const identity = s => JSON.stringify([s.connector,s.transport,s.thsBookType || 'common',s.portfolioId,s.url,s.toolName,s.args,s.credentialRef,s.brokerAccountId,s.host,s.port,s.tls,s.tradeEnvironment,s.tradeMarket,s.currency,s.gatewayUrl,s.trustLocalGateway,s.mcpEndpoint])
+    const identity = s => JSON.stringify([s.connector,s.transport,s.thsBookType || 'common',s.portfolioId,s.url,s.toolName,s.args,s.credentialRef,s.brokerAccountId,s.host,s.port,s.tls,s.tradeEnvironment,s.tradeMarket,s.currency,s.gatewayUrl,s.trustLocalGateway,s.mcpEndpoint,s.queryId])
     if (previous && identity(previous) !== identity(source) && db.holdings.some(h=>h.syncSourceId === source.id)) throw bad('已有持仓的连接不可更换来源标识或端点；请创建独立连接')
     if (previous && (identity(previous) !== identity(source) || Object.keys(incomingSecrets).length)) {
       Object.assign(source, {lastStatus:'never',lastSuccessAt:null,lastAttemptAt:null,lastError:null,warnings:[],warningDetails:[],coverage:null,queriedAt:null,uploadedAt:null,quoteDate:null,needsReauth:false,failCount:0,...(identity(previous) !== identity(source) ? {uploadedAtWatermark:null,quoteDateWatermark:null} : {uploadedAtWatermark:previous.uploadedAtWatermark || previous.uploadedAt || null,quoteDateWatermark:previous.quoteDateWatermark || previous.quoteDate || null})})
@@ -844,8 +844,10 @@ export function createSyncService(ctx, options = {}) {
       if (previous) return resultFor(previous)
       const abort = new AbortController(); aborts.add(abort)
       const timer = setTimeout(()=>abort.abort(), timeoutMs('connect', input.transport));timer.unref?.()
+      // ib 的 flex 通道按注册表原样分发；其余保持旧的 mcp/native 归一。
+      const transport = input.transport === 'flex' ? 'flex' : input.transport === 'mcp' ? 'mcp' : 'native'
       try {
-        const found = await listAccounts({...input,transport:(input.transport === 'mcp' ? 'mcp' : 'native')},credentials)
+        const found = await listAccounts({...input,transport},credentials)
         const selected = found.accounts.filter(a=>String(a.id) === remoteId)
         if (selected.length !== 1) throw bad('所选账户不属于当前登录或选择不唯一，请重新读取来源账户')
         if (disposed || abort.signal.aborted) throw bad('账户导入已中止')
@@ -858,11 +860,11 @@ export function createSyncService(ctx, options = {}) {
         const {account} = applyOp(ledger,'account.upsert',{name,type:'broker',currency,note:'从'+entry.name+'导入'})
         account.externalAccountId = remoteId;account.connector = input.connector
         // 新导入未指定计划时由 saveSource 默认成每天 21:00。
-        const sourceInput = {...input,name:String(input.name || entry.name+' · '+name).trim(),accountId:account.id,transport:(input.transport === 'mcp' ? 'mcp' : 'native'),enabled:input.enabled !== false}
+        const sourceInput = {...input,name:String(input.name || entry.name+' · '+name).trim(),accountId:account.id,transport,enabled:input.enabled !== false}
         // 先建账户与来源，再尝试首次读取：上游慢或临时失败时账户照常出现，错误显示在账户上，由自动同步/手动同步重试。
         let staged = ledger, snapshot = null, firstError = null
         try {
-          const raw = await fetchSnapshot({...input,transport:(input.transport === 'mcp' ? 'mcp' : 'native')},abort.signal,secrets)
+          const raw = await fetchSnapshot({...input,transport},abort.signal,secrets)
           if (disposed || abort.signal.aborted) throw bad('账户导入已中止')
           // 目录核验同样是先联网、后写账本；失败降级为待确认，不影响首次导入。
           const catalog = await resolveCatalogInput(raw, { catalogFetch, known: knownCatalogKeys(ledger) })
