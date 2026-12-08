@@ -45,10 +45,12 @@ test('fingerprint parts are assembled per connector exactly as the pre-refactor 
   // flex 通道：queryId 参与指纹（不同 Flex 查询是不同数据源）；token 不参与。
   assert.deepEqual(CONNECTORS.ib.fingerprintParts({ brokerAccountId: 'U1', queryId: 123456 }, { flexToken: 'tok' }), ['ib', 'U1', '', '', '', '', '123456'])
   assert.deepEqual(CONNECTORS.ib.fingerprintParts({ brokerAccountId: 'U1', queryId: 'not-a-number' }, {}), ['ib', 'U1', '', '', '', ''])
+  // 嘉信：appKey 参与指纹（换 App 就是另一个数据源），令牌不参与（重新授权不产生新来源）。
+  assert.deepEqual(CONNECTORS.schwab.fingerprintParts({ brokerAccountId: '12345678' }, { appKey: 'K1', accessToken: 'A' }), ['schwab', '12345678', '', '', '', '', 'K1'])
 })
 
 test('registry keys and display metadata are complete and unique', () => {
-  assert.deepEqual([...CONNECTOR_IDS], ['ths', 'futu', 'longbridge', 'qieman', 'tiger', 'fosun', 'ib'])
+  assert.deepEqual([...CONNECTOR_IDS], ['ths', 'futu', 'longbridge', 'qieman', 'tiger', 'fosun', 'ib', 'schwab'])
   assert.equal(new Set(CONNECTOR_IDS).size, CONNECTOR_IDS.length)
   for (const entry of Object.values(CONNECTORS)) {
     for (const field of ['id', 'label', 'name', 'description', 'defaultTransport', 'accountIdField', 'fingerprintParts', 'connectCurrency', 'transports']) {
@@ -88,7 +90,7 @@ test('per-transport timeouts keep the historical literal values', () => {
 test('transport inference matches the pre-refactor rules', () => {
   assert.equal(resolveAuthTransport('ths', 'mcp'), 'mcp')
   assert.equal(resolveAuthTransport('ths', undefined), 'native')
-  for (const id of ['fosun', 'ib']) assert.equal(resolveAuthTransport(id, 'mcp'), 'native', id)
+  for (const id of ['fosun', 'ib', 'schwab']) assert.equal(resolveAuthTransport(id, 'mcp'), 'native', id)
   assert.equal(resolveAuthTransport('qieman', 'native'), 'mcp')
   assert.equal(resolveAuthTransport('tiger', undefined), 'mcp')
   assert.equal(resolveAuthTransport('futu', 'mcp'), 'mcp')
@@ -97,7 +99,7 @@ test('transport inference matches the pre-refactor rules', () => {
   assert.equal(resolveAuthTransport('longbridge', undefined), 'native')
   assert.equal(resolveSaveTransport('ths', 'mcp'), 'mcp')
   assert.equal(resolveSaveTransport('ths', undefined), 'native')
-  for (const id of ['fosun', 'ib']) assert.equal(resolveSaveTransport(id, 'mcp'), 'native', id)
+  for (const id of ['fosun', 'ib', 'schwab']) assert.equal(resolveSaveTransport(id, 'mcp'), 'native', id)
   assert.equal(resolveSaveTransport('qieman', 'native'), 'mcp')
   assert.equal(resolveSaveTransport('tiger', undefined), 'mcp')
   assert.equal(resolveSaveTransport('futu', 'mcp'), 'mcp')
@@ -124,12 +126,13 @@ test('getConnectorStatus output is byte-identical to the pre-refactor catalogue'
     { id:'tiger',label:'老虎证券',available:true,transport:'mcp',description:'老虎官方远程 MCP；浏览器设备码授权后自动续期，读取账户、持仓、现金与成交。' },
     { id:'fosun',label:'复星证券',available:true,transport:'native',description:'复星财富 / 星财富官方 OpenAPI；填写开放平台网关、API Key 与密钥对。' },
     { id:'ib',label:'Interactive Brokers',available:true,transport:'native',description:'IB 官方 Client Portal Gateway；需要在官方网关完成登录。' },
+    { id:'schwab',label:'嘉信理财',available:true,transport:'native',description:'嘉信官方 Trader API（只读）；OAuth 2.0 浏览器授权，refresh token 7 天后需重新授权。' },
     { id:'custom',label:'通用 API / MCP',available:true,transport:'bridge',description:'高级选项：标准持仓快照 API 或已配置的 MCP 读工具。' },
   ])
 })
 
 test('adapter modules never import the registry (dependency is one-way)', () => {
-  for (const file of ['ths-client.mjs', 'ths-mcp.mjs', 'brokers-sdk.mjs', 'lb-mcp.mjs', 'futu-mcp.mjs', 'qieman-mcp.mjs', 'tiger-mcp.mjs', 'fosun-client.mjs', 'ib-client.mjs', 'ib-flex.mjs', 'credentials.mjs']) {
+  for (const file of ['ths-client.mjs', 'ths-mcp.mjs', 'brokers-sdk.mjs', 'lb-mcp.mjs', 'futu-mcp.mjs', 'qieman-mcp.mjs', 'tiger-mcp.mjs', 'fosun-client.mjs', 'ib-client.mjs', 'ib-flex.mjs', 'schwab-client.mjs', 'schwab-login.mjs', 'schwab-tls.mjs', 'credentials.mjs']) {
     assert.doesNotMatch(readFileSync(new URL('./' + file, import.meta.url), 'utf8'), /connector-registry/, file)
   }
 })

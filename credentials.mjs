@@ -16,6 +16,9 @@ const FIELDS = {
   // IB：native Gateway 会话不落凭据；flex 通道的 Flex Token 存加密 vault
   // （queryId 是非秘密配置，保存在 source 配置里，不进凭据库）。
   ib:['flexToken'],
+  // 嘉信：应用级钥匙（appKey/appSecret）+ OAuth 令牌（accessToken/refreshToken）
+  // 一并存加密库；authGrantedAt 记录首次授权时间，refresh token 的 7 天硬过期从它起算。
+  schwab:['appKey','appSecret','accessToken','refreshToken','clientId','authGrantedAt','accessExpiresAt'],
   custom:[],
 }
 const bad = message => new OpError('bad-request', message)
@@ -69,6 +72,8 @@ export function createCredentialStore(dir = DATA_DIR) {
       if(connector==='finapi')return !!value.token
       if(connector==='westock')return !!value.accessToken
       if(connector==='ib')return !!value.flexToken
+      // 嘉信：应用钥匙 + OAuth 令牌齐备才算已授权（7 天后过期由 needsReauth 兜）。
+      if(connector==='schwab')return !!value.appKey && !!value.accessToken && !!value.refreshToken
       return false
     },
   }

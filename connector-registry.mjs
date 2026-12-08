@@ -12,6 +12,10 @@ import { listTigerAccounts, fetchTigerSnapshot, refreshTigerToken, fetchTigerHis
 import { listFosunAccounts, fetchFosunSnapshot, fetchFosunHistory } from './fosun-client.mjs'
 import { listIbAccounts, fetchIbSnapshot } from './ib-client.mjs'
 import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory } from './ib-flex.mjs'
+import {
+  listSchwabAccounts, fetchSchwabSnapshot, fetchSchwabHistory,
+  refreshSchwabAuth, schwabTokenFields, schwabNeedsRefresh, isRefreshTokenExpired, SCHWAB_REAUTH_MESSAGE,
+} from './schwab-client.mjs'
 
 export const bad = message => new OpError('bad-request', message)
 const secretKey = /^(?:password|secret|token|api[_-]?key|cookie|authorization|access[_-]?token|refresh[_-]?token)$/i
@@ -464,6 +468,74 @@ export const CONNECTORS = {
         },
         auth: {
           validate: secrets => secrets.flexToken ? null : '请先在 IBKR Portal 生成 Flex Token 并粘贴到本插件',
+        },
+      },
+    },
+  },
+  schwab: {
+    id: 'schwab',
+    label: '嘉信理财',
+    name: '嘉信理财',
+    description: '嘉信官方 Trader API（只读）；OAuth 2.0 浏览器授权，refresh token 7 天后需重新授权。',
+    defaultTransport: 'native',
+    accountIdField: 'brokerAccountId',
+    // 授权页即凭据投递目标（App Key/Secret 决定令牌发往哪里）：改动必须重新授权。
+    configRequiresReauth: true,
+    // appKey 是应用身份的一部分：换 App 就是另一个数据源。appSecret/令牌不参与指纹，
+    // 重新授权（换令牌）不会让已导入账户被识别成新来源。
+    fingerprintParts(source, secrets = {}) {
+      return ['schwab', String(source.brokerAccountId || ''), '', '', '', '', secrets.appKey || secrets.clientId || '']
+    },
+    connectCurrency: accountCurrency(false),
+    // 浏览器授权拿到的令牌先落 pending 槽，授权创建时消费（与 futu/tiger 同口径）。
+    auth: { pendingSlot: 'pending-schwab', pendingFields: ['accessToken'], pendingTransports: ['native'], pendingScope: 'scoped' },
+    transports: {
+      native: {
+        listAccounts: listSchwabAccounts,
+        fetchSnapshot: fetchSchwabSnapshot,
+        fetchHistory: fetchSchwabHistory,
+        timeoutMs: TRANSPORT_TIMEOUT_MS.native,
+        authConfig(raw) {
+          // 账户币种：trader/v1 的持仓与流水不带币种，按账户结算币种记账，绝不跨币种加总。
+          const currency = String(raw.currency || 'USD').toUpperCase()
+          if (!/^[A-Z]{3}$/.test(currency)) throw bad('嘉信账户币种无效')
+          return { currency }
+        },
+        sourceFields(input) {
+          const currency = String(input.currency || 'USD').toUpperCase()
+          if (!/^[A-Z]{3}$/.test(currency)) throw bad('嘉信账户币种无效')
+          return { currency }
+        },
+        auth: {
+          // 应用钥匙缺失时连授权页都打不开；令牌缺失同样是待授权。
+          validate: secrets => (!secrets.appKey || !secrets.appSecret) ? '请先填写嘉信 App Key 与 App Secret（开发者 App 凭据）'
+            : (!secrets.accessToken || !secrets.refreshToken) ? '请先完成嘉信浏览器授权'
+            : null,
+          // 30 分钟 access token 自动续期；续期单飞去重（refreshSchwabAuth），避免并发刷新用废旧令牌。
+          refresh: async ({ refreshToken, signal, secrets, deps } = {}) => {
+            const source = secrets || {}
+            const now = Date.now()
+            if (isRefreshTokenExpired(source, now)) {
+              // 7 天硬过期：本地直接给出可命中 isAuthFailure 的文案，不发必然失败的请求。
+              throw new Error(SCHWAB_REAUTH_MESSAGE)
+            }
+            const token = await refreshSchwabAuth({
+              appKey: source.appKey, appSecret: source.appSecret, refreshToken,
+              authGrantedAt: source.authGrantedAt, now, signal, deps: deps || {},
+            })
+            return { ...token, observedAt: new Date(now).toISOString(), appKey: source.appKey, appSecret: source.appSecret }
+          },
+          // 续期写回：accessToken + 到期时间；服务端轮换 refresh token 时以新值为准，
+          // 没回就沿用旧值（vault.set 是合并语义）。authGrantedAt 首次授权后永不重置。
+          tokenFields: (token, previous = {}) => schwabTokenFields(token, previous),
+          // 30 分钟 access token：到期前（留 5 分钟提前量）主动续期，不靠失败试探。
+          needsRefresh: secrets => schwabNeedsRefresh(secrets),
+          // refresh token 已满 7 天：横幅立即提示重新授权，不必等一次注定失败的同步。
+          expired: secrets => isRefreshTokenExpired(secrets || {}),
+          reprobeBound: true,
+          historyGuard: secrets => (!secrets.accessToken || !secrets.refreshToken)
+            ? '嘉信未授权，请先完成浏览器授权'
+            : null,
         },
       },
     },

@@ -44,7 +44,8 @@ flowchart LR
 | 同花顺投资账本 | 官方「资金流水」接口（get_money_history）：股票账本为买卖、回购、派息、缴税、新股/配债入账，基金账本（爱基金/理财）为申购、定投、赎回、分红、转入/转出；另适配含交易记录工作表的 Excel 及 CSV/TSV | 银证转账等银行侧记录不在接口内；持仓接口不能推导历史成交；接口金额恒为正数，方向按业务类型判定；基金流水常无 vid，按经济要素+次数弱去重 |
 | 富途 | OpenD 真实账户历史成交，核验账户/环境/市场，订单元数据确定币种；官方 MCP 另行读取 account_fills_history（按市场分页）+ account_cash_logs（出入金、股息、利息、费税），deal_id 作成交编号、cash_change 已带符号 | 没有完整资金/分红历史（MCP 现金流水可补一部分）；模拟账户 OpenD 接口不支持；未提供费用不等于零；MCP 无标的资金流水需资金币种或多市场推断 |
 | 长桥 | 官方 MCP（授权码兑换 Token）：history_executions 成交 + cash_flow 资金流水（出入金、股息、利息、费用、税）；SDK 路径为分段历史成交 + 当日成交，订单详情确定方向/币种 | 单次 SDK 结果不是无限分页；不同通道无法拆分时拒绝；MCP 资金流水无业务编号，按经济要素+次数弱去重；成交行缺币种时按市场推断并告警 |
-| IB | 可识别格式的成交/资金 CSV/TSV 文件；Flex Web Service（粘贴 Flex Token + Query ID）：Trades=Executions 成交、Cash Transactions（出入金/分红/利息/费税）、Corporate Actions（拆股/送股等，仅留档） | Flex 与 Gateway 会话不通用，须单独开通并生成令牌；单请求日期覆盖 ≤365 天，超范围按窗口分段且有请求预算（耗尽即停并如实报告水位）；Flex 是日终报表，当日业务须等报告生成；Trades 必须 LoD=Executions，订单/批次汇总行跳过并告警；公司行动不改现金与持仓，现金部分以 Cash Transactions 为准；自动回补首次只回看约两年，更早年份用「历史回补」按区间手动补 |
+| IB | 可识别格式的成交/资金 CSV/TSV 文件；Flex Web Service（粘贴 Flex Token + Query ID）：Trades=Executions 成交、Cash Transactions（出入金/分红/利息/费税）、Corporate Actions（拆股/送股等，仅留档） |
+| 嘉信理财 (Schwab) | 官方 Trader API `GET /accounts/{hash}/transactions`：TRADE（含佣金/SEC/TAF 等费用项）、DIVIDEND_OR_INTEREST、ACH/EFT 与 WIRE 出入金、费税；`activityId` 作去重主键 | 单请求窗口 ≤1 年（官方限制），超窗分段且有请求预算；Trader API 不返回逐笔币种，按账户结算币种记账且不跨币种加总；**refresh token 自首次授权起 7 天硬过期、无法续期，未重新授权时自动同步会暂停**；不含公司行动的持仓调整；只读，无任何下单接口 |
 
 富途历史接口无文档化 cursor，日期必须明确。文档中的 90 天为省略参数时的默认范围，不宣称历史最多 90 天。读取遵守请求预算，校验响应头及大整数 ID；有成交修正、空头或不支持的业务时明确失败，改用核对后的账单。费用是订单级总额，当前逐笔成交费用保留未知，不把总费用复制到每次部分成交。
 
@@ -69,6 +70,7 @@ IB Flex 通道已实现（`ib-flex.mjs`，事项 53 之后独立接入）：用�
 - [同花顺交易数据文件指引](https://tzzb.10jqka.com.cn/m/datateachinfo.html)
 - [富途历史成交](https://openapi.futunn.com/futu-api-doc/en/trade/get-history-order-fill-list.html) / [结构](https://openapi.futunn.com/futu-api-doc/en/trade/trade.html) / [订单费用](https://openapi.futunn.com/futu-api-doc/en/trade/order-fee-query.html)
 - [长桥历史成交](https://open.longportapp.com/docs/trade/execution/history_executions) / [当日成交](https://open.longportapp.com/docs/trade/execution/today_executions) / [订单详情](https://open.longportapp.com/docs/trade/order/order_detail)
+- [嘉信 Trader API](https://developer.schwab.com/products/trader-api--individual) / [OAuth 与 7 天令牌说明](https://github.com/alexgolec/schwab-py/blob/main/docs/auth.rst) / [App 审核状态与回调地址](https://github.com/alexgolec/schwab-py/blob/main/docs/getting-started.rst)
 - [IB Flex 配置](https://www.ibkrguides.com/clientportal/performanceandstatements/flex3.htm) / [限速与错误](https://www.ibkrguides.com/clientportal/performanceandstatements/flex3error.htm) / [可用历史](https://www.ibkrguides.com/clientportal/performanceandstatements/flex.htm) / [成交字段](https://ibkrguides.com/reportingreference/reportguide/tradesfq.htm)
 
 ## 对账单导入（券商官方账单文件，0.9.13）

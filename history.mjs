@@ -102,6 +102,7 @@ export function createHistoryService(options = {}) {
     if (source.connector==='longbridge' && source.transport==='mcp') return {apiAvailable:true,description:'读取长桥官方 MCP 的历史成交与资金流水（存入取出、股息等）；未成交订单与费用分摊仍需账单补录'}
     if (source.connector==='longbridge') return {apiAvailable:true,description:'读取长桥历史成交；分段获取并核验账户通道，非成交流水仍需账单补录'}
     if (source.connector==='ib' && source.transport==='flex') return {apiAvailable:true,description:'读取 IBKR Flex Web Service 的成交（Executions）、资金流水（出入金/分红/利息/费税）与公司行动；Flex 为日终报表，当日业务须等报表生成，超过 365 天按窗口分段回补'}
+    if (source.connector==='schwab') return {apiAvailable:true,description:'读取嘉信 Trader API 的成交与资金流水（分红/利息、ACH/EFT 出入金、费税）；单请求窗口 ≤1 年、超出按窗口分段，未授权（refresh token 满 7 天）时自动同步会暂停'}
     if (source.connector==='ib') return {apiAvailable:false,description:'现有 Gateway 持仓接口不提供完整历史流水；请导出成交/资金账单上传，或改用 Flex 通道（粘贴 Flex Token）回补'}
     if (source.connector==='ths') return {apiAvailable:true,description:'读取同花顺投资账本资金流水（买卖、回购、派息、缴税、入账）；银证转账等银行侧记录仍需文件补录。基金账本支持申购、定投、赎回、分红与转入转出记录'}
     return {apiAvailable:false,description:'此来源暂不支持历史 API，请通过导出的 Excel / CSV 账单文件回补'}
@@ -185,6 +186,11 @@ export function createHistoryService(options = {}) {
         if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
       }
       if(source.connector==='ib' && source.transport==='flex') {
+        const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-730)
+        if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
+      }
+      // 嘉信：单请求窗口 ≤1 年、每次回补有窗口预算，首次也只回看约两年，更早用「历史回补」按区间手动补。
+      if(source.connector==='schwab') {
         const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-730)
         if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
       }

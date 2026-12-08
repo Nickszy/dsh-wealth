@@ -354,6 +354,14 @@ export function createSyncService(ctx, options = {}) {
     const sources = config.read().map(s=>{
       const authId = s.authId || s.id
       const record = {...s, authId, credentialsConfigured:vault.configured(authId,s.connector), ...(s.lastStatus === 'syncing' && !inFlight.has(s.id) ? {lastStatus:'error',lastError:'上次同步中断，可重新同步'} : {}), syncing:inFlight.has(s.id)}
+      // 硬过期的凭据（嘉信 refresh token 满 7 天）主动标 needsReauth：横幅据此出现，
+      // 不必等一次同步失败才暴露——到期后自动同步本来也不会成功。
+      const expiry = getConnector(s.connector)?.transports[s.transport]?.auth?.expired
+      if (expiry) {
+        try {
+          if (expiry(vault.get(authId)) === true) record.needsReauth = true
+        } catch { /* 凭据库不可读时不阻塞列表 */ }
+      }
       // 数据新鲜度：统一的「多久没更新 + 原因 + 下一步」，界面与每日摘要共用同一口径。
       return {...record, freshness: freshnessOf(record, { now: now() })}
     })
@@ -394,15 +402,16 @@ export function createSyncService(ctx, options = {}) {
   // so two concurrent syncs do not invalidate each other.
   const refreshing = new Map()
   async function refreshSecrets(source, secrets) {
-    // 只有注册了续期函数的 MCP transport（富途/且慢/老虎）才自动续期。
+    // 只有注册了续期函数的 transport（富途/且慢/老虎的 MCP，嘉信的 native）才自动续期。
     const auth = getConnector(source.connector)?.transports[source.transport]?.auth
     if (!auth?.refresh) return null
-    if (!secrets.refreshToken || !secrets.clientId) return null
+    // clientId 是 OAuth 客户端的续期参数；嘉信把应用钥匙存在 appKey 里，没有 clientId。
+    if (!secrets.refreshToken || (!secrets.clientId && !secrets.appKey)) return null
     const owner = source.authId || source.id
     let work = refreshing.get(owner)
     if (!work) {
       work = (async () => {
-        const token = await auth.refresh({ refreshToken: secrets.refreshToken, clientId: secrets.clientId, signal: AbortSignal.timeout(20000) })
+        const token = await auth.refresh({ refreshToken: secrets.refreshToken, clientId: secrets.clientId, secrets, signal: AbortSignal.timeout(20000) })
         if (!token || !token.accessToken) return null
         // previous=secrets：续期响应偶尔不回 clientId，写回时沿用旧值。
         const fields = auth.tokenFields(token, secrets)
@@ -416,10 +425,19 @@ export function createSyncService(ctx, options = {}) {
     return fields ? { ...secrets, ...fields } : null
   }
   async function withAuthRefresh(source, fn, initialSecrets) {
-    const secrets = initialSecrets || secretsFor(source)
+    let secrets = initialSecrets || secretsFor(source)
+    // 主动续期（短命令牌的来源）：嘉信的 access token 只有 30 分钟，到期前留提前量换新，
+    // 不靠一次失败去试探。alreadyRefreshed 保证同一来源每次调用最多主动续一次。
+    const proactive = getConnector(source.connector)?.transports[source.transport]?.auth?.needsRefresh
+    let alreadyRefreshed = false
+    if (proactive?.(secrets) === true) {
+      const renewed = await refreshSecrets(source, secrets).catch(() => null)
+      if (renewed) { secrets = renewed; alreadyRefreshed = true }
+    }
     try { return await fn(secrets) }
     catch (error) {
       if (!isAuthFailure(String(error?.message || error))) throw error
+      if (alreadyRefreshed) throw error // 刚续过还失败：多半是refresh token 本身失效，不再重复撞墙
       let refreshed = null, refreshError = null
       try { refreshed = await refreshSecrets(source, secrets) } catch (refreshFailure) { refreshError = refreshFailure }
       if (!refreshed) {
@@ -609,13 +627,14 @@ export function createSyncService(ctx, options = {}) {
         if (missing) throw bad('新登录账号不包含已绑定账本，请为新账号创建授权')
       }
     }
-    // A fresh Futu/Longbridge token can belong to a different login. Do not silently
-    // repoint an authorization that already has imported sub-accounts.
-    if (existing && (Object.keys(pending).length || Object.keys(typed).length) && transport === 'mcp' && transportImpl.auth?.reprobeBound) {
+    // A fresh Futu/Longbridge/Schwab token can belong to a different login. Do not
+    // silently repoint an authorization that already has imported sub-accounts:
+    // re-authorization only replaces credentials, never re-imports accounts.
+    if (existing && (Object.keys(pending).length || Object.keys(typed).length) && (transport === 'mcp' || connector === 'schwab') && transportImpl.auth?.reprobeBound) {
       const bound = config.read().filter(s => (s.authId || s.id) === id)
       if (bound.length) {
-        const probe = { ...authSettings, connector, transport:'mcp', authId:id }
-        const signal = AbortSignal.timeout(180000)
+        const probe = { ...authSettings, connector, transport, authId:id }
+        const signal = AbortSignal.timeout(transport === 'mcp' ? 180000 : 45000)
         const result = options.listAccounts ? await options.listAccounts(probe,secrets,signal) : await transportImpl.listAccounts(probe,secrets,signal)
         const missing = bound.find(s => !result.accounts.some(a => String(a.id) === String(s[entry.accountIdField])))
         if (missing) throw bad('新授权不包含已绑定的账户，请为新账号创建授权')
