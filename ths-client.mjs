@@ -1,10 +1,9 @@
-import { normalizeSnapshot } from './snapshot-schema.mjs'
+import { normalizeSnapshot, infoWarning } from './snapshot-schema.mjs'
 
 // Endpoint/form contracts and v3 cookie encoding adapted from dsh-ths-holdings
 // (MIT); see THS-NOTICE.txt. This module has no DSH or plugin runtime imports.
 // v2.3 警告分级：价格/市值/上传时间等数据质量警告标 info（SAFE_PARTIAL 同族），
 // 展示文本（message）保持既有字符串原样，warningDetails 里携带结构化分级。
-const infoWarning = (code, message) => ({ code, severity: 'info', message })
 const BASE = 'https://tzzb.10jqka.com.cn/caishen_httpserver/tzzb/caishen_fund/'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36'
 export class ThsError extends Error {
@@ -241,9 +240,10 @@ async function fundSnapshot(post, source, id, deps) {
   }
   // onwayfund 是在途申购（份额尚未确认，确认后才会出现在 fund 行里；行内 onway/onway_amount/
   // unconf_count 已标注在途金额），clearfund 是已清仓的残留记录。两者都不是已确认持仓，
-  // 跳过它们不会漏删活跃持仓，因此 complete 保持不变；只在出现时留告警。
+  // 跳过它们不会漏删活跃持仓，因此 complete 保持不变；只在出现时留 info 级告警——
+  // 活跃持仓一份不少，把来源标成「部分成功」会与 full 覆盖自相矛盾。
   for (const key of ['onwayfund', 'clearfund']) {
-    if (Array.isArray(data[key]) && data[key].length) warnings.push('THS_FUND_SKIPPED:' + key + ':' + data[key].length)
+    if (Array.isArray(data[key]) && data[key].length) warnings.push(infoWarning('THS_FUND_SKIPPED', 'THS_FUND_SKIPPED:' + key + ':' + data[key].length))
   }
   // 水位只认净值日期：trans_date 会逐日前进（周末也走），用它会让水位跑到任何未来快照之前。
   sourceTotals.quoteDate = sourceTotals.quoteDate || null

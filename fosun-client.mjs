@@ -10,6 +10,7 @@ import {
 } from 'node:crypto'
 
 import { cashSignOf, isFlowKind } from './model.mjs'
+import { infoWarning } from './snapshot-schema.mjs'
 
 const fail = (message) => { throw new Error(message) }
 const text = (value) => {
@@ -389,7 +390,7 @@ export async function fetchFosunSnapshot(source, secrets, signal, deps = {}) {
   const profit = findNumberFields(summary, PROFIT_FIELDS)
   if (profit !== null) sourceTotals.holdingProfit = profit
   const priced = holdings.filter((h) => h.market !== 'CASH').every((h) => h.manualPrice != null)
-  if (!priced) warnings.push('部分证券缺少现价，按成本暂估')
+  if (!priced) warnings.push(infoWarning('PRICE_UNAVAILABLE', '部分证券缺少现价，按成本暂估'))
 
   return {
     holdings,

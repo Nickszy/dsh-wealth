@@ -15,6 +15,7 @@
 // than being guessed at. Zero new dependencies, no native compilation.
 import http from 'node:http'
 import https from 'node:https'
+import { infoWarning } from './snapshot-schema.mjs'
 
 const FLEX_BASE_URL = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService'
 const USER_AGENT = 'dsh-wealth-flex/1.0 (Node.js; read-only statements)'
@@ -387,7 +388,7 @@ function position(row, account, warnings) {
   const symbol = nonempty(row.symbol) ? row.symbol.trim() : `CONID-${conid}`
   const avgCost = row.costBasisPrice == null || row.costBasisPrice === '' ? null : numeric(row.costBasisPrice, '持仓成本价')
   const manualPrice = row.markPrice == null || row.markPrice === '' ? null : numeric(row.markPrice, '持仓市价')
-  if (manualPrice === null) warnings.push(`PRICE_UNAVAILABLE: IBKR:${conid}; Flex 报表未提供该合约市价`)
+  if (manualPrice === null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE: IBKR:${conid}; Flex 报表未提供该合约市价`))
   return {
     symbol, name: [row.description, row.symbol, symbol].find(nonempty)?.trim() || symbol,
     market: 'IBKR', assetClass: classes[row.assetClass], currency: currency(row.currency),

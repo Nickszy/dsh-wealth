@@ -4,6 +4,7 @@ import {mkdtempSync,rmSync,readFileSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createSyncService,mergeSnapshot,snapshotContentHash,sourceStore} from './sync.mjs'
+import {fetchLongbridgeSnapshot} from './brokers-sdk.mjs'
 import {applyOp} from './store.mjs'
 const row=(symbol='00700',extra={})=>({symbol,name:'测试标的',market:'HK',assetClass:'stock',currency:'HKD',qty:100,avgCost:300,manualPrice:400,...extra})
 const snapshot=(holdings=[row()],extra={})=>({holdings,complete:true,warnings:[],queriedAt:'2026-11-07T00:00:00Z',uploadedAt:null,quoteDate:null,...extra})
@@ -172,6 +173,55 @@ test('sync status is partial only for degraded warnings or incomplete coverage',
  warnings=[]
  const g=setup({fetchSnapshot:async()=>snapshot([row()],{coverage:{stock:'partial'}})}),src2=g.add()
  assert.equal((await g.service.sync(src2.id)).source.lastStatus,'partial')
+})
+// 回归（2026-12-08 负责人反馈）：长桥原生快照三段全 full，却因为一条「本轮没有现价、
+// 按成本暂估」的提示被判成 partial。这类估值口径提示必须是 info：数据齐全就是 ok。
+test('a fully covered snapshot with only valuation notices ends ok, never partial',async()=>{
+ const notices=[
+  {code:'QUOTE_DATE_UNAVAILABLE',severity:'info',message:'Longbridge snapshot contains no common quote date'},
+  {code:'PRICE_UNAVAILABLE',severity:'info',message:'PRICE_UNAVAILABLE: stockPositions provides no quote; valuation may use a cost estimate until a quote is supplied'},
+ ]
+ const f=setup({fetchSnapshot:async()=>snapshot([row()],{coverage:{stock:'full',fund:'full',cash:'full'},warnings:notices})}),src=f.add()
+ const r=await f.service.sync(src.id)
+ assert.equal(r.source.lastStatus,'ok')
+ assert.deepEqual(r.source.coverage,{stock:'full',fund:'full',cash:'full'})
+ assert.equal(r.source.warningDetails.filter(d=>d.severity==='degraded').length,0)
+ // 下一轮行情补上后提示消失，状态仍是 ok（无需任何状态迁移）。
+ const g=setup({fetchSnapshot:async()=>snapshot([row()],{coverage:{stock:'full',fund:'full',cash:'full'},warnings:[notices[0]]})}),src2=g.add()
+ const next=await g.service.sync(src2.id)
+ assert.equal(next.source.lastStatus,'ok')
+ assert.deepEqual(next.source.warningDetails.map(d=>d.code),['QUOTE_DATE_UNAVAILABLE'])
+})
+// 真降级场景仍然必须是 partial：某段 failed / 段覆盖不全 / 行被跳过（degraded 警告）。
+test('real degradation still ends partial: failed segment, partial segment or a degraded warning',async()=>{
+ const failed=setup({fetchSnapshot:async()=>snapshot([row()],{coverage:{stock:'full',fund:'failed',cash:'full'},warnings:[{code:'PRICE_UNAVAILABLE',severity:'info',message:'缺现价'}]})}),s1=failed.add()
+ assert.equal((await failed.service.sync(s1.id)).source.lastStatus,'partial')
+ const partialSegment=setup({fetchSnapshot:async()=>snapshot([row()],{coverage:{stock:'full',cash:'partial'}})}),s2=partialSegment.add()
+ assert.equal((await partialSegment.service.sync(s2.id)).source.lastStatus,'partial')
+ const skipped=setup({fetchSnapshot:async()=>snapshot([row()],{coverage:{stock:'full',fund:'full',cash:'full'},warnings:['THS_POSITION_SKIPPED:UNSUPPORTED_MARKET:9:00700']})}),s3=skipped.add()
+ assert.equal((await skipped.service.sync(s3.id)).source.lastStatus,'partial')
+})
+// 端到端复现负责人 2026-12-08 的现场：真实长桥原生适配器产出的快照（stock/fund/cash
+// 三段全 full，stockPositions 不带现价）走完整 runSync 后必须是 ok，不是「部分成功」。
+test('end to end: a real Longbridge native snapshot with no quotes ends ok',async()=>{
+ const D=(s)=>({toString:()=>s,valueOf:()=>{throw new Error('Decimal valueOf forbidden')}})
+ const data={
+  stockPositions:{channels:[{accountChannel:'cash',positions:[{symbol:'AAPL.US',symbolName:'Apple',market:1,currency:'USD',quantity:D('2.5'),costPrice:D('110.25')}]}]},
+  fundPositions:{channels:[{accountChannel:'cash',positions:[{symbol:'HK00001234',symbolName:'Fund',currency:'HKD',holdingUnits:D('3'),costNetAssetValue:D('1.2'),currentNetAssetValue:D('1.5')}]}]},
+  accountBalance:[{currency:'HKD',totalCash:D('9999'),netAssets:D('999999'),marginCall:D('0'),cashInfos:[{currency:'HKD',availableCash:D('100'),frozenCash:D('20'),settlingCash:D('-10'),withdrawCash:D('50')},{currency:'USD',availableCash:D('40'),frozenCash:D('1'),settlingCash:D('2'),withdrawCash:D('30')}]}],
+ }
+ const ctx={close(){}}
+ for(const name of Object.keys(data))ctx[name]=async()=>data[name]
+ // 真实适配器输出（不是手写快照）：runSync 拿到的就是它。
+ const f=setup({fetchSnapshot:()=>fetchLongbridgeSnapshot({brokerAccountId:'cash'},{appKey:'k',appSecret:'s',accessToken:'t'},undefined,{createLongbridgeContext:()=>ctx,now:()=>0})})
+ const src=f.add()
+ const r=await f.service.sync(src.id)
+ assert.equal(r.source.lastStatus,'ok',JSON.stringify(r.source.warningDetails))
+ assert.deepEqual(r.source.coverage,{stock:'full',fund:'full',cash:'full'})
+ assert.equal(r.source.complete,true)
+ assert.deepEqual(r.source.warningDetails.map(d=>[d.code,d.severity]),[['QUOTE_DATE_UNAVAILABLE','info'],['PRICE_UNAVAILABLE','info']])
+ // 缺现价时持仓仍按成本估值入库（不是丢行）。
+ assert.equal(r.ledger.holdings.length,4)
 })
 test('connectSource computes initial status by warning severity and persists v2 fields',async()=>{
  const f=setup({

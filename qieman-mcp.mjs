@@ -9,6 +9,7 @@
 // market exposes Chinese names while the docs list the English function names.
 import { createHash, randomBytes } from 'node:crypto'
 import { createMcpHttpClient, mcpAuthHeaders, pickTool } from './mcp-http.mjs'
+import { infoWarning } from './snapshot-schema.mjs'
 
 export const QIEMAN_DEFAULT_ENDPOINT = 'https://stargate.yingmi.com/mcp/v2'
 export const QIEMAN_OAUTH_ENDPOINT = 'https://stargate-partner.yingmi.com/mcp/v2/oauth/qieman'
@@ -194,8 +195,9 @@ function fundRowToHolding(row, warnings) {
   let nav = number(pick(row, NAV_FIELDS))
 
   if ((shares === null || shares <= 0) && amount !== null && nav !== null && nav > 0) shares = amount / nav
-  // 零份额是正常状态，不代表覆盖缺失。
-  if (shares === null || !(shares > 0)) { warnings.push(`QIEMAN_ZERO_SHARES:${code} 份额为 0 或缺失，已跳过`); return { holding: null } }
+  // 零份额是已清仓的正常状态（不影响覆盖，info）；份额缺失是真的看不到仓位规模（degraded）。
+  if (shares === null) { warnings.push(`QIEMAN_MISSING_SHARES:${code} 份额缺失，已跳过`); return { holding: null } }
+  if (!(shares > 0)) { warnings.push(infoWarning('QIEMAN_ZERO_SHARES', `QIEMAN_ZERO_SHARES:${code} 份额为 0，视为已清仓`)); return { holding: null } }
   if (nav === null && amount !== null) nav = amount / shares
   if (nav !== null && !(nav > 0)) nav = null
 
@@ -301,7 +303,8 @@ export async function fetchQiemanSnapshot(source, secrets, signal, deps = {}) {
         accountTotal = flat.total
         payload = read.payload
         if (!rows.length) warnings.push(`QIEMAN_SUB_ACCOUNT_EMPTY:${subName}`)
-        if (rows.length) warnings.push('且慢子账户视图不含成本与收益，成本未知，收益显示为空；总账户视图才有完整成本')
+        // 成本未知只影响收益展示口径（v2.1 起缺成本行照常入库），基金份额本身是完整的：info。
+        if (rows.length) warnings.push(infoWarning('QIEMAN_SUB_ACCOUNT_COST_UNAVAILABLE', '且慢子账户视图不含成本与收益，成本未知，收益显示为空；总账户视图才有完整成本'))
       } else {
         coverage.fund = 'failed'
       }
@@ -368,7 +371,7 @@ export async function fetchQiemanSnapshot(source, secrets, signal, deps = {}) {
     if (dayProfit !== null) sourceTotals.dayProfit = dayProfit
 
     // 且慢 tracks fund shares, not a cash account; 盈米宝 is itself a fund product.
-    if (holdings.some((h) => h.manualPrice == null)) warnings.push('部分基金缺少最新净值，按要求成本暂估')
+    if (holdings.some((h) => h.manualPrice == null)) warnings.push(infoWarning('PRICE_UNAVAILABLE', '部分基金缺少最新净值，按要求成本暂估'))
 
     return {
       holdings,

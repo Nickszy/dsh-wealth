@@ -118,8 +118,8 @@ test('且慢 sub-account reads funds from the asset tree by account name', async
   assert.deepEqual(snapshot.holdings.map(h => h.symbol).sort(), ['000051', '000071'])
   assert.deepEqual(snapshot.holdings.map(h => h.qty).sort((a, b) => a - b), [181.98, 1339.45])
   assert.equal(snapshot.sourceTotals.totalAsset, 29801.66)
-  assert.ok(snapshot.warnings.some(w => /子账户视图不含成本/.test(w)))
-  assertSnapshotContract(snapshot, { complete: true })
+  const normalized = assertSnapshotContract(snapshot, { complete: true, severity: { QIEMAN_SUB_ACCOUNT_COST_UNAVAILABLE: 'info' } })
+  assert.ok(normalized.warnings.some(w => /子账户视图不含成本/.test(w)))
 })
 
 test('且慢 fails clearly without holdings tools or API key', async () => {
@@ -179,10 +179,11 @@ test('且慢 snapshot contract: unknown cost imports the row with null avgCost; 
     },
   )
   const snapshot = await fetchQiemanSnapshot({}, SECRETS, undefined, deps)
-  const normalized = assertSnapshotContract(snapshot, { complete: true })
+  const normalized = assertSnapshotContract(snapshot, { complete: true, severity: { QIEMAN_ZERO_SHARES: 'info' } })
   assert.equal(normalized.holdings.find(h => h.symbol === '000002').avgCost, null)
-  assert.ok(!snapshot.warnings.some(w => /QIEMAN_COST_/.test(w)), '缺成本不再伪造或跳过')
-  assert.ok(snapshot.warnings.some(w => /QIEMAN_ZERO_SHARES/.test(w)))
+  assert.ok(!normalized.warnings.some(w => /QIEMAN_COST_/.test(w)), '缺成本不再伪造或跳过')
+  // 零份额是已清仓的正常状态：提示保留，但属于 info（不影响覆盖，也不把来源打成 partial）。
+  assert.ok(normalized.warnings.some(w => /QIEMAN_ZERO_SHARES:000003/.test(w)))
   assert.deepEqual(normalized.coverage, { fund: 'full' })
 })
 

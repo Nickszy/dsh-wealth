@@ -1,6 +1,7 @@
 // Standalone read-only official SDK adapters. Verified npm tarballs:
 // futu-api@10.12.7208 (main.js, proto.js); longport@4.3.7 (index.d.ts).
 // No environment credential loading, SDK subscriptions, unlocks, or order calls.
+import { infoWarning } from './snapshot-schema.mjs'
 export const BROKER_SDK_VERSIONS = Object.freeze({ 'futu-api': '10.12.7208', longport: '4.3.7' })
 const fail = (message) => { throw new Error(message) }
 function text(v, field) { if (typeof v !== 'string' || !v.trim()) fail(`${field} is required`); return v.trim() }
@@ -154,7 +155,7 @@ export async function fetchFutuSnapshot(source, secrets, signal, deps = {}) {
       const symbol = text(p.code, 'Futu position code')
       if (!/^[A-Z0-9.\-]+$/i.test(symbol) || /\d{6}[CP]\d/i.test(symbol)) fail('Futu derivative position is unsupported')
       // Missing quotes are a quality issue only: warn and keep manualPrice null, never affect coverage.
-      if (p.price == null) warnings.push(`PRICE_UNAVAILABLE:${symbol}`)
+      if (p.price == null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE:${symbol}`))
       // v2.1: unknown/invalid cost imports as null, never a fabricated zero and never a dropped row.
       const costValid = p.costPriceValid !== false && p.costPriceValid !== 0 && p.averageCostPriceValid !== false
       holdings.push({ symbol, name: typeof p.name === 'string' && p.name.trim() ? p.name : symbol, market: m, assetClass: 'stock', currency: ftCurrency(p.currency), qty, avgCost: costValid ? cost(p.costPrice, 'Futu position cost') : null, manualPrice: p.price == null ? null : numeric(p.price, 'Futu position price') })
@@ -239,13 +240,17 @@ export async function fetchLongbridgeSnapshot(source, secrets, signal, deps = {}
       if (/\d{6}[CP]\d/i.test(symbol)) fail('Longbridge option positions are unsupported')
       holdings.push({ symbol, name: typeof p.symbolName === 'string' && p.symbolName.trim() ? p.symbolName : symbol, market, assetClass: 'stock', currency: currency(p.currency), qty, avgCost: cost(p.costPrice, 'Longbridge stock cost'), manualPrice: null })
     }
-    if (holdings.length) warnings.push('PRICE_UNAVAILABLE: stockPositions provides no quote; valuation may use a cost estimate until a quote is supplied')
+    // stockPositions 本身不返回现价，本来就只能按成本估值；这是「口径提示」，不是降级：
+    // 与下面缺 NAV 的 PRICE_UNAVAILABLE:{symbol} 同级（info）。留给 degraded 的是真正的
+    // 缺失/裁剪（某段 failed、现金明细不全、行被跳过）。条件按「本轮有没有缺价的行」判断，
+    // 下一轮拿到现价后这条自动消失，语义与改动前一致。
+    if (holdings.some((h) => h.manualPrice == null)) warnings.push(infoWarning('PRICE_UNAVAILABLE', 'PRICE_UNAVAILABLE: stockPositions provides no quote; valuation may use a cost estimate until a quote is supplied'))
     for (const p of funds.find((c) => c.accountChannel === id)?.positions ?? []) {
       const qty = numeric(p.holdingUnits, 'Longbridge fund holdingUnits')
       if (qty === 0) continue
       const symbol = text(p.symbol, 'Longbridge fund symbol')
       // Missing NAV is a quality issue only: warn and keep manualPrice null, never affect coverage.
-      if (p.currentNetAssetValue == null) warnings.push(`PRICE_UNAVAILABLE:${symbol}`)
+      if (p.currentNetAssetValue == null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE:${symbol}`))
       holdings.push({ symbol, name: typeof p.symbolName === 'string' && p.symbolName.trim() ? p.symbolName : symbol, market: 'FUND', assetClass: 'fund', currency: currency(p.currency), qty, avgCost: cost(p.costNetAssetValue, 'Longbridge fund cost'), manualPrice: p.currentNetAssetValue == null ? null : numeric(p.currentNetAssetValue, 'Longbridge fund NAV') })
     }
     if (balances) {

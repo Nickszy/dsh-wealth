@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { BROKER_SDK_VERSIONS, listFutuAccounts, fetchFutuSnapshot, listLongbridgeAccounts, fetchLongbridgeSnapshot } from './brokers-sdk.mjs'
 import { assertSnapshotContract, assertNoCrossCurrencySum } from './snapshot-contract.mjs'
+import { normalizeSnapshot } from './snapshot-schema.mjs'
 
 const ID = '18446744073709551610'
 const futuSource = { host: '127.0.0.1', port: 33333, tls: false, brokerAccountId: ID, tradeEnvironment: 'REAL', tradeMarket: 'HK', currency: 'HKD' }
@@ -119,8 +120,34 @@ test('Longbridge normalizes Decimal positions, NAV and native cash without conve
   assert.deepEqual(out.coverage, { stock: 'full', fund: 'full', cash: 'full' })
   assert.equal('complete' in out, false)
   assert.equal(out.quoteDate, null)
-  assert.match(out.warnings.join(), /cost estimate/)
+  assert.match(normalizeSnapshot(out).warnings.join(), /cost estimate/)
   assert.deepEqual(f.calls, ['stockPositions', 'fundPositions', 'accountBalance', 'close'])
+})
+// 回归：长桥原生快照的「stockPositions 不返回现价」只是估值口径提示，不能把
+// 「三段全 full」的数据标成部分成功。同一快照里 QUOTE_DATE_UNAVAILABLE 也必须是 info。
+test('Longbridge native stockPositions quote notice is info: coverage all-full stays an ok run', async () => {
+  const f = longbridgeFixture(), raw = await fetchLongbridgeSnapshot({ brokerAccountId: 'cash' }, lbSecrets, undefined, f.deps)
+  const normalized = normalizeSnapshot(raw)
+  assert.deepEqual(normalized.coverage, { stock: 'full', fund: 'full', cash: 'full' })
+  assert.equal(normalized.complete, true)
+  assert.deepEqual(normalized.warningDetails.filter(d => d.severity !== 'info'), [], 'no degraded warning may survive a fully covered snapshot')
+  assert.deepEqual(normalized.warningDetails.map(d => [d.code, d.severity]), [['QUOTE_DATE_UNAVAILABLE', 'info'], ['PRICE_UNAVAILABLE', 'info']])
+  assert.doesNotMatch(normalized.warnings.join(), /\[object Object\]/)
+  assert.deepEqual(f.calls, ['stockPositions', 'fundPositions', 'accountBalance', 'close'])
+})
+test('Longbridge native keeps holdings with cost-estimate valuation when stockPositions has no quote', async () => {
+  const f = longbridgeFixture(), raw = await fetchLongbridgeSnapshot({ brokerAccountId: 'cash' }, lbSecrets, undefined, f.deps)
+  const stock = raw.holdings.find(h => h.symbol === 'AAPL.US')
+  assert.equal(stock.manualPrice, null)
+  assert.equal(stock.avgCost, 110.25, 'the row still imports with its cost so the ledger can value it')
+  assert.equal(stock.qty, 2.5)
+  assert.equal(raw.coverage.stock, 'full')
+  // 提示只在「本轮有持仓没有现价」时出现：没有股票持仓（例如当日已清仓）时不再出现。
+  const empty = longbridgeFixture()
+  empty.data.stockPositions.channels[0].positions = []
+  const again = normalizeSnapshot(await fetchLongbridgeSnapshot({ brokerAccountId: 'cash' }, lbSecrets, undefined, empty.deps))
+  assert.deepEqual(again.warningDetails.map(d => d.code), ['QUOTE_DATE_UNAVAILABLE'])
+  assert.deepEqual(again.coverage, { stock: 'full', fund: 'full', cash: 'full' })
 })
 test('Longbridge lists explicit accountChannels and rejects ambiguous cash scope', async () => {
   const f = longbridgeFixture(); f.data.stockPositions.channels.push({ accountChannel: 'margin', positions: [] })

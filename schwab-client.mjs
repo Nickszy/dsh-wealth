@@ -27,6 +27,7 @@
 import http from 'node:http'
 import https from 'node:https'
 import { createHash } from 'node:crypto'
+import { infoWarning } from './snapshot-schema.mjs'
 
 export const SCHWAB_AUTHORIZE_URL = 'https://api.schwabapi.com/v1/oauth/authorize'
 export const SCHWAB_TOKEN_URL = ['https://api.schwabapi.com', 'v1', 'oauth', 'token'].join('/')
@@ -451,7 +452,7 @@ function positionRow(row, { account, currency, warnings, cashRows }) {
   const marketValue = optionalNumber(row.marketValue, '持仓市值 marketValue')
   let manualPrice = null
   if (marketValue !== null) manualPrice = marketValue / qty
-  if (manualPrice === null) warnings.push(`PRICE_UNAVAILABLE: SCHWAB:${symbol}; 嘉信未提供该标的市值，当前市价未知`)
+  if (manualPrice === null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE: SCHWAB:${symbol}; 嘉信未提供该标的市值，当前市价未知`))
   // 稳定身份优先级：CUSIP（同日同名证券的央行码）> instrumentId（券商内部编号）> 代码。
   const identity = text(instrument.cusip) || (instrument.instrumentId != null && String(instrument.instrumentId).trim() !== '' ? String(instrument.instrumentId).trim() : '') || symbol
   return {

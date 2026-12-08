@@ -11,6 +11,7 @@
 // Tiered advisor structures needing /portfolio/subaccounts are not supported.
 import http from 'node:http'
 import https from 'node:https'
+import { infoWarning } from './snapshot-schema.mjs'
 
 const DEFAULT_TIMEOUT = 30000
 const MAX_PAGES = 100
@@ -156,7 +157,7 @@ function position(row, accountId, warnings) {
   // v2.1: IB normally supplies avgCost; when it is absent the row still imports with null cost.
   const avgCost = row.avgCost == null ? null : numeric(row.avgCost, 'position average cost')
   const manualPrice = row.mktPrice == null ? null : numeric(row.mktPrice, 'position market price')
-  if (manualPrice === null) warnings.push(`PRICE_UNAVAILABLE: IBKR:${conid}; current market price is unavailable`)
+  if (manualPrice === null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE: IBKR:${conid}; current market price is unavailable`))
   return {
     symbol, name: [row.name, row.contractDesc, symbol].find(nonempty).trim(),
     // Currency is not geography. Preserve broker identity until a verified

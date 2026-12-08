@@ -8,6 +8,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { cashSignOf, isFlowKind, canonicalMarket, marketCurrency } from './model.mjs'
 import { withLongbridge } from './brokers-sdk.mjs'
+import { infoWarning } from './snapshot-schema.mjs'
 // Execution-row validation shared with the native Futu history lives in futu-mcp.mjs.
 // Importing the adapter (never the dispatcher) keeps the graph one-way:
 // history-provider -> registry -> adapters.
@@ -379,7 +380,8 @@ async function fetchQuotes(mcp, symbols, warnings) {
     }
     return map
   } catch (error) {
-    warnings.push('LB_MCP_QUOTE_UNAVAILABLE:' + (error?.message || 'quote failed'))
+    // 行情是可选增强：调用失败只意味着本轮没有现价（随后按成本暂估），持仓与覆盖不受影响。
+    warnings.push(infoWarning('LB_MCP_QUOTE_UNAVAILABLE', 'LB_MCP_QUOTE_UNAVAILABLE:' + (error?.message || 'quote failed')))
     return new Map()
   }
 }
@@ -420,8 +422,9 @@ export async function fetchLongbridgeMcpSnapshot(source, secrets, signal, deps =
       const price = symbolQuotes.get(h.symbol)
       if (price != null) { h.manualPrice = price; priced++ }
     }
+    // 行情接口没返回价格只是「本轮没有现价、按成本暂估」，与原生通道同一口径：info，不降级。
     if (filtered.some(h => h.market !== 'CASH' && h.market !== 'FUND') && priced === 0) {
-      warnings.push('PRICE_UNAVAILABLE:长桥行情接口未返回价格，证券按成本价暂估')
+      warnings.push(infoWarning('PRICE_UNAVAILABLE', 'PRICE_UNAVAILABLE:长桥行情接口未返回价格，证券按成本价暂估'))
     }
     // 只有单一币种时才能由适配器求和；多币种直接省略合计（券商已折算的字段才原样保留）。
     const balanceRows = array(balance, 'account_balance')
@@ -439,7 +442,7 @@ export async function fetchLongbridgeMcpSnapshot(source, secrets, signal, deps =
       if (totalCash) sourceTotals.cash = totalCash
     }
     if ((!singleBalance && balanceRows.length > 1) || cashCurrencies.size > 1) {
-      warnings.push('LB_MCP_MIXED_CURRENCY_TOTALS:多币种资产总额不做汇率折算，已省略合计')
+      warnings.push(infoWarning('LB_MCP_MIXED_CURRENCY_TOTALS', 'LB_MCP_MIXED_CURRENCY_TOTALS:多币种资产总额不做汇率折算，已省略合计'))
     }
     const snapshot = {
       holdings: filtered.map(({ channel, ...rest }) => rest),
