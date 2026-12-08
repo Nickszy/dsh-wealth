@@ -8,6 +8,47 @@ window.__ModuleLoader__.load({
       try { const m = require('./freshness.mjs'); if (m && typeof m.needsReauth === 'function') return m } catch (_) { /* fall through */ }
       return { needsReauth() { return { needs: false, days: null, reasons: [] } } }
     })()
+    // 认证类失败判定：「上次同步失败」告警行里要不要就地给「重新授权」。
+    // 口径必须与后端 auth-errors.mjs 的 isAuthFailure 一致——只认凭据/会话本身失效的措辞；
+    // 空结果（「请确认授权账户内有资产」）、超时、限流、网络错误都不算，否则会把人推去
+    // 重走一遍登录，而问题根本不在凭据上。宿主暴露真实 CommonJS require 时直接用后端那份；
+    // 独立页面（web-app 的 require 只回 React）与测试桩下用下面的同口径实现兜底。
+    // reauth-ux.test.mjs 拿后端真实文案语料逐条对拍两份判定，防止措辞口径漂移。
+    const AUTH_FAILURE_PATTERNS = [
+      /\b40[13]\b/, // HTTP 401 / 403（403 是权限范围不足，需要重新授权才能修）
+      /unauthori[sz]ed/i,
+      /invalid[_\s-]?token/i,
+      /token\s+(?:expired|invalid|revoked)/i,
+      /re-?auth/i,
+      /认证失败/,
+      /凭据(?:无效|已?过期|失效)/,
+      /授权范围不足/,
+      /权限范围不足/,
+      /登录已失效/,
+      /请重新登录/,
+      /更新\s*Cookie/i,
+      /授权码(?:可能已)?过期/,
+      /授权码无效/,
+      /生成授权码/,
+      /授权已失效/,
+      /未授权/, // 「已授权」「授权账户」不会命中
+      /授权(?:已)?过期/,
+      /token\s*过期|令牌过期/,
+      /请(?:先)?(?:重新)?授权/,
+      /重新授权/,
+      /缺少\s*refresh\s*token/i,
+    ]
+    function clientIsAuthFailure(message) {
+      const text = String(message ?? '').trim()
+      if (!text) return false
+      return AUTH_FAILURE_PATTERNS.some((pattern) => pattern.test(text))
+    }
+    const authErrorsCjs = (() => {
+      try { const m = require('./auth-errors.mjs'); if (m && typeof m.isAuthFailure === 'function') return m } catch (_) { /* fall through */ }
+      return { isAuthFailure: clientIsAuthFailure }
+    })()
+    // 来源/授权上的报错既可能是字符串，也可能是 {message} 的旧快照；统一成一行文本再判定与展示。
+    const sourceErrorText = e => !e ? '' : typeof e === 'string' ? e : e.message || JSON.stringify(e)
     // ---------- i18n ----------
     // 运行时字典：叶子字符串命中文案即翻译（英文界面覆盖核心页面），
     // 未收录的长句保持原文，避免机器翻译误导。语言切换后整棵树重渲染。
@@ -556,13 +597,13 @@ window.__ModuleLoader__.load({
 
       const content = !state ? h('div', { className: 'wealth-empty', role: 'status' }, h('span', { className: 'wealth-empty-mark' }, '◈'), '正在整理数据中枢…')
         : tab === 'dashboard' ? h(Dashboard, { t, state, call, busy, navigate: setTab, openAccount, sources, authorizations, backfillItems, onReauth: goReauth })
-        : tab === 'accounts' ? (detailAccount ? h(AccountDetail, { key: detailAccount.id, t, state, call, busy, reload, accountId: detailAccount.id, back: () => setDetailId('') }) : h(AccountsHub, { t, state, call, busy, reload, openAccount }))
+        : tab === 'accounts' ? (detailAccount ? h(AccountDetail, { key: detailAccount.id, t, state, call, busy, reload, accountId: detailAccount.id, back: () => setDetailId(''), onReauth: goReauth }) : h(AccountsHub, { t, state, call, busy, reload, openAccount }))
         : tab === 'holdings' ? h(Holdings, { t, state, call, busy, reload })
         : tab === 'trades' ? h(Trades, { t, state, call, busy, openAccount })
         : tab === 'analysis' ? h(Analysis, { t, state, navigate: setTab })
         : tab === 'manual' ? h(ManualEntryHub, { t, state, call, busy, navigate: setTab })
         : tab === 'history' ? h(HistoryImport, { t, state, busy, reload })
-        : tab === 'connections' ? h(DataSources, { t, state, call, busy, reload, openAccounts: () => setTab('accounts'), openHistory: () => setTab('history') })
+        : tab === 'connections' ? h(DataSources, { t, state, call, busy, reload, openAccounts: () => setTab('accounts'), openHistory: () => setTab('history'), onReauth: goReauth })
         : tab === 'members' ? h('div', null, h(Members, { t }), h(SharingSection, { t, state }), h(ExternalMcpSection, { t, state }))
         : tab === 'audit' ? h(SharingSection, { t, state })
         : tab === 'life' ? h(LifeBills, { t, state })
@@ -618,6 +659,21 @@ window.__ModuleLoader__.load({
     function authNeedsReauth(auth, sources) {
       if (auth && typeof auth.requiresReauth === 'boolean') return { needs: auth.requiresReauth, days: auth.reauthDays ?? null }
       return freshnessCjs.needsReauth(auth || {}, Array.isArray(sources) ? sources : [])
+    }
+    // 这条错误本身是不是「凭据/会话失效」：决定「上次同步失败」行要不要就地给「重新授权」。
+    // 口径与后端 auth-errors.mjs 的 isAuthFailure 一致，超时 / 限流 / 网络 / 空结果一律为假。
+    function isReauthError(message) {
+      return authErrorsCjs.isAuthFailure(message)
+    }
+    // 「上次同步失败」行的就地重新授权目标：认证类失败 → 该来源绑定授权的 {authId, connector, label}；
+    // 其余失败 → null（不给按钮）。绑定 id 的口径与后端一致：source.authId，legacy 来源回退到来源自身 id。
+    function inlineReauthTarget(source, authorizations) {
+      if (!source) return null
+      if (!isReauthError(sourceErrorText(source.lastError))) return null
+      const authId = source.authId || source.id
+      if (!authId) return null
+      const auth = (Array.isArray(authorizations) ? authorizations : []).find((a) => a && a.id === authId) || null
+      return { authId, connector: auth?.connector || source.connector || null, label: auth?.label || null }
     }
     // 全局横幅数据：列出所有需要重新授权的授权（组件与测试共用同一纯函数）。
     // connector 名优先用该授权下最新来源的 connector（券商），回退到授权自身 connector。
@@ -1596,6 +1652,23 @@ window.__ModuleLoader__.load({
             h('div', { style: { fontSize: 11, color: t.sub, marginTop: 2 } }, '重新授权只更新登录凭据，已导入的账户与持仓原样保留，无需重新导入。')),
           h('button', { style: { ...T.btn(t, true), background: t.red, borderColor: t.red, whiteSpace: 'nowrap' }, onClick: () => onReauth && onReauth(item) }, '重新授权'))))
     }
+    // 「上次同步失败：…」告警行。认证类失败（凭据/会话失效）在同一行末尾就地带「重新授权」，
+    // 不必再往上找横幅；非认证类失败（超时 / 限流 / 网络 / 空结果）不给这个按钮——
+    // 重走登录修不好它，给按钮只会把人带去错误的方向。重试入口在各处已有的「立即同步」。
+    // 两处展示「上次同步失败」的位置（账户详情 / 数据源连接卡片）共用这一个组件，避免口径走散。
+    function SyncFailureAlert({ t, source, authorizations = [], onReauth, style }) {
+      const text = sourceErrorText(source && source.lastError)
+      if (!text) return null
+      const target = inlineReauthTarget(source, authorizations)
+      const body = h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'space-between' } },
+        h('div', { style: { minWidth: 0, flex: 1, lineHeight: 1.6 } }, '上次同步失败：' + text),
+        target ? h('button', {
+          style: { ...T.btn(t, true), background: t.red, borderColor: t.red, whiteSpace: 'nowrap', padding: '5px 11px', minHeight: 28, fontSize: 12 },
+          title: '只更新这条授权保存的登录凭据，已导入的账户与持仓原样保留',
+          onClick: () => onReauth && onReauth(target),
+        }, '重新授权') : null)
+      return h('div', { role: 'alert', style: { color: t.red, fontSize: 12, ...(style || {}) } }, body)
+    }
     function useAccountSync(reload, refreshSources) {
       const [syncing, setSyncing] = React.useState(''), [note, setNote] = React.useState(null)
       const run = async account => {
@@ -1617,7 +1690,6 @@ window.__ModuleLoader__.load({
         h('div', null, note.text, (note.warnings || []).length ? h('details', { style: { color: t.sub, marginTop: 6 } }, h('summary', { style: { cursor: 'pointer' } }, '同步提示 · ' + note.warnings.length + ' 项'), note.warnings.map((w, i) => h('div', { key: i, style: { marginTop: 4 } }, w))) : null),
         h('button', { style: { ...T.btn(t, false), padding: '2px 8px', minHeight: 26 }, onClick: onClose, 'aria-label': '关闭提示' }, '✕'))
     }
-    const sourceErrorText = e => !e ? '' : typeof e === 'string' ? e : e.message || JSON.stringify(e)
     const dateTimeText = v => { if (!v) return ''; const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('zh-CN', { hour12: false }) }
 
     function AccountForm({ t, account, call, busy, onDone }) {
@@ -1940,7 +2012,7 @@ window.__ModuleLoader__.load({
             h('button', { style: T.btn(t, false), onClick: closeModal }, '关闭'))) : null,
         modal?.kind === 'edit' ? h(EditAccountModal, { t, state, call, busy, reload, account: modal.account, source: sources.find((s) => s.accountId === modal.account.id), authorization: authorizations.find((x) => x.id === (sources.find((s) => s.accountId === modal.account.id)?.authId)), onClose: closeModal }) : null)
     }
-    function AccountDetail({ t, state, call, busy, reload, accountId, back }) {
+    function AccountDetail({ t, state, call, busy, reload, accountId, back, onReauth }) {
       const db = state.ledger, cur = state.summary.baseCurrency
       const account = db.accounts.find(a => a.id === accountId)
       const [sources, refreshSources, authorizations] = useSources()
@@ -2001,7 +2073,7 @@ window.__ModuleLoader__.load({
             brokerPnl != null ? metric('持有盈亏（券商）', fmtMoney(brokerPnl, cur), brokerPnl >= 0 ? t.green : t.red) : null,
             metric('最近同步', source ? (source.lastSuccessAt ? dateTimeText(source.lastSuccessAt) : '尚未同步') : '手动维护'),
             metric('流水已同步至', hs?.lastTo || (source ? '尚未同步' : '—')))),
-        source && ['error', 'failed'].includes(source.lastStatus) && source.lastError ? h('div', { role: 'alert', style: { ...T.card(t), color: t.red, marginBottom: 14, fontSize: 12 } }, '上次同步失败：' + sourceErrorText(source.lastError)) : null,
+        source && ['error', 'failed'].includes(source.lastStatus) && source.lastError ? h(SyncFailureAlert, { t, source, authorizations, onReauth, style: { ...T.card(t), marginBottom: 14 } }) : null,
         h(SyncNote, { t, note: sync.note, onClose: () => sync.setNote(null) }),
         h('nav', { className: 'wealth-subtabs', 'aria-label': '账户视图' }, subs.map(([id, name]) => h('button', { key: id, className: 'wealth-subtab', 'aria-current': sub === id ? 'page' : undefined, onClick: () => setSub(id) }, name))),
         sub === 'holdings' ? h(Holdings, { t, state, call, busy, accountId, reload }) :
@@ -2714,7 +2786,7 @@ window.__ModuleLoader__.load({
             billMsg ? h('div', { role: 'status', style: { fontSize: 11.5, color: billMsg.startsWith('已导入') ? t.green : t.red, marginTop: 6 } }, billMsg) : null))))
     }
 
-    function DataSources({ t, state, call, busy, reload, openAccounts, openHistory, mode, initialChoice, editSource, reauthAuth, authorizations = [], onDone }) {
+    function DataSources({ t, state, call, busy, reload, openAccounts, openHistory, mode, initialChoice, editSource, reauthAuth, authorizations = [], onDone, onReauth }) {
       const embedded = !!mode, reauth = reauthAuth || null
       const options = [
         ['manual', '文件导入', 'CSV / TSV 或粘贴表格', '↥'],
@@ -3290,7 +3362,7 @@ window.__ModuleLoader__.load({
             return h('article', { key: source.id, style: { ...T.card(t), marginBottom: 12 } },
               h('div', { style: { display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 16 } }, h('div', null, h('strong', null, source.name), h('div', { style: { color: t.sub, fontSize: 11, marginTop: 5 } }, (options.find(x => x[0] === source.connector)?.[1] || source.connector) + ' · ' + source.transport + ' → ' + (account?.name || '账户不存在'))), h('span', { style: { color: t.sub, fontSize: 11 } }, source.enabled ? '自动更新已启用' : '已停用')),
               h('div', { className: 'wealth-source-meta' }, [['状态',h('span', null, reauthTag ? h('span', null, status, reauthTag) : status, scheduleTag, freshTag)],['上次成功',dateText(source.lastSuccessAt)],['上次尝试',dateText(source.lastAttemptAt)],['上游上传',dateText(source.uploadedAt)],['行情日期',source.quoteDate || '来源未提供'],['凭据',source.credentialsConfigured ? '已配置' : '未配置 / 无需凭据']].map(([label,value]) => h('div', { key: label }, h('span', { style: T.label(t) }, label), h('span', { style: { fontSize: 11 } }, value)))),
-              source.lastError ? h('div', { role: 'alert', style: { color: t.red, fontSize: 12, marginTop: 10 } }, warningText(source.lastError)) : null,
+              source.lastError ? h(SyncFailureAlert, { t, source, authorizations, onReauth, style: { marginTop: 10 } }) : null,
               (source.warnings || []).map((w,i) => h('div', { key: i, style: { color: t.sub, fontSize: 11, marginTop: 7 } }, warningText(w))),
               h('div', { className: 'wealth-source-actions', style: { marginTop: 16 } }, h('button', { style: T.btn(t, true), disabled: disabled || source.lastStatus === 'syncing', onClick: () => sync(source) }, working === 'sync:' + source.id ? '同步中…' : '立即同步'), h('button', { style: T.btn(t, false), disabled: disabled || !account, onClick: () => openHistory(source.accountId) }, '补充历史流水'), h('button', { style: T.btn(t, false), disabled, onClick: () => edit(source) }, '编辑配置'), h('button', { style: T.btn(t, false), disabled, onClick: () => toggle(source) }, source.enabled ? '停用' : '启用'), h('button', { style: { ...T.btn(t, false), color: t.red }, disabled, onClick: () => remove(source) }, '移除')))
           })))

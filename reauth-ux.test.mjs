@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createSyncService } from './sync.mjs'
 import { needsReauth, reauthReasons } from './freshness.mjs'
+import { isAuthFailure } from './auth-errors.mjs'
 
 // 券商 MCP（老虎等）授权过期后的体验修复：全局「重新授权」横幅 + 原地换凭据不重导。
 // 后端为主：授权过期标记、同 authId 重新授权不改 id/绑定/账本、新登录不含已绑定子账户必须报错。
@@ -248,4 +249,136 @@ test('6d: the banner is driven by requiresReauth fields, lists every expired bro
 
   // 无过期授权时横幅不渲染。
   assert.equal(ReauthBanner({ t, items: [], onReauth: () => {} }), null, '无过期时不显示横幅')
+})
+
+// ---- 事项：认证失败就在「上次同步失败」行里给「重新授权」，不必回头找顶部横幅 ----
+
+// 抽出 client.js 顶部的认证判定块（AUTH_FAILURE_PATTERNS + clientIsAuthFailure +
+// authErrorsCjs + sourceErrorText）与它下游的两个纯函数。宿主 require 在测试里不存在，
+// authErrorsCjs 会落回 clientIsAuthFailure——正是独立页面（web-app）走的那条兜底路径。
+// client.js 顶部连续的一段：AUTH_FAILURE_PATTERNS + clientIsAuthFailure +
+// authErrorsCjs + sourceErrorText。测试里没有宿主 require，authErrorsCjs 会落回
+// clientIsAuthFailure——正是独立页面（web-app 的 require 只回 React）走的那条兜底路径。
+function loadInlineReauthPrelude(src) {
+  const start = src.indexOf('const AUTH_FAILURE_PATTERNS =')
+  assert.notEqual(start, -1, 'client.js 缺少 AUTH_FAILURE_PATTERNS')
+  const textLine = src.indexOf('const sourceErrorText =')
+  assert.notEqual(textLine, -1, 'client.js 缺少 sourceErrorText')
+  return src.slice(start, src.indexOf('\n', textLine))
+}
+
+function loadInlineReauthHelpers() {
+  const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const body = `${loadInlineReauthPrelude(src)}
+${extractFunction(src, 'isReauthError')}
+${extractFunction(src, 'inlineReauthTarget')}
+return { clientIsAuthFailure, isReauthError, inlineReauthTarget, sourceErrorText }`
+  return new Function(body)()
+}
+
+function loadSyncFailureAlert() {
+  const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  // 直接复用真实源码里的判定块，避免测试自造一份口径。
+  const prelude = loadInlineReauthPrelude(src)
+  const h = (type, props, ...children) => ({ type, props: props || {}, children })
+  const T = { btn: () => ({ padding: 0 }) }
+  const body = `${prelude}
+${extractFunction(src, 'isReauthError')}
+${extractFunction(src, 'inlineReauthTarget')}
+${extractFunction(src, 'SyncFailureAlert')}
+return { SyncFailureAlert }`
+  return new Function('h', 'T', body)(h, T)
+}
+
+test('前端认证判定与后端 isAuthFailure 逐条同口径（真失效命中，空结果/限流/网络不命中）', () => {
+  const { clientIsAuthFailure } = loadInlineReauthHelpers()
+  // 直接拿后端那份真实的文案语料对拍，措辞口径漂移会立刻在这里炸出来。
+  const MUST_BE_AUTH = [
+    '富途 MCP 授权已失效或未授权，请重新进行浏览器授权',
+    '富途 MCP 拒绝访问：权限范围不足（需 trade:read 与 quote:read），请在富途开放平台重新授权',
+    '长桥 MCP 授权已失效，请重新生成授权码兑换 Token：token expired',
+    '老虎 MCP 未授权，请先完成浏览器授权',
+    '401 unauthorized', 'MCP 返回 HTTP 403', 'invalid token',
+    'MCP 认证失败：凭据无效或已过期',
+    '同花顺登录已失效，请重新登录或更新 Cookie',
+    '长桥授权码兑换返回 HTTP 400（授权码可能已过期，请重新生成）',
+  ]
+  for (const message of MUST_BE_AUTH) {
+    assert.equal(clientIsAuthFailure(message), true, '应判为认证失败：' + message)
+    assert.equal(clientIsAuthFailure(message), isAuthFailure(message), '与后端口径一致：' + message)
+  }
+  const MUST_NOT_BE_AUTH = [
+    '老虎 MCP 没有返回任何持仓或现金；请确认授权账户内有资产',
+    '富途 MCP 没有返回任何持仓或现金；请确认账户内有资产或已授权 trade:read 权限',
+    'MCP 返回 HTTP 429', '富途 MCP 请求超时', 'network down', 'fetch failed',
+    '', '   ', '同步失败，请检查连接、授权及快照格式',
+  ]
+  for (const message of MUST_NOT_BE_AUTH) {
+    assert.equal(clientIsAuthFailure(message), false, '不应判为认证失败：' + message)
+    assert.equal(clientIsAuthFailure(message), isAuthFailure(message), '与后端口径一致：' + message)
+  }
+  // 非字符串输入安全返回 false（不抛）。
+  for (const value of [null, undefined, 0, false, {}, []]) assert.equal(clientIsAuthFailure(value), false, String(value))
+})
+
+test('inlineReauthTarget 只对认证类失败给出该来源绑定授权的 authId', () => {
+  const { inlineReauthTarget } = loadInlineReauthHelpers()
+  const authorizations = [
+    { id: 'AUTH_THS', connector: 'ths', label: '同花顺投资账本' },
+    { id: 'AUTH_FUTU', connector: 'futu', label: '富途 · 尾号 8821' },
+  ]
+  // 同花顺登录失效（反馈里的原文）：给出绑定授权，按钮据此原地换凭据。
+  assert.deepEqual(
+    inlineReauthTarget({ id: 'SRC_1', authId: 'AUTH_THS', connector: 'ths', lastStatus: 'error', lastError: '同花顺登录已失效，请重新登录或更新 Cookie' }, authorizations),
+    { authId: 'AUTH_THS', connector: 'ths', label: '同花顺投资账本' },
+  )
+  // legacy 来源（没有 authId）：回退到来源自身 id，与后端 (authId || id) 的口径一致。
+  assert.deepEqual(
+    inlineReauthTarget({ id: 'SRC_LEGACY', connector: 'futu', lastError: '富途 MCP 授权已失效，请重新授权' }, []),
+    { authId: 'SRC_LEGACY', connector: 'futu', label: null },
+  )
+  // 非认证类失败：超时 / 限流 / 网络 / 空结果都不给「重新授权」。
+  for (const message of ['富途 MCP 请求超时', 'MCP 返回 HTTP 429', 'fetch failed', '老虎 MCP 没有返回任何持仓或现金；请确认授权账户内有资产']) {
+    assert.equal(inlineReauthTarget({ id: 'SRC_1', authId: 'AUTH_FUTU', connector: 'futu', lastError: message }, authorizations), null, message)
+  }
+  // 缺输入不炸。
+  assert.equal(inlineReauthTarget(null, authorizations), null)
+  assert.equal(inlineReauthTarget({ id: 'S', lastError: '' }, authorizations), null)
+})
+
+test('SyncFailureAlert：认证失败行内带「重新授权」并可点，非认证失败行不带', () => {
+  const { SyncFailureAlert } = loadSyncFailureAlert()
+  const t = { red: '#c00', card: '#fff', sub: '#888', border: '#ddd' }
+  const authorizations = [{ id: 'AUTH_THS', connector: 'ths', label: '同花顺投资账本' }]
+  const authSource = { id: 'SRC_1', authId: 'AUTH_THS', connector: 'ths', lastStatus: 'error', lastError: '同花顺登录已失效，请重新登录或更新 Cookie' }
+
+  const fired = []
+  const alertTree = SyncFailureAlert({ t, source: authSource, authorizations, onReauth: (target) => fired.push(target.authId) })
+  assert.ok(textOf(alertTree).includes('上次同步失败：同花顺登录已失效，请重新登录或更新 Cookie'), '原报错文案仍然完整显示')
+  const buttons = []
+  walk(alertTree, (node) => { if (node.type === 'button' && textOf(node) === '重新授权') buttons.push(node) })
+  assert.equal(buttons.length, 1, '认证失败：行内正好一个重新授权按钮')
+  buttons[0].props.onClick()
+  assert.deepEqual(fired, ['AUTH_THS'], '点击以该来源绑定授权的 authId 触发原地重新授权')
+
+  // 非认证失败：文案照常显示，但没有按钮（重试走同一张卡上已有的「立即同步」）。
+  const rateLimited = SyncFailureAlert({ t, source: { id: 'SRC_2', authId: 'AUTH_THS', connector: 'ths', lastError: 'MCP 返回 HTTP 429' }, authorizations, onReauth: () => { throw new Error('不应触发重新授权') } })
+  assert.ok(textOf(rateLimited).includes('上次同步失败：MCP 返回 HTTP 429'))
+  const noButtons = []
+  walk(rateLimited, (node) => { if (node.type === 'button') noButtons.push(node) })
+  assert.equal(noButtons.length, 0, '非认证失败不给重新授权按钮')
+
+  // 没有 lastError 时不渲染整行。
+  assert.equal(SyncFailureAlert({ t, source: { id: 'SRC_3', lastStatus: 'ok' }, authorizations }), null)
+})
+
+test('两处「上次同步失败」展示位都走同一告警组件，不再各写一行纯文案', () => {
+  const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  // 旧写法（纯告警行、没有就地按钮）必须彻底消失，否则某一处会悄悄退回「有报错无按钮」。
+  assert.doesNotMatch(src, /'上次同步失败：'\s*\+\s*sourceErrorText/, '不允许再有裸的「上次同步失败」文案行')
+  const uses = src.match(/h\(SyncFailureAlert,/g) || []
+  assert.equal(uses.length, 2, '账户详情 + 数据源连接卡片两处都用 SyncFailureAlert，实际 ' + uses.length)
+  // 账户详情把自己那行的卡片样式交给组件，不再自己拼 role=alert。
+  assert.match(src, /h\(SyncFailureAlert, \{ t, source, authorizations, onReauth, style: \{ \.\.\.T\.card\(t\), marginBottom: 14 \} \}\)/)
+  assert.match(src, /h\(SyncFailureAlert, \{ t, source, authorizations, onReauth, style: \{ marginTop: 10 \} \}\)/)
 })
