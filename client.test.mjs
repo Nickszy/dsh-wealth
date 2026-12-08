@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createContext, runInContext } from 'node:vm'
 
 // client.js 由宿主模块加载器执行，Holdings 不导出。抽出函数本体，用桩渲染后点击
 // 「更新行情」，锁住 reload 必须在参数里：漏接时 ReferenceError 会被 catch 显示成
@@ -387,4 +388,253 @@ test('credit-card liabilities stay out of the all-holdings view', () => {
   assert.ok(single.includes('人民币账单'), 'entering the credit account still shows its balance row')
   assert.ok(single.includes('CASH:CNY'), 'the balance reads as a CNY cash line, not a made-up code')
   assert.ok(single.includes('8640'), 'with the amount editable in place')
+})
+
+// ---- 新增账户向导：导入即完成（自动关窗），step 3 只留「导入此账户」----
+// 负责人反馈：选中一个未导入的账户后，step 3 同时出现「导入此账户」和「完成」；导入前点「完成」
+// 什么都没做却叫完成。现在导入成功即自动关窗并打开该账户，「完成」整块移除。
+//
+// client.js 由宿主加载器执行、DataSources 不导出：把整份源码放进 vm 跑一遍（web-app 同款的加载器
+// shim，另在插件导出处带出 DataSources 与收尾纯函数）。React 桩带真正的 hook 槽位——state 按调用
+// 顺序存放、effect 渲染后执行——fetch 换成内存桩，于是能像用户一样「使用此授权」→ 选账户 →
+// 「导入此账户」，逐步断言渲染结果、请求形状与调用顺序。数据全部虚构。
+
+// 一条演示授权下两个子账户：甲已导入（绑定本地账户 ACC_DEMO_1），乙未导入。
+// 富途走 MCP（向导里用「已有授权 → 使用此授权」进入）；IB 走本机 Gateway（不依赖浏览器登录状态，
+// 独立「连接」页点「授权并读取账户」即可读出账户）。
+function importFixture(connector = 'futu') {
+  const gateway = connector === 'ib'
+  const transport = gateway ? 'native' : 'mcp'
+  const accounts = [
+    { id: 'DEMO-1', name: '演示券商 · 子账户甲', currency: 'HKD', imported: true, sourceId: 'SRC_DEMO_1', accountId: 'ACC_DEMO_1', accountName: '演示账户甲' },
+    { id: 'DEMO-2', name: '演示券商 · 子账户乙', currency: 'HKD', imported: false, sourceId: null, accountId: null, accountName: null },
+  ]
+  const sources = [{ id: 'SRC_DEMO_1', name: '演示账户甲', connector, transport, authId: 'AUTH_DEMO', brokerAccountId: 'DEMO-1', accountId: 'ACC_DEMO_1', schedule: { kind: 'daily', time: '21:00' }, enabled: true, lastStatus: 'ok' }]
+  const authorizations = [{ id: 'AUTH_DEMO', connector, transport, label: '演示登录', config: gateway ? { gatewayUrl: 'https://localhost:5000/v1/api', trustLocalGateway: false } : {}, accounts, credentialsConfigured: true, lastError: null }]
+  const state = { ledger: { baseCurrency: 'CNY', accounts: [{ id: 'ACC_DEMO_1', name: '演示账户甲', currency: 'HKD' }], holdings: [], trades: [], historyEvents: [] } }
+  const calls = []
+  const fetch = async (path, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : null
+    calls.push({ method: opts.method || 'GET', path, body })
+    const send = (data) => ({ ok: true, status: 200, json: async () => data })
+    if (path === '/portfolio/api/sources') return send({ ok: true, sources, authorizations, connectors: [] })
+    if (path === '/portfolio/api/sources/auth/create') return send({ ok: true, auth: authorizations[0] })
+    if (path === '/portfolio/api/sources/auth/accounts') return send({ ok: true, accounts, warnings: [] })
+    if (path === '/portfolio/api/sources/connect') {
+      // 与后端 connectSource 的响应同形：已保存的 source（带 schedule / enabled）+ account + created / alreadyImported。
+      const source = { id: 'SRC_DEMO_2', name: '演示账户乙', connector, transport, ...body.source, accountId: 'ACC_DEMO_2', lastStatus: 'ok' }
+      sources.push(source)
+      accounts[1] = { ...accounts[1], imported: true, sourceId: source.id, accountId: 'ACC_DEMO_2', accountName: '演示账户乙' }
+      return send({ ok: true, source, account: { id: 'ACC_DEMO_2', name: '演示账户乙', currency: 'HKD' }, created: true, alreadyImported: false, sources, authorizations })
+    }
+    throw new Error('测试没有定义这个请求：' + path)
+  }
+  return { state, authorizations, calls, fetch }
+}
+
+function mountDataSources(api) {
+  const raw = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const anchored = raw.replace(/return \{(\r?\n)(\s*)inject: \['slots'\],/, (m, nl, indent) =>
+    `window.__underTest = { DataSources, palette, afterImportAction, importedMessage, scheduleSummary }${nl}    return {${nl}${indent}inject: ['slots'],`)
+  assert.notEqual(anchored, raw, 'client.js 末尾的插件导出锚点变了——更新这里的注入')
+  const slot = { hooks: [], cursor: 0, dirty: false, effects: [] }
+  const NEVER = Symbol('no-deps-yet')
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
+    useState(init) {
+      const i = slot.cursor++
+      const hook = slot.hooks[i] || (slot.hooks[i] = { value: typeof init === 'function' ? init() : init })
+      return [hook.value, (next) => {
+        const value = typeof next === 'function' ? next(hook.value) : next
+        if (!Object.is(value, hook.value)) { hook.value = value; slot.dirty = true }
+      }]
+    },
+    useRef: (value) => { const i = slot.cursor++; return slot.hooks[i] || (slot.hooks[i] = { current: value }) },
+    useEffect(fn, deps) {
+      const i = slot.cursor++
+      const hook = slot.hooks[i] || (slot.hooks[i] = { deps: NEVER, cleanup: null })
+      if (!deps || hook.deps === NEVER || deps.some((d, k) => !Object.is(d, hook.deps[k]))) {
+        slot.effects.push(() => { if (hook.cleanup) hook.cleanup(); hook.cleanup = fn() })
+      }
+      hook.deps = deps
+    },
+  }
+  const win = { React }
+  win.__ModuleLoader__ = { load: (plugin) => plugin.factory(() => React) }
+  win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  const sandbox = {
+    window: win, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, document: { hidden: false },
+    fetch: api.fetch, setInterval: () => 0, clearInterval() {}, setTimeout, clearTimeout, queueMicrotask, console,
+  }
+  createContext(sandbox)
+  runInContext(anchored, sandbox)
+  const app = { ...win.__underTest, React, slot, props: null, tree: null }
+  app.render = () => { slot.cursor = 0; slot.dirty = false; app.tree = app.DataSources(app.props) }
+  return app
+}
+
+// 渲染到稳定：effect 执行完、异步请求都落地、期间没有再改 state 为止。
+async function settle(app) {
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+  for (let round = 0; round < 60; round++) {
+    app.render()
+    for (const effect of app.slot.effects.splice(0)) effect()
+    for (let i = 0; i < 3; i++) await tick()
+    if (!app.slot.dirty && !app.slot.effects.length) return
+  }
+  assert.fail('DataSources 渲染 60 轮后仍未稳定')
+}
+
+const findAll = (node, pred) => { const hits = []; walk(node, (n) => { if (pred(n)) hits.push(n) }); return hits }
+const importStep = (tree) => findAll(tree, (n) => n.type === 'section' && n.props['aria-label'] === '导入账户')
+const IMPORT_HINT = '一次导入一个；这个登录下的其他子账户，导入后在「账户 → 授权账号」里补导入，不用重新授权。'
+// 导入前后各数一次「读来源 / 重读授权下的账户」的请求数，断言的是增量，不依赖进入 step 2 走的是哪条路。
+const requestCounts = (fx) => ({
+  sources: fx.calls.filter((c) => c.method === 'GET' && c.path === '/portfolio/api/sources').length,
+  accounts: fx.calls.filter((c) => c.method === 'POST' && c.path === '/portfolio/api/sources/auth/accounts').length,
+})
+const diffCounts = (before, after) => ({ sources: after.sources - before.sources, accounts: after.accounts - before.accounts })
+
+// 像用户一样走到 step 2：等首屏读完来源 → 点一个读账户的按钮（向导里的「使用此授权」，
+// 或独立页的「授权并读取账户」）→ 列出授权下的子账户。
+async function reachStep2(app, readButton) {
+  await settle(app)
+  const read = findButtons(app.tree, readButton)
+  assert.equal(read.length, 1, '读账户的入口只有一个：' + readButton)
+  await read[0].props.onClick()
+  await settle(app)
+  const radios = findAll(app.tree, (n) => n.type === 'input' && n.props.type === 'radio')
+  assert.deepEqual(radios.map((r) => [r.props.value, r.props.disabled]), [['DEMO-1', true], ['DEMO-2', false]], '甲已导入不可选，乙可选')
+  assert.equal(importStep(app.tree).length, 0, '还没选账户时不出现导入区块')
+  return radios
+}
+
+test('新增账户向导：step 3 只有「导入此账户」没有「完成」，导入成功即自动关窗并打开该账户', async () => {
+  const fx = importFixture()
+  const events = []
+  const app = mountDataSources(fx)
+  app.props = {
+    t: app.palette(), state: fx.state, call: async () => ({ ok: true }), busy: false,
+    reload: async () => { events.push('reload') },
+    mode: 'wizard', initialChoice: 'futu', authorizations: fx.authorizations,
+    onDone: (r) => events.push(['onDone', r]),
+  }
+  const radios = await reachStep2(app, '使用此授权')
+
+  // 2 选择来源账户：「一次导入一个」的提示紧挨着标题，排在账户列表之前。
+  const step2 = textOf(app.tree)
+  assert.ok(step2.indexOf('2 选择来源账户') < step2.indexOf(IMPORT_HINT) && step2.indexOf(IMPORT_HINT) < step2.indexOf('演示券商 · 子账户甲'), IMPORT_HINT)
+
+  // 选中未导入的乙 → 3 导入账户：区块里只有「导入此账户」一个按钮；导入前没有「完成」。
+  radios[1].props.onChange()
+  await settle(app)
+  assert.equal(importStep(app.tree).length, 1)
+  const [importButton] = findAll(importStep(app.tree)[0], (n) => n.type === 'button')
+  assert.equal(textOf(importButton), '导入此账户')
+  assert.equal(importButton.props.disabled, false)
+  assert.equal(findButtons(app.tree, '完成').length, 0, '导入前没有「完成」')
+
+  // 导入：请求形状不变（authId + 子账户 + 默认的每天 21:00 自动同步）；账本刷新完才关窗。
+  const before = requestCounts(fx)
+  await importButton.props.onClick()
+  await settle(app)
+  const connect = fx.calls.find((c) => c.path === '/portfolio/api/sources/connect')
+  assert.deepEqual(connect.body, { source: { authId: 'AUTH_DEMO', brokerAccountId: 'DEMO-2', schedule: { kind: 'daily', time: '21:00' }, enabled: true } })
+  assert.deepEqual(events.map((e) => (Array.isArray(e) ? e[0] : e)), ['reload', 'onDone'], '先 reload 再 onDone：落地的账户页要能找到新账户')
+  assert.equal(events[1][1].account.id, 'ACC_DEMO_2', 'onDone 带上刚导入的账户，等价于过去手点「完成，查看账户」')
+  // 关窗前的两步（读来源、重读授权下的账户）只更新向导自己的列表，向导里不再做；后者还会再打一次券商接口。
+  assert.deepEqual(diffCounts(before, requestCounts(fx)), { sources: 0, accounts: 0 }, '导入后向导不再重读来源与授权下的账户')
+
+  // 导入后同样没有「完成」；提示照实说自动同步已开。
+  const after = textOf(app.tree)
+  assert.equal(findButtons(app.tree, '完成').length, 0, '导入后也没有「完成」')
+  assert.ok(after.includes('已导入「演示账户乙」，已开启自动同步（每天 21:00）。'), after.slice(0, 400))
+  assert.ok(!after.includes('或点「完成」'))
+})
+
+test('独立「连接」页：同样没有「完成」；导入后留在原地刷新列表，用「查看导入的账户 ↗」收尾', async () => {
+  // 与 tab==='connections' 的真实调用一致：不传 mode / onDone / authorizations，靠「授权并读取账户」进入。
+  const fx = importFixture('ib')
+  const events = []
+  const app = mountDataSources(fx)
+  app.props = {
+    t: app.palette(), state: fx.state, call: async () => ({ ok: true }), busy: false, initialChoice: 'ib',
+    reload: async () => { events.push('reload') }, openAccounts: () => events.push('openAccounts'),
+  }
+  const radios = await reachStep2(app, '授权并读取账户')
+  radios[1].props.onChange()
+  await settle(app)
+  const [importButton] = findAll(importStep(app.tree)[0], (n) => n.type === 'button')
+  assert.equal(textOf(importButton), '导入此账户')
+  assert.equal(findButtons(app.tree, '完成').length, 0, '独立页导入前也没有「完成」')
+
+  const before = requestCounts(fx)
+  await importButton.props.onClick()
+  await settle(app)
+  assert.deepEqual(events, ['reload'], '独立页不关页：没有 onDone，也不自动跳去账户页')
+  // 留在原地的代价是要自己刷新：来源列表与授权下的账户各重读一次（原有顺序不变）。
+  assert.deepEqual(diffCounts(before, requestCounts(fx)), { sources: 1, accounts: 1 }, '导入后重读来源列表与授权下的账户')
+  const after = textOf(app.tree)
+  assert.equal(importStep(app.tree).length, 0, '选择已清空，导入区块收起')
+  assert.ok(after.includes('已导入 · 演示账户乙'), '乙现在标成已导入')
+  assert.ok(after.includes('已导入「演示账户乙」，已开启自动同步（每天 21:00）。'))
+  assert.equal(findButtons(app.tree, '完成').length, 0, '独立页导入后也没有「完成」')
+  const view = findButtons(app.tree, '查看导入的账户 ↗')
+  assert.equal(view.length, 1)
+  view[0].props.onClick()
+  assert.deepEqual(events, ['reload', 'openAccounts'], '收尾入口是「查看导入的账户 ↗」')
+})
+
+test('重新授权向导：重新授权后补导入另一个子账户，同样是导入即关窗、没有「完成」', async () => {
+  // 「完成」是三个入口共用的那一块，重新授权向导里也一并没了；补导入子账户后的去处保持不变——
+  // 关窗并打开该账户（过去是手点「完成，查看账户」）。
+  const fx = importFixture('ib')
+  const events = []
+  const app = mountDataSources(fx)
+  app.props = {
+    t: app.palette(), state: fx.state, call: async () => ({ ok: true }), busy: false,
+    reload: async () => { events.push('reload') }, mode: 'wizard', reauthAuth: fx.authorizations[0], authorizations: fx.authorizations,
+    onDone: (r) => events.push(['onDone', r]),
+  }
+  // 重新授权向导一打开就带着原授权（auth 初值 = reauthAuth），所以读账户的按钮是「读取/更新账户」。
+  const radios = await reachStep2(app, '读取/更新账户')
+  radios[1].props.onChange()
+  await settle(app)
+  const [importButton] = findAll(importStep(app.tree)[0], (n) => n.type === 'button')
+  assert.equal(textOf(importButton), '导入此账户')
+  assert.equal(findButtons(app.tree, '完成').length, 0)
+  await importButton.props.onClick()
+  await settle(app)
+  assert.deepEqual(events.map((e) => (Array.isArray(e) ? e[0] : e)), ['reload', 'onDone'])
+  assert.equal(events[1][1].account.id, 'ACC_DEMO_2')
+  const create = fx.calls.find((c) => c.path === '/portfolio/api/sources/auth/create')
+  assert.equal(create.body.auth.authId, 'AUTH_DEMO', '重新授权沿用原 authId（只换凭据，不新增授权）')
+})
+
+test('afterImportAction：新增账户向导 → close；独立「连接」页与编辑弹窗 → 不 close', () => {
+  const { afterImportAction } = mountDataSources(importFixture())
+  const onDone = () => {}
+  assert.equal(afterImportAction({ mode: 'wizard', onDone }).close, true, '向导：导入即关窗')
+  assert.equal(afterImportAction({ onDone }).close, false, '独立页没有 mode：留在原地')
+  assert.equal(afterImportAction({ mode: 'edit', onDone }).close, false, '编辑弹窗不因导入关窗')
+  assert.equal(afterImportAction({ mode: 'wizard' }).close, false, '向导没传 onDone 时不关')
+  assert.equal(afterImportAction().close, false, '缺输入不炸')
+})
+
+test('importedMessage：照实说明自动同步开没开（每天 21:00 / 间隔 / 仅手动 / 已停用 / 之前已导入）', () => {
+  const { importedMessage, scheduleSummary } = mountDataSources(importFixture())
+  const daily = { schedule: { kind: 'daily', time: '21:00' }, enabled: true }
+  assert.equal(importedMessage({ name: '演示账户乙', source: daily }), '已导入「演示账户乙」，已开启自动同步（每天 21:00）。')
+  assert.equal(importedMessage({ name: '乙', source: { schedule: { kind: 'interval', minutes: 15 }, enabled: true } }), '已导入「乙」，已开启自动同步（每 15 分钟）。')
+  // 间隔 0 = 仅手动，或用户关了「启用自动更新」：不能说「已开启」。
+  const off = '已导入「乙」，没有开启自动同步，需要时在账户上点「同步」。'
+  assert.equal(importedMessage({ name: '乙', source: { schedule: { kind: 'interval', minutes: 0 }, enabled: true } }), off)
+  assert.equal(importedMessage({ name: '乙', source: { schedule: { kind: 'daily', time: '21:00' }, enabled: false } }), off)
+  // 后端判定之前已导入（没有重复导入）：同步设置不是这次设的，照实说「不变」。
+  assert.equal(importedMessage({ name: '甲', alreadyImported: true, source: daily }), '「甲」之前已经导入，这次没有重复导入；自动同步设置不变（每天 21:00）。')
+  assert.equal(importedMessage({ name: '甲', alreadyImported: true, source: { ...daily, enabled: false } }), '「甲」之前已经导入，这次没有重复导入；它没有开启自动同步。')
+  // scheduleSummary 挪到模块级后由来源卡片与这里共用：旧记录只有 intervalMinutes 时照旧回退。
+  assert.equal(scheduleSummary({ intervalMinutes: 30 }), '每 30 分钟')
+  assert.equal(scheduleSummary({ intervalMinutes: 0 }), '仅手动同步')
+  assert.equal(scheduleSummary({}), '每天 21:00')
 })

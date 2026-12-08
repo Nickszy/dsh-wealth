@@ -106,7 +106,7 @@ window.__ModuleLoader__.load({
       // ---- 第二批：设置 / 授权 / 表格 / 状态 ----
       'HKD 港币': 'HKD', 'USD 美元': 'USD', 'CNH 离岸人民币': 'CNH', '按月': 'By month', '月份': 'Month',
       '支出': 'Expenses', '收入': 'Income', '行情': 'Quotes', '新增': 'New', '重复': 'Duplicates',
-      '冲突': 'Conflicts', '完成': 'Done', '凭据': 'Credentials', '停用': 'Disable', '启用': 'Enable',
+      '冲突': 'Conflicts', '凭据': 'Credentials', '停用': 'Disable', '启用': 'Enable',
       '账户名': 'Account name', '未分类': 'Uncategorized', '已清仓': 'Closed', '区间外': 'Outside range',
       '同步中': 'Syncing', '有警告': 'Warnings', '已停用': 'Disabled', '已配置': 'Configured',
       '回扫失败': 'Scan failed', '推算中…': 'Estimating…', '汇率币种': 'FX currency', '关闭提示': 'Dismiss',
@@ -1758,6 +1758,30 @@ window.__ModuleLoader__.load({
       const key = auth.connector === 'ths' ? 'portfolioId' : 'brokerAccountId'
       return sources.find(s => (s.authId || s.id) === auth.id && String(s[key]) === String(account.id) && (auth.connector !== 'ths' || (s.thsBookType || 'common') === (account.thsType || 'common')))
     }
+    // ---------- 导入账户后的收尾（纯函数，供界面与单测共用）----------
+    // 同步计划 → 人话。带 schedule 的来源记录直接读；旧记录只有 intervalMinutes 时按它回退。
+    function scheduleSummary(source) {
+      const schedule = source?.schedule
+      if (schedule?.kind === 'interval') return schedule.minutes > 0 ? '每 ' + schedule.minutes + ' 分钟' : '仅手动同步'
+      if (schedule?.kind === 'daily' && schedule.time) return '每天 ' + schedule.time
+      if (Number.isInteger(source?.intervalMinutes)) return source.intervalMinutes > 0 ? '每 ' + source.intervalMinutes + ' 分钟' : '仅手动同步'
+      return '每天 21:00'
+    }
+    // sources/connect 成功后怎么收尾。新增账户向导（mode='wizard' 且带 onDone）一次只导入一个账户，
+    // 导入即完成 → { close: true }：关窗并打开刚导入的账户（等价于过去手点「完成，查看账户」）。
+    // 独立「连接」页与编辑弹窗 → { close: false }：留在原地，只刷新授权 / 来源 / 账户列表。
+    function afterImportAction({ mode, onDone } = {}) {
+      return { close: mode === 'wizard' && typeof onDone === 'function' }
+    }
+    // 导入结果的一句话提示：照实说自动同步开没开。自动同步默认开启（每天 21:00），
+    // 只有用户在「自动更新设置」里关掉、或把间隔改成 0（仅手动）才会不同。
+    function importedMessage({ name, alreadyImported, source } = {}) {
+      const label = '「' + (name || '账户') + '」'
+      const cadence = scheduleSummary(source)
+      const autoOn = !!source && source.enabled !== false && cadence !== '仅手动同步'
+      if (alreadyImported) return label + '之前已经导入，这次没有重复导入；' + (autoOn ? '自动同步设置不变（' + cadence + '）。' : '它没有开启自动同步。')
+      return '已导入' + label + '，' + (autoOn ? '已开启自动同步（' + cadence + '）。' : '没有开启自动同步，需要时在账户上点「同步」。')
+    }
     function Authorizations({ t, state, busy, authorizations, sources, onRefresh, onOpenAccount, onReauth, onImported }) {
       const [working, setWorking] = React.useState('')
       if (!authorizations.length) return null
@@ -3136,17 +3160,26 @@ window.__ModuleLoader__.load({
         if (choice === 'ths') source.thsBookType = selected.thsType || form.thsBookType || 'common'
         const r = await post('sources/connect', { source })
         if (!current()) return
-        setCredentials({}); setImported(r.account || null); setForm(old => ({ ...old, portfolioId: '', brokerAccountId: '' }))
-        setMessage(r.alreadyImported ? '此账户已经导入，可以继续导入这个授权下的其他账户。' : '已导入「' + (r.account?.name || selected.name) + '」。可以继续导入这个授权下的其他账户，或点「完成」。')
-        const latest = await get('sources')
-        if (!current()) return
-        const refreshed = (latest.authorizations || []).find(a => a.id === auth.id)
-        if (refreshed) setAuth(refreshed)
-        setSources(latest.sources || [])
-        const found = await post('sources/auth/accounts', { authId: auth.id })
-        if (!current()) return
-        setAccounts(found.accounts || []); setWarnings(found.warnings || [])
+        // 向导一次只导入一个账户：导入即完成，关窗并打开它（afterImportAction）。
+        const closing = afterImportAction({ mode, onDone }).close
+        setMessage(importedMessage({ name: r.account?.name || selected.name, alreadyImported: r.alreadyImported, source: r.source || source }))
+        // 关窗时这两步只更新向导自己的列表（随弹窗一起卸载），而且 sources/auth/accounts 会再打一次
+        // 券商接口；所以只在独立「连接」页做。页面上的授权 / 来源由关窗时的 refreshSources 刷新。
+        if (!closing) {
+          // 独立「连接」页：留在原地，清掉选择并刷新授权 / 来源 / 账户列表，可以接着导入下一个。
+          setCredentials({}); setImported(r.account || null); setForm(old => ({ ...old, portfolioId: '', brokerAccountId: '' }))
+          const latest = await get('sources')
+          if (!current()) return
+          const refreshed = (latest.authorizations || []).find(a => a.id === auth.id)
+          if (refreshed) setAuth(refreshed)
+          setSources(latest.sources || [])
+          const found = await post('sources/auth/accounts', { authId: auth.id })
+          if (!current()) return
+          setAccounts(found.accounts || []); setWarnings(found.warnings || [])
+        }
+        // 账本刷新完才收尾：关窗后直接落到刚导入的账户页，它要能在这份账本里找到。
         await reload()
+        if (current() && closing) onDone({ account: r.account })
       })
       const save = () => act('save', async current => {
         if (!form.name.trim()) throw new Error('请填写连接名称')
@@ -3189,13 +3222,6 @@ window.__ModuleLoader__.load({
         form.scheduleKind === 'interval'
           ? field('更新间隔（分钟）', 'scheduleMinutes', { type: 'number', min: 0, max: 1440, placeholder: '0 = 仅手动；默认 15' })
           : field('更新时间（本机时区）', 'scheduleTime', { type: 'time' }))
-      const scheduleSummary = source => {
-        const schedule = source.schedule
-        if (schedule?.kind === 'interval') return schedule.minutes > 0 ? '每 ' + schedule.minutes + ' 分钟' : '仅手动同步'
-        if (schedule?.kind === 'daily' && schedule.time) return '每天 ' + schedule.time
-        if (Number.isInteger(source.intervalMinutes)) return source.intervalMinutes > 0 ? '每 ' + source.intervalMinutes + ' 分钟' : '仅手动同步'
-        return '每天 21:00'
-      }
       const accountKey = choice === 'ths' ? 'portfolioId' : 'brokerAccountId'
       const thsBookLabel = a => a.thsType === 'ijj' ? '爱基金' : a.thsType === 'manFund' ? '基金账本' : null
       const descriptions = {
@@ -3331,7 +3357,10 @@ window.__ModuleLoader__.load({
           choice !== 'custom' ? h('div', { style: { marginTop: 18 } },
             h('button', { style: T.btn(t, false), disabled: disabled || ['opening','waiting'].includes(login?.status), onClick: discover }, (working === 'accounts' || working === 'adopt') ? '读取中…' : auth ? '读取/更新账户' : choice === 'ths' ? '登录并读取账本' : '授权并读取账户'),
             form.id ? h('div', { style: { marginTop: 12, color: t.sub, fontSize: 12 } }, '来源账户：' + form[accountKey]) : null,
-            discovered ? h('fieldset', { style: { border: 0, padding: 0, margin: '18px 0 0', minWidth: 0 } }, h('legend', { style: { fontWeight: 600, marginBottom: 10 } }, '2 选择来源账户'), accounts.length ? accounts.map(a => {
+            discovered ? h('fieldset', { style: { border: 0, padding: 0, margin: '18px 0 0', minWidth: 0 } }, h('legend', { style: { fontWeight: 600, marginBottom: 10 } }, '2 选择来源账户'),
+              // 一次导入一个：其余子账户在「授权账号」面板里补，不必把这个向导当批量导入器。
+              !form.id ? h('p', { style: { color: t.sub, fontSize: 11.5, lineHeight: 1.7, margin: '0 0 10px' } }, '一次导入一个；这个登录下的其他子账户，导入后在「账户 → 授权账号」里补导入，不用重新授权。') : null,
+              accounts.length ? accounts.map(a => {
               const bound = boundSource(a), boundName = state.ledger.accounts.find(x => x.id === bound?.accountId)?.name || bound?.name
               return h('div', { key: a.id, style: { border: '1px solid ' + (String(form[accountKey]) === String(a.id) ? t.accent : t.border), borderRadius: 10, padding: 12, marginBottom: 8, background: String(form[accountKey]) === String(a.id) ? t.soft : t.card } },
                 h('label', { style: { display: 'flex', gap: 9, alignItems: 'center', cursor: bound && bound.id !== form.id ? 'default' : 'pointer' } }, h('input', { type: 'radio', name: 'wealth-source-account', value: String(a.id), checked: String(form[accountKey]) === String(a.id), disabled: disabled || (!!bound && bound.id !== form.id), onChange: () => selectAccount(a) }), h('span', null, h('strong', { style: { fontSize: 12 } }, a.name || a.id), h('span', { style: { display: 'block', fontSize: 11, color: t.sub } }, String(a.id) + (a.currency ? ' · ' + a.currency : '') + (a.broker ? ' · ' + a.broker : '') + (thsBookLabel(a) ? ' · ' + thsBookLabel(a) : ''))), bound ? h('span', { style: { marginLeft: 'auto', color: t.accent, fontSize: 11 } }, '已导入 · ' + boundName) : null),
@@ -3344,9 +3373,8 @@ window.__ModuleLoader__.load({
              h('p', { style: { fontSize: 12, color: t.sub } }, '账户、当前持仓和来源能提供的全部历史流水将一起导入，之后点账户上的「同步」即可更新到最新。'),
              h('details', { style: { marginTop: 14, fontSize: 12, color: t.sub } }, h('summary', { style: { cursor: 'pointer' } }, '自动更新设置'), h('div', { style: { marginTop: 12 } }, scheduleControl()), h('div', { style: { marginTop: 12 } }, check('启用自动更新', 'enabled'))),
              h('button', { style: { ...T.btn(t, true), marginTop: 18 }, disabled, onClick: connect }, working === 'connect' ? '正在导入账户和持仓…' : '导入此账户')) : null,
-          auth && !form.id ? h('div', { className: 'wealth-source-actions', style: { marginTop: 18, alignItems: 'center' } },
-            h('button', { style: T.btn(t, true), disabled, onClick: () => onDone ? onDone({ account: imported }) : (openAccounts && openAccounts()) }, imported ? '完成，查看账户' : '完成'),
-            h('small', { style: { color: t.sub } }, auth.accounts?.length ? '这个授权下共 ' + auth.accounts.length + ' 个账户，可继续选择导入。' : '可稍后回到「账户 → 授权账号」补导入。')) : null,
+          // 「导入此账户」是唯一的导入按钮：导入前不放「完成」（什么都没做却叫完成），
+          // 导入后向导自动关窗（afterImportAction），独立「连接」页用下方「查看导入的账户 ↗」。
           choice === 'custom' || form.id ? h('div', { className: 'wealth-source-actions', style: { marginTop: 20, alignItems: 'center' } }, h('button', { style: T.btn(t, true), disabled, onClick: save }, working === 'save' ? '保存中…' : form.id ? '保存连接' : '添加连接'), check('启用连接', 'enabled'), h('small', { style: { color: t.sub } }, 'DSH 运行时执行自动同步')) : null),
         imported && !embedded ? h('button', { style: { ...T.btn(t, true), marginBottom: 16 }, disabled, onClick: openAccounts }, '查看导入的账户 ↗') : null,
         embedded ? null : h('section', { style: { marginTop: 24 }, 'aria-label': '已配置的数据源' },
