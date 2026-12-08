@@ -5,6 +5,24 @@
 ## [Unreleased]
 
 ### Fixed
+- **IBKR Flex 连接器现在能跑通真实 Flex 报文**（此前对真实报文 100% 失败，夹具测试全绿是假象）。
+  用负责人 2026-12-08 提供的真实 Flex 凭据实测，逐项修复六处形状差异：① 控制报文
+  `FlexStatementResponse` 的属性是**单引号**（`<FlexStatementResponse timestamp='…'>`），严格双引号正则让第一步
+  SendRequest 就抛「标签无法解析」——现在单/双引号都接受，但仍要求每个属性是成对的带引号键值；
+  ② 报表日期是**压缩格式** `YYYYMMDD`（`20261207`）与 `YYYYMMDD;HHMMSS`，`flexDate` 归一化成
+  `YYYY-MM-DD` 并校验是真实日历日，`fromDate`/`toDate`/`reportDate`/`tradeDate`/`dateTime` 全走它
+  （**用户侧入参仍只认 `YYYY-MM-DD`**，`splitWindows` 与历史区间未放宽）；③ 持仓资产类别字段真实叫
+  **`assetCategory`**（`assetClass` 保留为兼容别名），STK/ETF/FUND 映射不变；④ 持仓 `levelOfDetail`
+  真实值是 **`SUMMARY`**（`position`/`costBasisPrice`/`markPrice` 都在行内），与 `Positions` 一并按逐合约明细接受，
+  只有 `SymbolSummary` 这类聚合度更高的口径才拒绝；⑤ 现金章节标签是 **`CashReport > CashReportCurrency`**
+  （`CurrencySummary` 保留为别名），此前找错标签导致现金行 **0 条**、快照静默只剩持仓；⑥ 现金首行是
+  `currency="BASE_SUMMARY" levelOfDetail="BaseCurrency"` 的**折算汇总**，不是真币种，现在跳过不记账、不告警。
+  **负现金（保证金账户融资负债）不再整轮失败**：schema 的 `qty` 不接受负数，故逐币种排除并在快照里给一条
+  `degraded` 警告 `FLEX_NEGATIVE_CASH_EXCLUDED`，文案点名是哪几个币种、说明「保证金/融资负债未计入，
+  现金总额不含这些币种」，其余正现金币种与全部持仓照常出快照；该文案刻意不含「凭据/授权」类措辞，
+  不会被 `isAuthFailure` 误判成需要重新授权。顺带修好历史回补的成交 LoD：真实值是 **`EXECUTION`**（单数、大写），
+  此前只认 `Executions` 把所有成交当「非逐笔」跳过。测试夹具已改为**真实报文形状**并新增验收用例，
+  27 条用例在旧代码上全部失败、在新代码上全部通过。未改 Portal 配置、其它连接器、调度与后端 API 形状。
 - **「上次同步失败」行就地给出「重新授权」，不必再回头找顶部横幅**：负责人反馈同步失败时报错
   「上次同步失败：同花顺登录已失效，请重新登录或更新 Cookie」旁边没有按钮，得去顶部大横幅点。原因是
   全局过期横幅只在授权 `lastError` / 凭据未配 / 来源 `needsReauth` 时出现，而某来源认证失败却未被判进

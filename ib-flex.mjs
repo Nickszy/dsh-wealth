@@ -10,9 +10,11 @@
 // Reports are END-OF-DAY data; snapshot quoteDate is the report period end.
 // XML parsing is a small strict scanner instead of a dependency: Flex rows are pure
 // attribute key/value elements and the control document is flat child elements, so a
-// ~80-line tokenizer covers the whole documented shape. Anything unexpected (DTD,
-// CDATA, unquoted attributes, unknown entities, unbalanced tags) fails closed rather
-// than being guessed at. Zero new dependencies, no native compilation.
+// ~80-line tokenizer covers the whole documented shape. Attribute values must be quoted
+// (single OR double: the real FlexStatementResponse control document uses single quotes)
+// and paired; anything unexpected (DTD, CDATA, unquoted attributes, unknown entities,
+// unbalanced tags) fails closed rather than being guessed at. Zero new dependencies,
+// no native compilation.
 import http from 'node:http'
 import https from 'node:https'
 
@@ -25,7 +27,13 @@ const DEFAULT_MAX_POLLS = 12
 const MAX_WINDOW_DAYS = 365
 const DEFAULT_MAX_WINDOWS = 8
 const MAX_WINDOWS = 64
-const ROW_TAGS = ['OpenPosition', 'CurrencySummary', 'Trade', 'CashTransaction', 'CorporateAction', 'AccountInformation']
+// 现金行：真实报表用 CashReport > CashReportCurrency；CurrencySummary 是早期夹具/旧文档
+// 里的写法，保留为别名，两种都收（见 CASH_ROW_TAGS）。
+const CASH_ROW_TAGS = ['CashReportCurrency', 'CurrencySummary']
+const ROW_TAGS = ['OpenPosition', ...CASH_ROW_TAGS, 'Trade', 'CashTransaction', 'CorporateAction', 'AccountInformation']
+// 现金章节的折算汇总行（BASE_SUMMARY / BaseCurrency）不是真币种，跳过不记账也不告警。
+const BASE_SUMMARY_CURRENCIES = new Set(['BASE_SUMMARY'])
+const BASE_SUMMARY_LOD = 'basecurrency'
 // Retryable per flex3error.htm: generation/settlement/P&L not ready, heavy load,
 // rate limited (1018) and "generation in progress" (1019) are transient.
 const RETRYABLE_CODES = new Set(['1001', '1004', '1005', '1006', '1007', '1008', '1009', '1018', '1019', '1021'])
@@ -177,7 +185,9 @@ function decodeEntities(value) {
     return String.fromCodePoint(code)
   })
 }
-const CONTROL_TEXT_TAGS = new Set(['Status', 'ReferenceCode', 'ErrorCode', 'ErrorMessage', 'url'])
+// 控制文档字段：真实报文里是 <Status>/<ReferenceCode>/<ErrorCode>/<ErrorMessage>/<Url>
+// （Url 首字母大写，官方文档写法），这里按小写键匹配，两种大小写都认。
+const CONTROL_TEXT_TAGS = new Set(['status', 'referencecode', 'errorcode', 'errormessage', 'url'])
 
 /** Parse a Flex Web Service response (control document or statement document).
  * Returns { root, control, statements: [{ attrs, rows: {OpenPosition: [...], ...} }] }.
@@ -230,21 +240,24 @@ export function parseFlexXml(text) {
       if (!open || open.tag !== tag) fail('IB Flex XML 标签不匹配，已拒绝解析')
       // 控制文档字段（Status/ReferenceCode/…）是根元素的直接子节点：
       // 弹出后栈里只剩根元素时才记录，更深处的同名元素一律不算数。
-      if (stack.length === 1 && CONTROL_TEXT_TAGS.has(tag)) {
+      const controlTag = tag.toLowerCase()
+      if (stack.length === 1 && CONTROL_TEXT_TAGS.has(controlTag)) {
         const value = open.text.trim()
-        if (tag === 'Status') control.status = value.toLowerCase()
-        else if (tag === 'ReferenceCode') control.referenceCode = value
-        else if (tag === 'ErrorCode') control.errorCode = value
-        else if (tag === 'ErrorMessage') control.errorMessage = value
-        else if (tag === 'url') control.url = value
+        if (controlTag === 'status') control.status = value.toLowerCase()
+        else if (controlTag === 'referencecode') control.referenceCode = value
+        else if (controlTag === 'errorcode') control.errorCode = value
+        else if (controlTag === 'errormessage') control.errorMessage = value
+        else if (controlTag === 'url') control.url = value
       }
       pos = end + 1
       continue
     }
-    const match = /^<([A-Za-z][\w.-]*)((?:\s+[\w.-]+\s*=\s*"[^"]*")*)\s*(\/?)>/.exec(text.slice(lt, lt + 65536))
-    if (!match) fail('IB Flex XML 标签无法解析（属性必须为双引号键值对），已拒绝解析')
+    // 属性值单引号、双引号都接受（IBKR 的 FlexStatementResponse 控制报文实测用单引号），
+    // 但仍要求每个属性都是「键 = 带引号的值」成对出现；未加引号或引号未闭合一律拒绝。
+    const match = /^<([A-Za-z][\w.-]*)((?:\s+[\w.-]+\s*=\s*(?:"[^"]*"|'[^']*'))*)\s*(\/?)>/.exec(text.slice(lt, lt + 65536))
+    if (!match) fail('IB Flex XML 标签无法解析（属性必须是成对的带引号键值），已拒绝解析')
     const attrs = {}
-    for (const attribute of match[2].matchAll(/([\w.-]+)\s*=\s*"([^"]*)"/g)) attrs[attribute[1]] = decodeEntities(attribute[2])
+    for (const attribute of match[2].matchAll(/([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs[attribute[1]] = decodeEntities(attribute[2] ?? attribute[3])
     const tag = match[1]
     if (!root.tag) { root.tag = tag; root.attrs = attrs }
     if (tag === 'FlexStatement') pushStatement(attrs)
@@ -259,10 +272,21 @@ export function parseFlexXml(text) {
   return { root: root.tag, control, statements }
 }
 
+// Flex 报文里的日期是压缩格式 YYYYMMDD（如 20261207）；whenGenerated / dateTime 还会带
+// 「YYYYMMDD;HHMMSS」。这里统一归一化成 YYYY-MM-DD，并且必须是真实存在的日历日
+// （2026-02-31 这类会被 Date 顺延的写法判无效）。用户侧入参（splitWindows / 历史范围）
+// 仍然只认 YYYY-MM-DD，不放宽。
 function flexDate(value) {
   const raw = String(value ?? '').trim()
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null
-  return Number.isFinite(Date.parse(raw + 'T00:00:00Z')) && new Date(raw + 'T00:00:00Z').toISOString().slice(0, 10) === raw ? raw : null
+  // 只认两种完整写法：压缩的 YYYYMMDD（真实报文）与带横线的 YYYY-MM-DD（文档/夹具）。
+  // 混写（202601-30）不算有效日期，宁可判无效也不猜。
+  const match = /^(?:(\d{4})(\d{2})(\d{2})|(\d{4})-(\d{2})-(\d{2}))$/.exec(raw)
+  if (!match) return null
+  const [, y1, m1, d1, y2, m2, d2] = match
+  const iso = `${y1 ?? y2}-${m1 ?? m2}-${d1 ?? d2}`
+  const parsed = Date.parse(iso + 'T00:00:00Z')
+  // 回读比对拦住 2026-02-31 这类会被 Date 静默顺延成 2026-03-03 的假日期。
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === iso ? iso : null
 }
 function flexTime(value) {
   const raw = String(value ?? '').trim()
@@ -271,11 +295,18 @@ function flexTime(value) {
   match = /^(\d{2})(\d{2})(\d{2})$/.exec(raw)
   return match ? `${match[1]}:${match[2]}:${match[3]}` : null
 }
+/** 用户侧入参（splitWindows / 历史回补区间）只认 YYYY-MM-DD，与报文侧的压缩日期分开。 */
+function isoDate(value) {
+  const raw = String(value ?? '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null
+  return flexDate(raw)
+}
 function flexDateTime(value) {
   const raw = String(value ?? '').trim()
-  const date = flexDate(raw.slice(0, 10))
-  if (!date) return { date: null, time: null }
-  return { date, time: flexTime(raw.slice(10).replace(/^[,\s;T]+/, '')) }
+  // 兼容 20261208;092639（真实报文）与 2026-01-02, 09:00:00（文档示例）两种写法。
+  const match = /^(\d{4}-\d{2}-\d{2}|\d{8})(.*)$/.exec(raw)
+  if (!match) return { date: null, time: null }
+  return { date: flexDate(match[1]), time: flexTime(match[2].replace(/^[,\s;T]+/, '')) }
 }
 
 // ---- two-step query with polling ----
@@ -325,7 +356,7 @@ async function retrieveStatement({ settings, limiter, get, range }) {
   fail(`IB Flex 报表仍在生成或暂时不可用（${lastRetryable || '多次重试未成功'}），已到轮询上限；请稍后重试`)
 }
 function dayWindow({ from, to }) {
-  if (!flexDate(from) || !flexDate(to) || from > to) fail('IB Flex 日期范围无效，请使用 YYYY-MM-DD')
+  if (!isoDate(from) || !isoDate(to) || from > to) fail('IB Flex 日期范围无效，请使用 YYYY-MM-DD')
   const days = Math.round((Date.parse(to + 'T00:00:00Z') - Date.parse(from + 'T00:00:00Z')) / 86400000) + 1
   if (days > MAX_WINDOW_DAYS) fail('IB Flex 单次请求日期覆盖不能超过 365 天')
   return { from, to, days }
@@ -336,7 +367,7 @@ function addDays(iso, days) {
   return date.toISOString().slice(0, 10)
 }
 export function splitWindows(from, to, maxDays = MAX_WINDOW_DAYS) {
-  if (!flexDate(from) || !flexDate(to) || from > to) fail('IB Flex 历史日期范围无效，请使用 YYYY-MM-DD')
+  if (!isoDate(from) || !isoDate(to) || from > to) fail('IB Flex 历史日期范围无效，请使用 YYYY-MM-DD')
   const windows = []
   let cursor = from
   while (cursor <= to) {
@@ -371,18 +402,24 @@ function brokerAccount(config) {
   if (!raw || !/^[A-Za-z0-9_-]{1,80}$/.test(raw)) fail('IB Flex brokerAccountId 必须明确选择一个账户')
   return raw
 }
+// 真实报表的 Positions 章节 levelOfDetail="SUMMARY"（按合约汇总，position/costBasisPrice/
+// markPrice 都在行里）；Positions 是逐持仓明细口径。两个都按逐持仓处理，只有 SymbolSummary
+// 这类聚合度更高的口径才拒绝——那种行会给错数量。
+const POSITION_LODS = new Set(['summary', 'positions'])
 function position(row, account, warnings) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
-  const lod = row.levelOfDetail == null ? 'Positions' : String(row.levelOfDetail).trim()
-  if (lod !== 'Positions') fail('IB Flex Positions 章节的 Level of Detail 不是逐持仓明细；请在 Portal 将该章节 LoD 改为 Positions')
+  const lod = String(row.levelOfDetail ?? 'SUMMARY').trim().toLowerCase()
+  if (!POSITION_LODS.has(lod)) fail(`IB Flex Positions 章节的 Level of Detail 是 ${row.levelOfDetail}（聚合口径）；只接受 SUMMARY 或 Positions 的逐合约明细，请在 Portal 调整该章节 LoD`)
   const qty = numeric(row.position, '持仓数量')
   if (qty < 0) fail('IB Flex 持仓数量为负（空头）；空头与杠杆持仓不受支持，未返回任何快照')
   if (qty === 0) return null
   const conid = numeric(row.conid, '持仓 conid')
   if (!Number.isSafeInteger(conid) || conid < 1) fail('IB Flex 持仓 conid 必须是正整数')
   const classes = { STK: 'stock', ETF: 'etf', FUND: 'fund' }
-  if (!Object.hasOwn(classes, row.assetClass)) fail(`IB Flex 持仓资产类别 ${row.assetClass ?? '缺失'} 不受支持；只支持现金账户的股票、ETF 与基金，未返回任何快照`)
+  // 真实字段是 assetCategory（STK/ETF/FUND）；assetClass 是早期夹具写法的兼容别名。
+  const category = row.assetCategory ?? row.assetClass
+  if (!Object.hasOwn(classes, category)) fail(`IB Flex 持仓资产类别 ${category ?? '缺失'} 不受支持；只支持现金账户的股票、ETF 与基金，未返回任何快照`)
   if (row.multiplier != null && numeric(row.multiplier, '持仓 multiplier') !== 1) fail('IB Flex 持仓 multiplier 不为 1，不受支持')
   const symbol = nonempty(row.symbol) ? row.symbol.trim() : `CONID-${conid}`
   const avgCost = row.costBasisPrice == null || row.costBasisPrice === '' ? null : numeric(row.costBasisPrice, '持仓成本价')
@@ -390,18 +427,28 @@ function position(row, account, warnings) {
   if (manualPrice === null) warnings.push(`PRICE_UNAVAILABLE: IBKR:${conid}; Flex 报表未提供该合约市价`)
   return {
     symbol, name: [row.description, row.symbol, symbol].find(nonempty)?.trim() || symbol,
-    market: 'IBKR', assetClass: classes[row.assetClass], currency: currency(row.currency),
+    market: 'IBKR', assetClass: classes[category], currency: currency(row.currency),
     qty, avgCost, manualPrice, externalId: `IBKR:${conid}`,
   }
 }
+/** 现金章节的折算汇总行（currency="BASE_SUMMARY" / levelOfDetail="BaseCurrency"）不是真币种：
+ * 跳过不记账、不告警、不算错。 */
+function isBaseSummaryRow(row) {
+  const code = String(row.currency ?? '').trim().toUpperCase()
+  const lod = String(row.levelOfDetail ?? '').trim().toLowerCase()
+  return BASE_SUMMARY_CURRENCIES.has(code) || lod === BASE_SUMMARY_LOD
+}
+/** 现金汇总行 → { holding } 或 { negative: 币种 }。
+ * 负现金（保证金账户的融资负债）不能作为持仓行入库（schema 的 qty 不接受负数），
+ * 所以逐币种排除，由调用方汇总成一条 degraded 警告。 */
 function cashRow(row, account) {
   if (!plain(row)) fail('IB Flex 现金汇总行格式无效')
   const code = currency(String(row.currency ?? '').trim())
   // 多账户查询下汇总行必须带账户号且一致，避免把别的账户现金记进本账户。
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 现金汇总行账户与所选账户不一致')
   const ending = numeric(row.endingCash, '期末现金 endingCash')
-  if (ending < 0) fail('IB Flex 现金余额为负（融资融券或透支）；杠杆账户不受支持，未返回任何快照')
-  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: ending, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` }
+  if (ending < 0) return { negative: code }
+  return { holding: { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: ending, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` } }
 }
 export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async (run, settings) => {
@@ -410,7 +457,10 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     const matches = doc.statements.filter(statement => statement.attrs.accountId === account)
     if (matches.length !== 1) fail(matches.length ? 'IB Flex 报表中出现重复账户报表，已拒绝' : 'IB Flex 报表不包含所选账户；请确认 Portal 查询的账户范围与 brokerAccountId 一致')
     const statement = matches[0]
-    if (!flexDate(statement.attrs.toDate)) fail('IB Flex 报表缺少有效的期末日期（toDate）')
+    // 真实报文的 fromDate/toDate 是压缩格式 20260712；flexDate 归一化成 ISO 后
+    // quoteDate 才符合 snapshot-schema 的日期校验。
+    const toDate = flexDate(statement.attrs.toDate)
+    if (!toDate) fail('IB Flex 报表缺少有效的期末日期（toDate）')
     const holdings = [], warnings = [], ids = new Set(), keys = new Set()
     for (const row of statement.rows.OpenPosition) {
       const holding = position(row, account, warnings)
@@ -419,22 +469,38 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 持仓存在重复合约或代码歧义；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
     }
-    for (const row of statement.rows.CurrencySummary) {
-      const holding = cashRow(row, account)
+    const negativeCash = []
+    // 两种现金标签都收：真实报表只有 CashReportCurrency。真的两种同时出现时以真实标签为准，
+    // 不要把同一批币种算两遍、更不要因为「重复币种行」整轮失败。
+    const cashRows = CASH_ROW_TAGS.map(tag => statement.rows[tag]).find(rows => rows.length) ?? []
+    for (const row of cashRows) {
+      if (isBaseSummaryRow(row)) continue // 折算汇总行不是真币种，跳过
+      const { holding, negative } = cashRow(row, account)
+      if (negative) { negativeCash.push(negative); continue }
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 现金存在重复币种行；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
     }
     if (!holdings.length) fail('IB Flex 报表没有返回任何持仓或现金；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产')
+    // 负现金是保证金/融资负债，本次不记成负债：逐币种排除并明确点名，
+    // 文案不要命中 isAuthFailure 的认证措辞（不写凭据/授权类字眼）。
+    if (negativeCash.length) {
+      const codes = [...new Set(negativeCash)].sort()
+      warnings.push({
+        code: 'FLEX_NEGATIVE_CASH_EXCLUDED',
+        severity: 'degraded',
+        message: `现金余额为负的币种已排除（${codes.join('、')}）：保证金/融资负债未计入，现金总额不含这些币种`,
+      })
+    }
     // Flex 是日终数据：quoteDate 用报告期末日，并用 info 级警告明示非实时。
-    warnings.push({ code: 'FLEX_EOD_DATA', severity: 'info', message: `Flex 报表为日终数据（截至 ${statement.attrs.toDate}），非实时` })
+    warnings.push({ code: 'FLEX_EOD_DATA', severity: 'info', message: `Flex 报表为日终数据（截至 ${toDate}），非实时` })
     return {
       holdings,
       coverage: { stock: 'full', fund: 'full', cash: 'full' },
       warnings,
       queriedAt: new Date(deps.now?.() ?? Date.now()).toISOString(),
       uploadedAt: null,
-      quoteDate: statement.attrs.toDate,
+      quoteDate: toDate,
     }
   })
 }
@@ -453,9 +519,11 @@ function tradeFee(row) {
   const parts = ['ibCommission', 'fees', 'taxes'].map(field => optionalNumber(row, field)).filter(value => value !== null)
   return parts.length ? parts.reduce((sum, value) => sum + Math.abs(value), 0) : null
 }
+// 真实报表的逐笔成交 LoD 是 EXECUTION（单数、大写）；Executions 是文档/夹具写法。
+const EXECUTION_LODS = new Set(['execution', 'executions'])
 function mapTrade(row, warnings, skipped) {
-  const lod = row.levelOfDetail == null ? 'Executions' : String(row.levelOfDetail).trim()
-  if (lod !== 'Executions') { skipped.orders++; return null }
+  const lod = String(row.levelOfDetail ?? 'EXECUTION').trim().toLowerCase()
+  if (!EXECUTION_LODS.has(lod)) { skipped.orders++; return null }
   if (/\bCa\b/.test(String(row.code ?? ''))) { skipped.cancelled++; return null }
   const side = String(row.buySell ?? row.tradeType ?? '').trim().toLowerCase()
   const kind = side === 'buy' || side === 'b' ? 'buy' : side === 'sell' || side === 's' ? 'sell' : null
@@ -543,7 +611,7 @@ function rowKey(row) {
   return row.externalId || JSON.stringify([row.date, row.time, row.kind, row.symbol, row.currency, row.qty, row.price, row.cashAmount])
 }
 export async function fetchIbFlexHistory(source, secrets, range, signal, deps = {}) {
-  const from = flexDate(range?.from), to = flexDate(range?.to)
+  const from = isoDate(range?.from), to = isoDate(range?.to)
   if (!from || !to || from > to) fail('IB Flex 历史日期范围无效，请使用 YYYY-MM-DD')
   const maxWindows = deps.maxWindows ?? DEFAULT_MAX_WINDOWS
   if (!Number.isInteger(maxWindows) || maxWindows < 1 || maxWindows > MAX_WINDOWS) fail('IB Flex maxWindows 必须在 1 到 64 之间')
@@ -577,7 +645,7 @@ export async function fetchIbFlexHistory(source, secrets, range, signal, deps = 
         }
       }
     }
-    if (skipped.orders) warnings.push(`FLEX_TRADE_LOD_SKIPPED: Trades 章节含 ${skipped.orders} 行非 Executions 数据（Orders/Closed Lots 订单与批次汇总），已跳过；请在 Portal 将 Trades 的 Level of Detail 设为 Executions`)
+    if (skipped.orders) warnings.push(`FLEX_TRADE_LOD_SKIPPED: Trades 章节含 ${skipped.orders} 行非逐笔成交数据（Orders/Closed Lots 订单与批次汇总），已跳过；请在 Portal 将 Trades 的 Level of Detail 设为 Executions（逐笔成交，报表里显示为 EXECUTION）`)
     if (skipped.cancelled) warnings.push(`FLEX_TRADE_CANCELLED_SKIPPED: 已跳过 ${skipped.cancelled} 行标记为撤销（Ca）的成交`)
     if (corporateNote) warnings.push('FLEX_CORP_ARCHIVE_ONLY: 公司行动行仅留档，不改动现金与持仓；现金部分以 Cash Transactions 为准')
     rows.sort((a, b) => a.date.localeCompare(b.date) || String(a.time || '').localeCompare(String(b.time || '')))

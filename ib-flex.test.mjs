@@ -4,37 +4,75 @@ import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory, parseFlexX
 import { assertSnapshotContract, assertNoCrossCurrencySum, assertWarningSeverity } from './snapshot-contract.mjs'
 import { isAuthFailure } from './auth-errors.mjs'
 
-// 全部为合成 XML 夹具：账户号 U999/U888、代码 ABC/XYZ、金额都是明显虚构的示例值。
-// 不包含任何真实账号、真实 token 或真实报表数据。
+// 夹具逐项对齐 2026-12-08 实测的真实 Flex 报文形状，而不是文档示意形状：
+//   · 控制报文 FlexStatementResponse 的属性是单引号，IBKR 实际就是这么发的；
+//   · 日期字段是压缩格式 YYYYMMDD，生成/成交时间是 YYYYMMDD;HHMMSS；
+//   · 持仓用 assetCategory（STK/ETF/FUND）+ levelOfDetail="SUMMARY"；
+//   · 现金章节是 CashReport > CashReportCurrency，首行 BASE_SUMMARY / BaseCurrency 是折算汇总；
+//   · 成交行 levelOfDetail="EXECUTION"（单数、大写）；
+//   · 报表里还有 PriorPeriodPosition / ConversionRate 这类不入账的章节，扫描器必须忽略。
+// 账户号 U999/U888、代码 ABC/XYZ、金额都是明显虚构的示例值；不含任何真实账号、真实 token
+// 或真实报表数据。
 const source = { connector: 'ib', transport: 'flex', brokerAccountId: 'U999', queryId: 123456 }
 const secrets = { flexToken: '1234567890-0000000000' }
+const FROM = '20260101'
+const TO = '20260130'
 
-const attrs = extra => Object.entries(extra).map(([k, v]) => ` ${k}="${v}"`).join('')
-const openPosition = (conid, extra = {}) => `<OpenPosition accountId="U999" currency="USD" assetClass="STK" position="10" markPrice="12.5" costBasisPrice="9" conid="${conid}" symbol="ABC${conid}" description="Fixture Industries ${conid}" levelOfDetail="Positions"${attrs(extra)}/>`
-const tradeRow = (id, extra = {}) => `<Trade accountId="U999" currency="USD" assetClass="STK" conid="111" symbol="ABC111" description="Fixture Industries" tradeID="${id}" transactionID="X${id}" tradeDate="2026-01-05" tradeTime="10:30:00" quantity="10" tradePrice="12.5" proceeds="-125" tradeType="Buy" buySell="Buy" ibCommission="-1" fees="-0.5" taxes="" levelOfDetail="Executions" code="O"${attrs(extra)}/>`
-const cashTxRow = (id, extra = {}) => `<CashTransaction accountId="U999" currency="USD" amount="5000" type="Deposits" dateTime="2026-01-02, 09:00:00" description="Fixture wire in" transactionID="${id}"${attrs(extra)}/>`
-const corpRow = (id, extra = {}) => `<CorporateAction accountId="U999" currency="USD" type="Stock Split" amount="10" dateTime="2026-01-20, 08:00:00" description="2-for-1 fixture split" transactionID="${id}" symbol="ABC111" conid="111"${attrs(extra)}/>`
+// undefined 表示「这条属性不写」；空字符串会如实写成 attr=""（真实报文里空字段就是这么发的）。
+const attrs = extra => Object.entries(extra).filter(([, value]) => value !== undefined).map(([k, v]) => ` ${k}="${v}"`).join('')
+const row = (tag, base, extra = {}) => `<${tag}${attrs({ ...base, ...extra })}/>`
+const openPosition = (conid, extra) => row('OpenPosition', {
+  accountId: 'U999', currency: 'USD', assetCategory: 'STK', position: '10', markPrice: '12.5', costBasisPrice: '9',
+  conid, symbol: `ABC${conid}`, description: `Fixture Industries ${conid}`, levelOfDetail: 'SUMMARY', multiplier: '1', reportDate: TO,
+}, extra)
+const tradeRow = (id, extra) => row('Trade', {
+  accountId: 'U999', currency: 'USD', assetCategory: 'STK', conid: '111', symbol: 'ABC111', description: 'Fixture Industries',
+  tradeID: id, transactionID: `X${id}`, tradeDate: '20260105', quantity: '10', tradePrice: '12.5',
+  proceeds: '-125', tradeType: 'Buy', buySell: 'BUY', ibCommission: '-1', taxes: '0.5',
+  levelOfDetail: 'EXECUTION', code: 'O', reportDate: TO, dateTime: '20260130;100000',
+}, extra)
+const cashTxRow = (id, extra) => row('CashTransaction', {
+  accountId: 'U999', currency: 'USD', amount: '5000', type: 'Deposits', dateTime: '20260102;090000',
+  description: 'Fixture wire in', transactionID: id,
+}, extra)
+const corpRow = (id, extra) => row('CorporateAction', {
+  accountId: 'U999', currency: 'USD', type: 'Stock Split', amount: '10', dateTime: '20260120;080000',
+  description: '2-for-1 fixture split', transactionID: id, symbol: 'ABC111', conid: '111',
+}, extra)
+const cashCurrencyRow = (code, endingCash, levelOfDetail = 'Currency') => row('CashReportCurrency', {
+  accountId: 'U999', currency: code, levelOfDetail, fromDate: FROM, toDate: TO, startingCash: '1000', endingCash,
+})
+// 现金章节第一行永远是折算汇总：currency="BASE_SUMMARY" levelOfDetail="BaseCurrency"。
+const baseSummaryRow = (endingCash = '9999') => cashCurrencyRow('BASE_SUMMARY', endingCash, 'BaseCurrency')
 
-function statementXml({ positions = [openPosition(111), openPosition(222, { assetClass: 'ETF', symbol: 'ETF222' })], cash = ['<CurrencySummary accountId="U999" currency="USD" endingCash="1234.5" startingCash="1000"/>', '<CurrencySummary accountId="U999" currency="EUR" endingCash="88" startingCash="90"/>'], trades = [], cashTx = [], corp = [], accountId = 'U999', toDate = '2026-01-30', information = '' } = {}) {
+function statementXml({
+  positions = [openPosition(111), openPosition(222, { assetCategory: 'ETF', symbol: 'ETF222' })],
+  cash = [baseSummaryRow(), cashCurrencyRow('USD', '1234.5'), cashCurrencyRow('EUR', '88')],
+  trades = [], cashTx = [], corp = [], accountId = 'U999', toDate = TO, information = '',
+} = {}) {
   const wrap = list => list.join('')
   return `<?xml version="1.0" encoding="UTF-8"?>
-<FlexQueryResponse format="3" queryName="fixture-query" type="AF">
+<FlexQueryResponse queryName="fixture-query" type="AF">
 <FlexStatements count="1">
-<FlexStatement accountId="${accountId}" fromDate="2026-01-01" toDate="${toDate}" period="fixture" whenGenerated="31 January, 2026 10:00 AM EST">
-${information ? `<AccountInformation accountId="${accountId}" currency="USD" accountType="Individual"/>` : ''}
-<OpenPositions>${wrap(positions)}</OpenPositions>
+<FlexStatement accountId="${accountId}" fromDate="${FROM}" toDate="${toDate}" period="LastBusinessDay" whenGenerated="20260131;100000">
+${information ? `<AccountInformation accountId="${accountId}" model="Independent" currency="USD" accountType="Individual" accountCapabilities="Margin"/>` : ''}
+<EquitySummaryInBase><EquitySummaryByReportDateInBase accountId="${accountId}" currency="USD" reportDate="${TO}" cash="1322.5" stock="125"/></EquitySummaryInBase>
 <CashReport>${wrap(cash)}</CashReport>
+<OpenPositions>${wrap(positions)}</OpenPositions>
+<PriorPeriodPositions><PriorPeriodPosition accountId="${accountId}" currency="USD" assetCategory="STK" conid="111" symbol="ABC111" position="4" levelOfDetail="SUMMARY"/></PriorPeriodPositions>
 <Trades>${wrap(trades)}</Trades>
-<CashTransactions>${wrap(cashTx)}</CashTransactions>
 <CorporateActions>${wrap(corp)}</CorporateActions>
+<CashTransactions>${wrap(cashTx)}</CashTransactions>
+<ConversionRates><ConversionRate reportDate="${TO}" fromCurrency="EUR" toCurrency="USD" rate="1.05"/></ConversionRates>
 </FlexStatement>
 </FlexStatements>
 </FlexQueryResponse>`
 }
+// 控制报文的属性是单引号（IBKR 的真实写法），这里默认就用单引号。
 const controlXml = (status, extra = '') => `<?xml version="1.0" encoding="UTF-8"?>
-<FlexStatementResponse timestamp="1 January, 2026 10:00 AM EST"><Status>${status}</Status>${extra}</FlexStatementResponse>`
+<FlexStatementResponse timestamp='08 December, 2026 09:28 AM EST'><Status>${status}</Status>${extra}</FlexStatementResponse>`
 const failXml = (code, message) => controlXml('Fail', `<ErrorCode>${code}</ErrorCode><ErrorMessage>${message}</ErrorMessage>`)
-const successXml = reference => controlXml('Success', `<ReferenceCode>${reference}</ReferenceCode><url>https://fixture.invalid/AccountManagement/FlexWebService/GetStatement</url>`)
+const successXml = reference => controlXml('Success', `<ReferenceCode>${reference}</ReferenceCode><Url>https://fixture.invalid/AccountManagement/FlexWebService/GetStatement</Url>`)
 
 /** deps.request 注入的假 Flex 服务：sendScript/getScript 逐次出队（字符串=响应体，
  * {error}=抛错），耗尽后回落到默认成功序列。时钟与轮询全部注入，测试不真等。 */
@@ -65,14 +103,20 @@ const getCount = calls => calls.filter(c => c.url.pathname.endsWith('/GetStateme
 
 // ---- XML scanner ----
 test('XML scanner keeps rows under their own FlexStatement and reads control documents', () => {
-  const doc = parseFlexXml(statementXml({ accountId: 'U999' }) + '')
+  const doc = parseFlexXml(statementXml({ accountId: 'U999' }))
   assert.equal(doc.root, 'FlexQueryResponse')
   assert.deepEqual(doc.control, { status: null, referenceCode: null, url: null, errorCode: null, errorMessage: null })
   assert.equal(doc.statements.length, 1)
   assert.equal(doc.statements[0].attrs.accountId, 'U999')
-  assert.equal(doc.statements[0].attrs.toDate, '2026-01-30')
+  // 扫描器保留报文原样（压缩日期），归一化由快照层做，两层不互相冒充。
+  assert.equal(doc.statements[0].attrs.toDate, '20260130')
   assert.equal(doc.statements[0].rows.OpenPosition.length, 2)
-  assert.equal(doc.statements[0].rows.CurrencySummary.length, 2)
+  // 真实现金章节标签是 CashReportCurrency；旧写法 CurrencySummary 收集到自己的桶里，不混用。
+  assert.equal(doc.statements[0].rows.CashReportCurrency.length, 3)
+  assert.equal(doc.statements[0].rows.CurrencySummary.length, 0)
+  // 报表里不入账的章节不能被当成持仓行混进来。
+  assert.equal(doc.statements[0].rows.PriorPeriodPosition, undefined)
+  assert.equal(doc.statements[0].rows.ConversionRate, undefined)
   const control = parseFlexXml(failXml('1019', 'Statement generation in progress.'))
   assert.equal(control.root, 'FlexStatementResponse')
   assert.equal(control.control.status, 'fail')
@@ -82,6 +126,30 @@ test('XML scanner keeps rows under their own FlexStatement and reads control doc
   assert.equal(ok.control.status, 'success')
   assert.equal(ok.control.referenceCode, '778899')
 })
+
+test('real control document uses single-quoted attributes and still parses (double quotes keep working)', async () => {
+  // IBKR 实测原样：FlexStatementResponse 的属性是单引号，此前严格双引号正则会在第一步 SendRequest 就抛错。
+  const raw = `<FlexStatementResponse timestamp='08 December, 2026 09:28 AM EST'>
+<Status>Success</Status>
+<ReferenceCode>9999000011</ReferenceCode>
+<Url>https://gdcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement</Url>
+</FlexStatementResponse>`
+  const doc = parseFlexXml(raw)
+  assert.equal(doc.root, 'FlexStatementResponse')
+  assert.equal(doc.control.status, 'success')
+  assert.equal(doc.control.referenceCode, '9999000011')
+  // 真实报文的 URL 元素是 <Url>（首字母大写，官方文档写法），也要读得到。
+  assert.match(doc.control.url, /GetStatement$/)
+  // 文档示意的双引号写法照样能解析：两种引号都收，不是只放行其中一种。
+  assert.equal(parseFlexXml(raw.replaceAll("'", '"')).control.referenceCode, '9999000011')
+  // 单双引号混用、同一标签里各属性各自闭合，也是合法 XML。
+  assert.equal(parseFlexXml(`<FlexStatementResponse timestamp='x' note="y"><Status>Success</Status><ReferenceCode>R1</ReferenceCode></FlexStatementResponse>`).control.referenceCode, 'R1')
+  const f = fixture({ sendScript: [raw] })
+  const snapshot = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  assert.equal(f.calls[1].url.searchParams.get('q'), '9999000011')
+  assert.ok(snapshot.holdings.length)
+})
+
 test('XML scanner decodes the documented entities and rejects everything else it cannot vouch for', () => {
   assert.equal(parseFlexXml('<FlexStatementResponse><Status>Ok&amp;Fine&lt;1&gt;</Status></FlexStatementResponse>').control.status, 'ok&fine<1>')
   const bad = [
@@ -91,6 +159,8 @@ test('XML scanner decodes the documented entities and rejects everything else it
     '<A><![CDATA[x]]></A>', // CDATA
     '<A t="&unknown;">x</A>', // undefined entity
     '<A t=x>x</A>', // unquoted attribute
+    "<A t='x>x</A>", // unclosed single quote
+    "<A t='x\">y</A>", // quotes must pair, not merely start
     '<A t="1">unclosed', // unclosed element
     'not xml at all', // no root
     '<?xml version="1.0"?><FlexQueryResponse><FlexStatements count="2"><FlexStatement accountId="U999"></FlexStatement></FlexStatements></FlexQueryResponse>', // count mismatch
@@ -112,6 +182,7 @@ test('two-step flow: SendRequest reference code feeds GetStatement and the snaps
   assert.equal(f.calls[1].url.pathname.endsWith('/GetStatement'), true)
   assert.equal(f.calls[1].url.searchParams.get('q'), '778899')
   assert.deepEqual(raw.coverage, { stock: 'full', fund: 'full', cash: 'full' })
+  // 报文里 toDate="20260130"（压缩格式）；快照的 quoteDate 必须是 ISO 日期。
   assert.equal(raw.quoteDate, '2026-01-30')
   assert.equal(raw.uploadedAt, null)
   const holdings = raw.holdings
@@ -125,6 +196,165 @@ test('two-step flow: SendRequest reference code feeds GetStatement and the snaps
   assert.equal(normalized.complete, true)
   assert.equal(normalized.quoteDate, '2026-01-30')
   assertNoCrossCurrencySum(raw, ['cash'])
+})
+
+// 验收用例：整份报文按 2026-12-08 实测的真实形状搭（单引号控制报文、压缩日期、
+// assetCategory、levelOfDetail="SUMMARY"、CashReport>CashReportCurrency、BASE_SUMMARY 汇总行、
+// 负现金、EXECUTION 成交、以及 PriorPeriodPosition/ConversionRate 等不入账章节）。
+// 之前 5 条夹具用例全绿却对真报文 100% 跑不通，就是因为它测的是文档示意形状而不是这个形状。
+test('acceptance: a report in the real Flex shape goes end to end (snapshot, accounts, history)', async () => {
+  const realShaped = `<?xml version="1.0" encoding="UTF-8"?>
+<FlexQueryResponse queryName="fixture-query" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="U999" fromDate="20261207" toDate="20261207" period="LastBusinessDay" whenGenerated="20261208;092639">
+<AccountInformation accountId="U999" acctAlias="" model="Independent" currency="USD" accountType="Individual" customerType="Individual" accountCapabilities="Margin" tradingPermissions="V17" lastTradedDate="20261208;092639" primaryEmail="fixture@example.invalid" />
+<EquitySummaryInBase>
+<EquitySummaryByReportDateInBase accountId="U999" currency="USD" reportDate="20261207" cash="1234.56" stock="1234.56" />
+</EquitySummaryInBase>
+<CashReport>
+<CashReportCurrency accountId="U999" acctAlias="" model="Independent" currency="BASE_SUMMARY" levelOfDetail="BaseCurrency" fromDate="20261207" toDate="20261207" startingCash="1234.56" deposits="1234.56" endingCash="1234.56" />
+<CashReportCurrency accountId="U999" acctAlias="" model="Independent" currency="HKD" levelOfDetail="Currency" fromDate="20261207" toDate="20261207" startingCash="1234.56" deposits="1234.56" endingCash="1234.56" />
+<CashReportCurrency accountId="U999" acctAlias="" model="Independent" currency="SEK" levelOfDetail="Currency" fromDate="20261207" toDate="20261207" startingCash="-1234.56" deposits="1234.56" endingCash="-1234.56" />
+<CashReportCurrency accountId="U999" acctAlias="" model="Independent" currency="SGD" levelOfDetail="Currency" fromDate="20261207" toDate="20261207" startingCash="1234.56" deposits="1234.56" endingCash="1234.56" />
+<CashReportCurrency accountId="U999" acctAlias="" model="Independent" currency="USD" levelOfDetail="Currency" fromDate="20261207" toDate="20261207" startingCash="-1234.56" deposits="1234.56" endingCash="-1234.56" />
+</CashReport>
+<OpenPositions>
+<OpenPosition accountId="U999" acctAlias="" model="Independent" currency="HKD" fxRateToBase="1234.56" assetCategory="STK" subCategory="V1353" symbol="AAA1354" description="Fixture Instrument 1355" conid="101356" securityID="101357" cusip="" isin="101360" listingExchange="V1362" multiplier="1" strike="" expiry="" putCall="" position="1234.56" markPrice="1234.56" costBasisPrice="1234.56" reportDate="20261207" levelOfDetail="SUMMARY" />
+<OpenPosition accountId="U999" acctAlias="" model="Independent" currency="USD" fxRateToBase="1234.56" assetCategory="STK" subCategory="ADR" symbol="AAA1604" description="Fixture Instrument 1605" conid="101606" securityID="101607" cusip="101609" isin="101610" listingExchange="V1612" multiplier="1" strike="" expiry="" putCall="" position="1234.56" markPrice="1234.56" costBasisPrice="1234.56" reportDate="20261207" levelOfDetail="SUMMARY" />
+</OpenPositions>
+<ComplexPositions>
+</ComplexPositions><FxPositions>
+</FxPositions><Trades>
+<Trade accountId="U999" acctAlias="" model="Independent" currency="USD" fxRateToBase="1234.56" assetCategory="STK" subCategory="ADR" symbol="AAA1654" description="Fixture Instrument 1655" conid="101656" securityID="101657" cusip="101659" isin="101660" listingExchange="V1662" multiplier="1" tradeID="101669" transactionID="101704" tradeDate="20261207" dateTime="20261208;092639" quantity="1234.56" tradePrice="1234.56" proceeds="-1234.56" taxes="1234.56" ibCommission="-1234.56" buySell="BUY" transactionType="ExchTrade" orderType="LMT" exchange="V1681" levelOfDetail="EXECUTION" code="" reportDate="20261207" />
+</Trades>
+<TransactionTaxes>
+</TransactionTaxes><UnbookedTrades>
+</UnbookedTrades><PriorPeriodPositions>
+<PriorPeriodPosition accountId="U999" currency="USD" assetCategory="STK" conid="101356" symbol="AAA1354" position="1234.56" levelOfDetail="SUMMARY" reportDate="20261207" />
+</PriorPeriodPositions>
+<CorporateActions>
+</CorporateActions><CashTransactions>
+</CashTransactions><SLBOpenContracts>
+</SLBOpenContracts><ConversionRates>
+<ConversionRate reportDate="20261207" fromCurrency="SEK" toCurrency="USD" rate="1234.56" />
+<ConversionRate reportDate="20261207" fromCurrency="HKD" toCurrency="USD" rate="1234.56" />
+</ConversionRates>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>`
+  // 控制报文按 IBKR 实测原样：属性单引号。
+  const control = `<FlexStatementResponse timestamp='08 December, 2026 09:28 AM EST'>
+<Status>Success</Status>
+<ReferenceCode>9999000011</ReferenceCode>
+<Url>https://gdcdyn.interactivebrokers.com/AccountManagement/FlexWebService/GetStatement</Url>
+</FlexStatementResponse>`
+  const run = async fn => {
+    let n = 0
+    return fn(undefined, { pollIntervalMs: 0, maxPolls: 2, sleep: async () => {}, rateLimiter: { throttle: async () => {} }, request: async () => (n++ === 0 ? control : realShaped) })
+  }
+  const raw = await run((_s, deps) => fetchIbFlexSnapshot(source, secrets, undefined, deps))
+  // 6 → 2 个持仓 + 2 个正现金币种（HKD/SGD）；SEK/USD 负现金逐条排除，BASE_SUMMARY 不生成现金行。
+  assert.deepEqual(raw.holdings.map(h => [h.symbol, h.assetClass, h.currency]), [
+    ['AAA1354', 'stock', 'HKD'], ['AAA1604', 'stock', 'USD'],
+    ['CASH:HKD', 'cash', 'HKD'], ['CASH:SGD', 'cash', 'SGD'],
+  ])
+  assert.equal(raw.quoteDate, '2026-12-07')
+  const negative = raw.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED')
+  assert.equal(negative.severity, 'degraded')
+  assert.match(negative.message, /SEK/)
+  assert.match(negative.message, /USD/)
+  assert.ok(!isAuthFailure(negative.message))
+  // 全量跑一遍共享契约：真实形状也必须能过 schema 归一化。
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assert.equal(normalized.quoteDate, '2026-12-07')
+  assertWarningSeverity(normalized, 'FLEX_NEGATIVE_CASH_EXCLUDED', 'degraded')
+  assertWarningSeverity(normalized, 'FLEX_EOD_DATA', 'info')
+  // 账户列表读 AccountInformation 的 reporting currency。
+  const accounts = await run((_s, deps) => listIbFlexAccounts(source, secrets, undefined, deps))
+  assert.deepEqual(accounts.accounts.map(a => [a.id, a.currency]), [['U999', 'USD']])
+  // 历史回补：EXECUTION 成交必须收下（此前只认 Executions，真实报文整段被跳过）。
+  const history = await run((_s, deps) => fetchIbFlexHistory(source, secrets, { from: '2026-12-07', to: '2026-12-07' }, undefined, deps))
+  assert.equal(history.rows.length, 1)
+  assert.deepEqual([history.rows[0].externalId, history.rows[0].date, history.rows[0].kind, history.rows[0].symbol], ['101669', '2026-12-07', 'buy', 'AAA1654'])
+  assert.ok(!history.warnings.some(w => /FLEX_TRADE_LOD_SKIPPED/.test(w.message || w)))
+})
+
+test('compressed Flex dates are normalized; invalid calendar days and user-side YYYYMMDD inputs are still rejected', async () => {
+  // 真实报文：fromDate/toDate 用 YYYYMMDD，whenGenerated 用 YYYYMMDD;HHMMSS。
+  const f = fixture()
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  assert.equal(raw.quoteDate, '2026-01-30')
+  for (const bad of ['20260231', '20261301', '2026-02-31', '2026-1-30', '202601-30', '']) {
+    const g = fixture({ statement: statementXml({ toDate: bad }) })
+    await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, g.deps), /期末日期/, bad)
+  }
+  // 交易侧的压缩日期同样归一化；文档示意的「YYYY-MM-DD, HH:MM:SS」写法继续兼容。
+  const history = fixture({ statement: statementXml({ cashTx: [cashTxRow('C9', { dateTime: '2026-01-02, 09:00:00' })] }) })
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2026-01-01', to: '2026-01-31' }, undefined, history.deps)
+  assert.deepEqual([out.rows[0].date, out.rows[0].time], ['2026-01-02', '09:00:00'])
+  // 用户侧入参（历史区间 / 分窗）保持 YYYY-MM-DD 严格校验，不跟着报文放宽。
+  await assert.rejects(fetchIbFlexHistory(source, secrets, { from: '20260101', to: '20260131' }, undefined, f.deps), /日期范围无效/)
+  assert.throws(() => splitWindows('20260101', '20260131'), /YYYY-MM-DD/)
+})
+
+test('positions read the real assetCategory field (assetClass kept as a compatibility alias)', async () => {
+  const f = fixture({ statement: statementXml({ positions: [openPosition(111), openPosition(222, { assetCategory: 'ETF' }), openPosition(333, { assetCategory: 'FUND' })] }) })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.assetClass]), [
+    ['ABC111', 'stock'], ['ABC222', 'etf'], ['ABC333', 'fund'],
+  ])
+  const alias = fixture({ statement: statementXml({ positions: [openPosition(444, { assetCategory: undefined, assetClass: 'ETF' })] }) })
+  const raw2 = await fetchIbFlexSnapshot(source, secrets, undefined, alias.deps)
+  assert.equal(raw2.holdings.find(h => h.externalId === 'IBKR:444').assetClass, 'etf')
+})
+
+test('position Level of Detail: SUMMARY (the real value) and Positions are both per-contract; SymbolSummary is still refused', async () => {
+  for (const lod of ['SUMMARY', 'Positions', 'summary']) {
+    const f = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: lod })] }) })
+    const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+    assert.equal(raw.holdings.find(h => h.externalId === 'IBKR:111').qty, 10, lod)
+  }
+  const bad = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: 'SymbolSummary' })] }) })
+  await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, bad.deps), error => /SymbolSummary/.test(error.message) && /只接受 SUMMARY/.test(error.message))
+})
+
+test('cash rows come from CashReportCurrency; the BASE_SUMMARY/BaseCurrency roll-up is skipped silently', async () => {
+  const f = fixture({ statement: statementXml({ cash: [baseSummaryRow('9999'), cashCurrencyRow('USD', '10'), cashCurrencyRow('HKD', '20')] }) })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.qty]), [['CASH:USD', 10], ['CASH:HKD', 20]])
+  assert.ok(!raw.holdings.some(h => /BASE_SUMMARY/.test(h.symbol)), 'the converted roll-up must never become a cash holding')
+  assert.ok(!raw.warnings.some(w => /BASE_SUMMARY|汇总/.test(w.message || w)), 'skipping the roll-up is not a warning')
+  // 防御性：levelOfDetail=BaseCurrency 的行即使币种写成 USD 也属于汇总，不算现金。
+  const lodOnly = fixture({ statement: statementXml({ cash: [cashCurrencyRow('USD', '5', 'BaseCurrency'), cashCurrencyRow('EUR', '7')] }) })
+  const raw2 = await fetchIbFlexSnapshot(source, secrets, undefined, lodOnly.deps)
+  assert.deepEqual(raw2.holdings.filter(h => h.assetClass === 'cash').map(h => [h.currency, h.qty]), [['EUR', 7]])
+  // 只有汇总行时没有真实现金：如实报空，而不是凭空造一条 CASH:BASE_SUMMARY。
+  const only = fixture({ statement: statementXml({ positions: [], cash: [baseSummaryRow()] }) })
+  await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, only.deps), /没有返回任何持仓或现金/)
+})
+
+test('negative cash (margin financing) is dropped per currency with a degraded warning naming them, never an auth failure', async () => {
+  const f = fixture({
+    statement: statementXml({
+      positions: [openPosition(111)],
+      cash: [baseSummaryRow(), cashCurrencyRow('HKD', '500'), cashCurrencyRow('SEK', '-1234.56'), cashCurrencyRow('USD', '-99.5')],
+    }),
+  })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  // 正现金币种和全部持仓照常出快照；负现金币种逐条排除。
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.qty]), [['CASH:HKD', 500]])
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => h.externalId), ['IBKR:111'])
+  const warning = raw.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED')
+  assert.ok(warning, 'excluding negative cash must be reported')
+  assert.equal(warning.severity, 'degraded')
+  assert.match(warning.message, /SEK/)
+  assert.match(warning.message, /USD/)
+  assert.match(warning.message, /保证金|融资/)
+  assert.match(warning.message, /现金总额不含这些币种/)
+  assert.ok(!isAuthFailure(warning.message), '排除负现金的警告不得被当成凭据失效')
+  const normalized = assertSnapshotContract(raw, { complete: true, warning: /保证金/ })
+  assertWarningSeverity(normalized, 'FLEX_NEGATIVE_CASH_EXCLUDED', 'degraded')
+  assert.equal(normalized.holdings.filter(h => h.assetClass === 'cash').length, 1)
 })
 
 test('generation in progress is polled with the injected clock, then succeeds', async () => {
@@ -148,11 +378,10 @@ test('poll budget exhausted on a retryable code fails honestly without auth word
 })
 
 test('auth failures are phrased so isAuthFailure fires; rate limit, config, empty and network failures never do', async () => {
-  for (const [code, message, text] of [['1015', 'Token is invalid.', failXml('1015', 'Token is invalid.')], ['1012', 'Token has expired.', failXml('1012', 'Token has expired.')], ['1011', 'Service account is inactive.', failXml('1011', 'Service account is inactive.')]]) {
+  for (const [code, text] of [['1015', failXml('1015', 'Token is invalid.')], ['1012', failXml('1012', 'Token has expired.')], ['1011', failXml('1011', 'Service account is inactive.')]]) {
     const f = fixture({ sendScript: [text] })
     await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, f.deps), error => { assert.ok(isAuthFailure(error.message), `code ${code} must mark needsReauth`); assert.match(error.message, /重新粘贴 Flex Token/); return true })
     assert.equal(sendCount(f.calls), 1, `code ${code} must not retry`)
-    void message
   }
   const rate = fixture({ sendScript: [failXml('1018', 'Too many requests have been made from this token. Please try again shortly.'), failXml('1018', 'Too many requests have been made from this token. Please try again shortly.')] })
   await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, { ...rate.deps, maxPolls: 1 }), error => { assert.ok(!isAuthFailure(error.message)); assert.match(error.message, /限流|轮询上限|错误码 1018/); return true })
@@ -164,18 +393,18 @@ test('auth failures are phrased so isAuthFailure fires; rate limit, config, empt
   await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, network.deps), error => { assert.ok(!isAuthFailure(error.message) && !/private/.test(error.message)); return true })
 })
 
-test('snapshot fail-closed: unsupported classes, shorts, margin cash, duplicates and mismatched accounts reject whole snapshots', async () => {
+test('snapshot fail-closed: unsupported classes, shorts, aggregated LoD, duplicates and mismatched accounts reject whole snapshots', async () => {
   const cases = [
-    statementXml({ positions: [openPosition(111, { assetClass: 'OPT' })] }),
+    statementXml({ positions: [openPosition(111, { assetCategory: 'OPT' })] }),
+    statementXml({ positions: [openPosition(111, { assetCategory: '' })] }),
     statementXml({ positions: [openPosition(111, { position: '-5' })] }),
     statementXml({ positions: [openPosition(111, { multiplier: '100' })] }),
-    statementXml({ positions: [openPosition(111, { markPrice: '' })] .concat([openPosition(111)]) }),
-    statementXml({ cash: ['<CurrencySummary accountId="U999" currency="USD" endingCash="-30"/>'] }),
-    statementXml({ cash: ['<CurrencySummary accountId="U999" currency="USD" endingCash="1"/>', '<CurrencySummary accountId="U999" currency="USD" endingCash="2"/>'] }),
+    statementXml({ positions: [openPosition(111).replace('markPrice="12.5"', 'markPrice=""').concat(openPosition(111))] }),
+    statementXml({ cash: [cashCurrencyRow('USD', '1'), cashCurrencyRow('USD', '2')] }),
     statementXml({ accountId: 'U888' }),
     statementXml({ positions: [openPosition(111).replace('accountId="U999"', 'accountId="U888"')] }),
-    statementXml({ cash: ['<CurrencySummary currency="USD" endingCash="1"/>'] .map(x => x.replace('currency="USD"', 'currency="usd"')) }),
-    statementXml({ positions: ['<OpenPosition accountId="U999" currency="USD" assetClass="STK" position="1" conid="111" symbol="ABC" levelOfDetail="SymbolSummary"/>'] }),
+    statementXml({ cash: [cashCurrencyRow('usd', '1')] }),
+    statementXml({ positions: [openPosition(111, { levelOfDetail: 'SymbolSummary' })] }),
   ]
   for (const statement of cases) {
     const f = fixture({ statement })
@@ -190,12 +419,12 @@ test('snapshot fail-closed: unsupported classes, shorts, margin cash, duplicates
 })
 
 test('missing price warns, imports null, and coverage stays complete; missing cost imports null', async () => {
-  const f = fixture({ statement: statementXml({ positions: [openPosition(111, { markPrice: '' })], cash: ['<CurrencySummary accountId="U999" currency="USD" endingCash="10"/>'] }) })
+  const f = fixture({ statement: statementXml({ positions: [openPosition(111, { markPrice: '' })], cash: [cashCurrencyRow('USD', '10')] }) })
   const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
   const normalized = assertSnapshotContract(raw, { complete: true, warning: /^PRICE_UNAVAILABLE: IBKR:111/ })
   assert.equal(normalized.holdings.find(h => h.externalId === 'IBKR:111').manualPrice, null)
   assert.equal(normalized.holdings.find(h => h.externalId === 'IBKR:111').qty, 10)
-  const noCost = fixture({ statement: statementXml({ positions: [openPosition(111, { costBasisPrice: '' })], cash: ['<CurrencySummary accountId="U999" currency="USD" endingCash="10"/>'] }) })
+  const noCost = fixture({ statement: statementXml({ positions: [openPosition(111, { costBasisPrice: '' })], cash: [cashCurrencyRow('USD', '10')] }) })
   const raw2 = await fetchIbFlexSnapshot(source, secrets, undefined, noCost.deps)
   assert.equal(assertSnapshotContract(raw2, { complete: true }).holdings.find(h => h.externalId === 'IBKR:111').avgCost, null)
 })
@@ -203,7 +432,7 @@ test('missing price warns, imports null, and coverage stays complete; missing co
 // ---- accounts ----
 test('listAccounts extracts and dedupes account ids from one query and reads the base currency when present', async () => {
   const two = statementXml({ accountId: 'U999', information: 'x' }).replace('<FlexStatements count="1">', '<FlexStatements count="2">')
-    .replace('</FlexStatement>', '</FlexStatement><FlexStatement accountId="U888" fromDate="2026-01-01" toDate="2026-01-30" period="fixture" whenGenerated="x"><OpenPositions></OpenPositions><CashReport></CashReport><Trades></Trades><CashTransactions></CashTransactions><CorporateActions></CorporateActions></FlexStatement>')
+    .replace('</FlexStatement>', '</FlexStatement><FlexStatement accountId="U888" fromDate="20260101" toDate="20260130" period="LastBusinessDay" whenGenerated="20260131;100000"><AccountInformation accountId="U888" currency="" /><OpenPositions></OpenPositions><CashReport></CashReport><Trades></Trades><CashTransactions></CashTransactions><CorporateActions></CorporateActions></FlexStatement>')
   const f = fixture({ statement: two })
   const result = await listIbFlexAccounts(source, secrets, undefined, f.deps)
   assert.deepEqual(result.accounts.map(a => [a.id, a.currency]), [['U999', 'USD'], ['U888', null]])
@@ -214,14 +443,17 @@ test('listAccounts extracts and dedupes account ids from one query and reads the
 // ---- history ----
 test('history maps executions, cash transactions and corporate actions onto the normalized fields', async () => {
   const statement = statementXml({
-    trades: [tradeRow('T1'), tradeRow('T2', { buySell: 'Sell', tradeType: 'Sell', proceeds: '124', tradeDate: '2026-01-06', tradeTime: '160000' })],
+    // 真实成交行的 LoD 是 EXECUTION（单数、大写）；buySell 是 BUY/SELL。
+    // tradeTime 在真实 Trades 章节里没有（只有报表生成时间 dateTime），T1 就按真实形状缺省；
+    // T2 带上 tradeTime 覆盖「有该字段时按 HHMMSS/HH:MM:SS 解析」。
+    trades: [tradeRow('T1'), tradeRow('T2', { buySell: 'SELL', tradeType: 'Sell', proceeds: '124', tradeDate: '20260106', tradeTime: '160000' })],
     cashTx: [
       cashTxRow('C1'),
-      cashTxRow('C2', { type: 'Dividends', amount: '8.5', symbol: 'ABC111', dateTime: '2026-01-15, 08:00:00' }),
-      cashTxRow('C3', { type: 'WHT', amount: '-1.7', symbol: 'ABC111', dateTime: '2026-01-15, 08:00:00' }),
-      cashTxRow('C4', { type: 'Broker Interest', amount: '0.4', dateTime: '2026-01-18, 06:00:00' }),
-      cashTxRow('C5', { type: 'Withdrawals', amount: '-2000', dateTime: '2026-01-19' }),
-      cashTxRow('C6', { type: 'Mystery Bonus', amount: '3', dateTime: '2026-01-21' }),
+      cashTxRow('C2', { type: 'Dividends', amount: '8.5', symbol: 'ABC111', dateTime: '20260115;080000' }),
+      cashTxRow('C3', { type: 'WHT', amount: '-1.7', symbol: 'ABC111', dateTime: '20260115;080000' }),
+      cashTxRow('C4', { type: 'Broker Interest', amount: '0.4', dateTime: '20260118;060000' }),
+      cashTxRow('C5', { type: 'Withdrawals', amount: '-2000', dateTime: '20260119' }),
+      cashTxRow('C6', { type: 'Mystery Bonus', amount: '3', dateTime: '20260121' }),
     ],
     corp: [corpRow('K1')],
   })
@@ -229,7 +461,8 @@ test('history maps executions, cash transactions and corporate actions onto the 
   const out = await fetchIbFlexHistory(source, secrets, { from: '2026-01-01', to: '2026-01-31' }, undefined, f.deps)
   assert.equal(out.errors.length, 0)
   const byId = Object.fromEntries(out.rows.map(r => [r.externalId, r]))
-  assert.deepEqual(byId.T1, { date: '2026-01-05', time: '10:30:00', kind: 'buy', originalType: 'Buy', symbol: 'ABC111', name: 'Fixture Industries', market: 'IBKR', currency: 'USD', qty: 10, price: 12.5, grossAmount: 125, cashAmount: -125, fee: 1.5, externalId: 'T1', note: null })
+  // fee 来自 ibCommission + taxes（真实 Trades 章节没有 fees 属性）。
+  assert.deepEqual(byId.T1, { date: '2026-01-05', time: null, kind: 'buy', originalType: 'Buy', symbol: 'ABC111', name: 'Fixture Industries', market: 'IBKR', currency: 'USD', qty: 10, price: 12.5, grossAmount: 125, cashAmount: -125, fee: 1.5, externalId: 'T1', note: null })
   assert.deepEqual([byId.T2.kind, byId.T2.cashAmount, byId.T2.time, byId.T2.qty, byId.T2.price, byId.T2.grossAmount], ['sell', 124, '16:00:00', 10, 12.5, 125])
   assert.deepEqual(byId.C1, { date: '2026-01-02', time: '09:00:00', kind: 'deposit', originalType: 'Deposits', symbol: null, name: 'Fixture wire in', market: null, currency: 'USD', qty: null, price: null, grossAmount: null, cashAmount: 5000, fee: null, externalId: 'C1', note: 'Deposits: Fixture wire in' })
   assert.equal(byId.C2.kind, 'dividend'); assert.equal(byId.C2.market, 'IBKR')
@@ -237,6 +470,9 @@ test('history maps executions, cash transactions and corporate actions onto the 
   assert.equal(byId.C4.kind, 'interest')
   assert.equal(byId.C5.kind, 'withdrawal'); assert.equal(byId.C5.cashAmount, -2000)
   assert.equal(byId.C6.kind, 'other'); assert.ok(out.warnings.some(w => /FLEX_CASH_UNKNOWN_TYPE.*Mystery Bonus/.test(w.message || w)))
+  // EXECUTION 成交必须被当成逐笔收下（此前只认 Executions，真实报文整段被跳过）。
+  assert.equal(out.rows.filter(r => r.kind === 'buy' || r.kind === 'sell').length, 2)
+  assert.ok(!out.warnings.some(w => /FLEX_TRADE_LOD_SKIPPED/.test(w.message || w)))
   const k1 = out.rows.find(r => r.originalType === 'Stock Split')
   assert.deepEqual([k1.kind, k1.qty, k1.cashAmount, k1.symbol], ['other', 10, null, 'ABC111'])
   assert.ok(out.warnings.some(w => /FLEX_CORP_ARCHIVE_ONLY/.test(w.message || w)))
@@ -341,8 +577,8 @@ test('real streaming response over 8MiB is rejected whole (no truncation) throug
   const server = http.createServer((req, res) => {
     if (req.url.includes('/SendRequest')) { res.end(successXml('778899')); return }
     res.setHeader('Content-Type', 'application/xml')
-    res.write('<FlexQueryResponse format="3"><FlexStatements count="1"><FlexStatement accountId="U999" fromDate="2026-01-01" toDate="2026-01-30" period="x"><OpenPositions>')
-    const chunk = '<OpenPosition accountId="U999" currency="USD" assetClass="STK" position="1" conid="1" symbol="ABC" description="' + 'x'.repeat(1024) + '" levelOfDetail="Positions"/>'
+    res.write('<FlexQueryResponse format="3"><FlexStatements count="1"><FlexStatement accountId="U999" fromDate="20260101" toDate="20260130" period="x"><OpenPositions>')
+    const chunk = '<OpenPosition accountId="U999" currency="USD" assetCategory="STK" position="1" conid="1" symbol="ABC" description="' + 'x'.repeat(1024) + '" levelOfDetail="SUMMARY"/>'
     for (let i = 0; i < 9000; i++) res.write(chunk) // > 8MiB
     res.end('</OpenPositions></FlexStatement></FlexStatements></FlexQueryResponse>')
   })
