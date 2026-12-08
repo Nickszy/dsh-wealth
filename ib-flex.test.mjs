@@ -1,18 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory, parseFlexXml, splitWindows, createFlexRateLimiter } from './ib-flex.mjs'
+import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory, parseFlexXml, splitWindows, createFlexRateLimiter, marketFromListingExchange, marketFromCurrency } from './ib-flex.mjs'
 import { assertSnapshotContract, assertNoCrossCurrencySum, assertWarningSeverity } from './snapshot-contract.mjs'
 import { isAuthFailure } from './auth-errors.mjs'
 
 // 夹具逐项对齐 2026-12-08 实测的真实 Flex 报文形状，而不是文档示意形状：
 //   · 控制报文 FlexStatementResponse 的属性是单引号，IBKR 实际就是这么发的；
 //   · 日期字段是压缩格式 YYYYMMDD，生成/成交时间是 YYYYMMDD;HHMMSS；
-//   · 持仓用 assetCategory（STK/ETF/FUND）+ levelOfDetail="SUMMARY"；
+//   · 持仓用 assetCategory（STK/ETF/FUND）+ levelOfDetail="SUMMARY"，并带 listingExchange（上市交易所）；
 //   · 现金章节是 CashReport > CashReportCurrency，首行 BASE_SUMMARY / BaseCurrency 是折算汇总；
-//   · 成交行 levelOfDetail="EXECUTION"（单数、大写）；
+//   · 成交行 levelOfDetail="EXECUTION"（单数、大写），同样带 listingExchange；
 //   · 报表里还有 PriorPeriodPosition / ConversionRate 这类不入账的章节，扫描器必须忽略。
-// 账户号 U999/U888、代码 ABC/XYZ、金额都是明显虚构的示例值；不含任何真实账号、真实 token
-// 或真实报表数据。
+// 账户号 U999/U888、代码 ABC/XYZ、交易所枚举以外的数值、金额都是明显虚构的示例值；
+// 不含任何真实账号、真实持仓代码、真实 token 或真实报表数据。
 const source = { connector: 'ib', transport: 'flex', brokerAccountId: 'U999', queryId: 123456 }
 const secrets = { flexToken: '1234567890-0000000000' }
 const FROM = '20260101'
@@ -24,12 +24,13 @@ const row = (tag, base, extra = {}) => `<${tag}${attrs({ ...base, ...extra })}/>
 const openPosition = (conid, extra) => row('OpenPosition', {
   accountId: 'U999', currency: 'USD', assetCategory: 'STK', position: '10', markPrice: '12.5', costBasisPrice: '9',
   conid, symbol: `ABC${conid}`, description: `Fixture Industries ${conid}`, levelOfDetail: 'SUMMARY', multiplier: '1', reportDate: TO,
+  listingExchange: 'NASDAQ',
 }, extra)
 const tradeRow = (id, extra) => row('Trade', {
   accountId: 'U999', currency: 'USD', assetCategory: 'STK', conid: '111', symbol: 'ABC111', description: 'Fixture Industries',
   tradeID: id, transactionID: `X${id}`, tradeDate: '20260105', quantity: '10', tradePrice: '12.5',
   proceeds: '-125', tradeType: 'Buy', buySell: 'BUY', ibCommission: '-1', taxes: '0.5',
-  levelOfDetail: 'EXECUTION', code: 'O', reportDate: TO, dateTime: '20260130;100000',
+  levelOfDetail: 'EXECUTION', code: 'O', reportDate: TO, dateTime: '20260130;100000', listingExchange: 'NASDAQ',
 }, extra)
 const cashTxRow = (id, extra) => row('CashTransaction', {
   accountId: 'U999', currency: 'USD', amount: '5000', type: 'Deposits', dateTime: '20260102;090000',
@@ -186,9 +187,10 @@ test('two-step flow: SendRequest reference code feeds GetStatement and the snaps
   assert.equal(raw.quoteDate, '2026-01-30')
   assert.equal(raw.uploadedAt, null)
   const holdings = raw.holdings
+  // 市场来自行上的 listingExchange（NASDAQ），不再写死 'IBKR'（会被归一成 OTHER）。
   assert.deepEqual(holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market, h.assetClass, h.currency, h.qty, h.avgCost, h.manualPrice]), [
-    ['ABC111', 'IBKR', 'stock', 'USD', 10, 9, 12.5],
-    ['ETF222', 'IBKR', 'etf', 'USD', 10, 9, 12.5],
+    ['ABC111', 'US', 'stock', 'USD', 10, 9, 12.5],
+    ['ETF222', 'US', 'etf', 'USD', 10, 9, 12.5],
   ])
   assert.deepEqual(holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.currency, h.qty]), [['CASH:USD', 'USD', 1234.5], ['CASH:EUR', 'EUR', 88]])
   const normalized = assertSnapshotContract(raw, { complete: true, warning: /日终数据/ })
@@ -254,9 +256,10 @@ test('acceptance: a report in the real Flex shape goes end to end (snapshot, acc
   }
   const raw = await run((_s, deps) => fetchIbFlexSnapshot(source, secrets, undefined, deps))
   // 6 → 2 个持仓 + 2 个正现金币种（HKD/SGD）；SEK/USD 负现金逐条排除，BASE_SUMMARY 不生成现金行。
-  assert.deepEqual(raw.holdings.map(h => [h.symbol, h.assetClass, h.currency]), [
-    ['AAA1354', 'stock', 'HKD'], ['AAA1604', 'stock', 'USD'],
-    ['CASH:HKD', 'cash', 'HKD'], ['CASH:SGD', 'cash', 'SGD'],
+  // 这份夹具的 listingExchange 是脱敏占位值（V1362 / V1612），不在交易所表里 → 按币种兜底判市场。
+  assert.deepEqual(raw.holdings.map(h => [h.symbol, h.market, h.assetClass, h.currency]), [
+    ['AAA1354', 'HK', 'stock', 'HKD'], ['AAA1604', 'US', 'stock', 'USD'],
+    ['CASH:HKD', 'CASH', 'cash', 'HKD'], ['CASH:SGD', 'CASH', 'cash', 'SGD'],
   ])
   assert.equal(raw.quoteDate, '2026-12-07')
   const negative = raw.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED')
@@ -269,13 +272,15 @@ test('acceptance: a report in the real Flex shape goes end to end (snapshot, acc
   assert.equal(normalized.quoteDate, '2026-12-07')
   assertWarningSeverity(normalized, 'FLEX_NEGATIVE_CASH_EXCLUDED', 'degraded')
   assertWarningSeverity(normalized, 'FLEX_EOD_DATA', 'info')
+  assertWarningSeverity(normalized, 'MARKET_INFERRED_FROM_CURRENCY', 'info')
+  assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market]), [['AAA1354', 'HK'], ['AAA1604', 'US']])
   // 账户列表读 AccountInformation 的 reporting currency。
   const accounts = await run((_s, deps) => listIbFlexAccounts(source, secrets, undefined, deps))
   assert.deepEqual(accounts.accounts.map(a => [a.id, a.currency]), [['U999', 'USD']])
   // 历史回补：EXECUTION 成交必须收下（此前只认 Executions，真实报文整段被跳过）。
   const history = await run((_s, deps) => fetchIbFlexHistory(source, secrets, { from: '2026-12-07', to: '2026-12-07' }, undefined, deps))
   assert.equal(history.rows.length, 1)
-  assert.deepEqual([history.rows[0].externalId, history.rows[0].date, history.rows[0].kind, history.rows[0].symbol], ['101669', '2026-12-07', 'buy', 'AAA1654'])
+  assert.deepEqual([history.rows[0].externalId, history.rows[0].date, history.rows[0].kind, history.rows[0].symbol, history.rows[0].market], ['101669', '2026-12-07', 'buy', 'AAA1654', 'US'])
   assert.ok(!history.warnings.some(w => /FLEX_TRADE_LOD_SKIPPED/.test(w.message || w)))
 })
 
@@ -306,6 +311,99 @@ test('positions read the real assetCategory field (assetClass kept as a compatib
   const alias = fixture({ statement: statementXml({ positions: [openPosition(444, { assetCategory: undefined, assetClass: 'ETF' })] }) })
   const raw2 = await fetchIbFlexSnapshot(source, secrets, undefined, alias.deps)
   assert.equal(raw2.holdings.find(h => h.externalId === 'IBKR:444').assetClass, 'etf')
+})
+
+// ---- 市场判定：listingExchange 优先，币种只做兜底 ----
+// 此前持仓/成交一律写 market:'IBKR'，canonicalMarket 归一成 OTHER：港股代码不补五位、公开目录
+// 按 OTHER 查不到，港股持仓整批落「待确认」。真实报文行上本来就带 listingExchange。
+test('market tables: listing exchange codes map case-insensitively to canonical markets and nothing is guessed', () => {
+  assert.equal(marketFromListingExchange('SEHK'), 'HK')
+  assert.equal(marketFromListingExchange(' sehk '), 'HK')
+  assert.equal(marketFromListingExchange('SGX'), 'SG')
+  for (const exchange of ['NYSE', 'NASDAQ', 'ARCA', 'AMEX', 'BATS', 'IEX', 'OTC', 'PINK']) assert.equal(marketFromListingExchange(exchange), 'US', exchange)
+  // 沪股通 / 深股通北向的 A 股（IB 枚举 SEHKNTL / SEHKSZSE，币种 CNH）是 CN，不是 HK。
+  for (const exchange of ['SSE', 'SZSE', 'SEHKNTL', 'SEHKSZSE']) assert.equal(marketFromListingExchange(exchange), 'CN', exchange)
+  // 不认识的交易所、路由交易所列表（allExchanges 是 "SMART,NYSE,…"）、空值一律 null，不猜。
+  for (const exchange of ['LSE', 'XETRA', 'TSEJ', 'TSX', 'SMART', 'SMART,NYSE,ARCA', 'NASDAQ,ARCA', 'constructor', '__proto__', '', '   ', null, undefined]) {
+    assert.equal(marketFromListingExchange(exchange), null, String(exchange))
+  }
+  assert.deepEqual(['HKD', 'USD', 'SGD', 'CNH', 'CNY'].map(marketFromCurrency), ['HK', 'US', 'SG', 'CN', 'CN'])
+  assert.equal(marketFromCurrency(' usd'), 'US')
+  for (const code of ['GBP', 'EUR', 'JPY', 'CHF', 'BASE', 'US', '', null, undefined, 840]) assert.equal(marketFromCurrency(code), null, String(code))
+})
+
+test('positions take the market from listingExchange: SEHK keeps the raw HK symbol (zero padding is the catalog layer\'s job), the exchange beats the currency', async () => {
+  const f = fixture({ statement: statementXml({ positions: [
+    openPosition(101, { listingExchange: 'SEHK', symbol: '678', currency: 'HKD', description: 'Fixture HK Ltd' }),
+    openPosition(102, { listingExchange: 'SEHK', symbol: '12345', currency: 'HKD', assetCategory: 'ETF' }),
+    openPosition(103, { listingExchange: 'SEHK', symbol: '900', currency: 'CNH' }), // 港交所上市的人民币柜台：上市地说了算，不是 CN
+    openPosition(104, { listingExchange: 'NYSE', symbol: 'BRK.B', currency: 'USD' }),
+    openPosition(105, { listingExchange: 'OTC', symbol: 'ABC105', currency: 'USD' }),
+    openPosition(106, { listingExchange: 'SEHKNTL', symbol: '600000', currency: 'CNH' }), // 沪股通的 A 股
+    openPosition(107, { listingExchange: 'sgx', symbol: 'D05', currency: 'SGD' }),
+  ] }) })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  const stocks = raw.holdings.filter(h => h.assetClass !== 'cash')
+  assert.deepEqual(stocks.map(h => [h.symbol, h.market, h.assetClass, h.currency]), [
+    ['678', 'HK', 'stock', 'HKD'], ['12345', 'HK', 'etf', 'HKD'], ['900', 'HK', 'stock', 'CNH'],
+    ['BRK.B', 'US', 'stock', 'USD'], ['ABC105', 'US', 'stock', 'USD'], ['600000', 'CN', 'stock', 'CNH'], ['D05', 'SG', 'stock', 'SGD'],
+  ])
+  // 交易所能认就不推断，也就没有 MARKET_INFERRED_FROM_CURRENCY 提示。
+  assert.ok(!raw.warnings.some(w => w.code === 'MARKET_INFERRED_FROM_CURRENCY'))
+  // 来源身份仍靠 externalId；快照里 symbol 保持券商原样，补五位是目录层 normalizeSymbol 的事。
+  assert.deepEqual(stocks.map(h => h.externalId), ['IBKR:101', 'IBKR:102', 'IBKR:103', 'IBKR:104', 'IBKR:105', 'IBKR:106', 'IBKR:107'])
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market, h.sourceSymbol || '']), [
+    ['00678', 'HK', '678'], ['12345', 'HK', ''], ['00900', 'HK', '900'], ['BRK.B', 'US', ''], ['ABC105', 'US', ''],
+    ['600000', 'CN', ''], ['D05', 'SG', ''],
+  ])
+})
+
+test('a missing or unrecognised listingExchange falls back to the currency with an info warning that names the symbol, the currency and the inferred market', async () => {
+  // 真实报文里空字段就是 attr=""；Portal 没勾 Listing Exchange 列时整列缺失。两种都按币种兜底。
+  for (const listingExchange of [undefined, '']) {
+    const f = fixture({ statement: statementXml({ positions: [openPosition(201, { listingExchange, symbol: '5', currency: 'HKD' })] }) })
+    const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+    assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market]), [['5', 'HK']])
+    const inferred = raw.warnings.filter(w => w.code === 'MARKET_INFERRED_FROM_CURRENCY')
+    assert.equal(inferred.length, 1, `listingExchange=${JSON.stringify(listingExchange)}`)
+    assert.equal(inferred[0].severity, 'info')
+    assert.equal(inferred[0].message, 'MARKET_INFERRED_FROM_CURRENCY:5; listingExchange 缺失，按币种 HKD 判为 HK')
+    const normalized = assertSnapshotContract(raw, { complete: true })
+    assertWarningSeverity(normalized, 'MARKET_INFERRED_FROM_CURRENCY', 'info')
+    // 快照仍然完整，且没有任何 degraded 警告：同步状态保持 ok，不会被打成「部分成功」。
+    assert.equal(normalized.complete, true)
+    assert.ok(normalized.warningDetails.every(w => w.severity === 'info'), JSON.stringify(normalized.warningDetails))
+    // 补零照样交给目录层。
+    assert.deepEqual([normalized.holdings.find(h => h.externalId === 'IBKR:201').symbol, normalized.holdings.find(h => h.externalId === 'IBKR:201').market], ['00005', 'HK'])
+  }
+  // 逐币种各推一条：USD→US、SGD→SG、CNH→CN，不认识的币种（下面一条用例）不推。
+  const multi = fixture({ statement: statementXml({ positions: [
+    openPosition(202, { listingExchange: 'V1612', symbol: 'ABC202', currency: 'USD' }),
+    openPosition(203, { listingExchange: undefined, symbol: 'D05', currency: 'SGD' }),
+    openPosition(204, { listingExchange: 'XSHG', symbol: '600000', currency: 'CNH' }),
+  ] }) })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, multi.deps)
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.market, h.currency]), [['US', 'USD'], ['SG', 'SGD'], ['CN', 'CNH']])
+  // 有交易所但不在表里（脱敏夹具的 V1612、没收录的别名 XSHG）：同样按币种兜底，提示里点名是哪个交易所没认出来。
+  assert.deepEqual(raw.warnings.filter(w => w.code === 'MARKET_INFERRED_FROM_CURRENCY').map(w => w.message), [
+    'MARKET_INFERRED_FROM_CURRENCY:ABC202; listingExchange V1612 未识别，按币种 USD 判为 US',
+    'MARKET_INFERRED_FROM_CURRENCY:D05; listingExchange 缺失，按币种 SGD 判为 SG',
+    'MARKET_INFERRED_FROM_CURRENCY:600000; listingExchange XSHG 未识别，按币种 CNH 判为 CN',
+  ])
+})
+
+test('a position whose market cannot be decided from the exchange or the currency rejects the whole snapshot, naming both', async () => {
+  for (const [extra, pattern] of [
+    [{ listingExchange: 'LSE', currency: 'GBP' }, /IB Flex 持仓 ABC301 无法判定市场（listingExchange=LSE, currency=GBP）/],
+    // 缺交易所 + 不支持的币种：文案同时点名「缺失」与币种。
+    [{ listingExchange: undefined, currency: 'CHF' }, /IB Flex 持仓 ABC301 无法判定市场（listingExchange=缺失, currency=CHF）/],
+    [{ listingExchange: '', currency: 'JPY' }, /IB Flex 持仓 ABC301 无法判定市场（listingExchange=缺失, currency=JPY）/],
+  ]) {
+    const f = fixture({ statement: statementXml({ positions: [openPosition(111), openPosition(301, extra)] }) })
+    await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, f.deps), error => pattern.test(error.message) && !isAuthFailure(error.message), JSON.stringify(extra))
+    assert.equal(getCount(f.calls), 1, 'the statement was fetched before failing')
+  }
 })
 
 test('position Level of Detail: SUMMARY (the real value) and Positions are both per-contract; SymbolSummary is still refused', async () => {
@@ -462,7 +560,7 @@ test('history maps executions, cash transactions and corporate actions onto the 
   assert.equal(out.errors.length, 0)
   const byId = Object.fromEntries(out.rows.map(r => [r.externalId, r]))
   // fee 来自 ibCommission + taxes（真实 Trades 章节没有 fees 属性）。
-  assert.deepEqual(byId.T1, { date: '2026-01-05', time: null, kind: 'buy', originalType: 'Buy', symbol: 'ABC111', name: 'Fixture Industries', market: 'IBKR', currency: 'USD', qty: 10, price: 12.5, grossAmount: 125, cashAmount: -125, fee: 1.5, externalId: 'T1', note: null })
+  assert.deepEqual(byId.T1, { date: '2026-01-05', time: null, kind: 'buy', originalType: 'Buy', symbol: 'ABC111', name: 'Fixture Industries', market: 'US', currency: 'USD', qty: 10, price: 12.5, grossAmount: 125, cashAmount: -125, fee: 1.5, externalId: 'T1', note: null })
   assert.deepEqual([byId.T2.kind, byId.T2.cashAmount, byId.T2.time, byId.T2.qty, byId.T2.price, byId.T2.grossAmount], ['sell', 124, '16:00:00', 10, 12.5, 125])
   assert.deepEqual(byId.C1, { date: '2026-01-02', time: '09:00:00', kind: 'deposit', originalType: 'Deposits', symbol: null, name: 'Fixture wire in', market: null, currency: 'USD', qty: null, price: null, grossAmount: null, cashAmount: 5000, fee: null, externalId: 'C1', note: 'Deposits: Fixture wire in' })
   assert.equal(byId.C2.kind, 'dividend'); assert.equal(byId.C2.market, 'IBKR')
@@ -480,6 +578,44 @@ test('history maps executions, cash transactions and corporate actions onto the 
   assert.match(out.coverage.note, /2026-01-01/)
   assert.equal(out.coverage.observedFrom, '2026-01-02')
   assert.equal(out.coverage.observedTo, '2026-01-21')
+})
+
+test('trade rows use the same market rule: listingExchange first, currency fallback as an info warning, an undecidable row is skipped with a named reason', async () => {
+  const statement = statementXml({ trades: [
+    tradeRow('T1', { listingExchange: 'SEHK', symbol: '5', currency: 'HKD' }),
+    tradeRow('T2', { listingExchange: 'NYSE', symbol: 'ABC112', currency: 'USD' }),
+    tradeRow('T3', { listingExchange: 'SEHKSZSE', symbol: '000001', currency: 'CNH' }), // 深股通的 A 股
+    // 币种兜底的三种写法：整列缺失、空字段（attr=""）、表里没有的交易所。
+    tradeRow('T4', { listingExchange: undefined, symbol: 'ABC114', currency: 'HKD' }),
+    tradeRow('T5', { listingExchange: '', symbol: 'ABC115', currency: 'USD' }),
+    tradeRow('T6', { listingExchange: 'V1662', symbol: 'ABC116', currency: 'USD' }),
+    tradeRow('T7', { listingExchange: 'LSE', symbol: 'ABC117', currency: 'GBP' }),
+    tradeRow('T8', { listingExchange: undefined, currency: 'JPY' }),
+  ] })
+  const f = fixture({ statement })
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2026-01-01', to: '2026-01-31' }, undefined, f.deps)
+  const byId = Object.fromEntries(out.rows.map(r => [r.externalId, r]))
+  assert.deepEqual([byId.T1.market, byId.T1.symbol, byId.T1.currency], ['HK', '5', 'HKD'])
+  assert.equal(byId.T2.market, 'US')
+  assert.equal(byId.T3.market, 'CN')
+  // 兜底判出来的市场与按交易所判出来的写法一致，调用方不用区分。
+  assert.deepEqual([byId.T4.market, byId.T5.market, byId.T6.market], ['HK', 'US', 'US'])
+  // 两边都判不出：按既有 FLEX_TRADE_SKIPPED 路径跳过并点名原因，不猜市场，也不拖垮整段回补。
+  assert.equal(byId.T7, undefined)
+  assert.equal(byId.T8, undefined)
+  const inferred = out.warnings.filter(w => w.code === 'MARKET_INFERRED_FROM_CURRENCY')
+  assert.deepEqual(inferred.map(w => w.message), [
+    'MARKET_INFERRED_FROM_CURRENCY:ABC114; listingExchange 缺失，按币种 HKD 判为 HK',
+    'MARKET_INFERRED_FROM_CURRENCY:ABC115; listingExchange 缺失，按币种 USD 判为 US',
+    'MARKET_INFERRED_FROM_CURRENCY:ABC116; listingExchange V1662 未识别，按币种 USD 判为 US',
+  ])
+  assert.ok(inferred.every(w => w.severity === 'info'), 'inferring the market from the currency is a notice, not a degradation')
+  assert.deepEqual(out.warnings.filter(w => typeof w === 'string' && w.startsWith('FLEX_TRADE_SKIPPED')), [
+    'FLEX_TRADE_SKIPPED: 成交行 ABC117 无法判定市场（listingExchange=LSE, currency=GBP），已跳过（T7）',
+    'FLEX_TRADE_SKIPPED: 成交行 ABC111 无法判定市场（listingExchange=缺失, currency=JPY），已跳过（T8）',
+  ])
+  assert.equal(out.rows.length, 6)
+  assert.equal(out.errors.length, 0)
 })
 
 test('history dedupes by report ids across overlapping windows and skips order summaries and cancelled trades', async () => {

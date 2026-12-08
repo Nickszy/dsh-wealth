@@ -131,6 +131,13 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 - 长桥 `700.HK` → market HK；`SH/SZ` 后缀 → **CN**（长桥原义是交易所，我们归一为市场）；
   `counter_id` 末段 ISIN → market `FUND`。
 - 同花顺基金 fundcode（6 位数字）→ market `FUND`、assetClass `fund`。
+- IB（Flex / Gateway）：市场按行自带的 **`listingExchange`** 映射——`SEHK`→HK；`NYSE`/`NASDAQ`/`ARCA`/`AMEX`/`BATS`/
+  `IEX`/`OTC`/`PINK`→US；`SGX`→SG；`SSE`/`SZSE`/`SEHKNTL`/`SEHKSZSE`→CN（后两个是沪深股通北向的 A 股，币种 CNH）。
+  不用 isin 国别（港股常见 KY/CN 前缀）。`listingExchange` 缺失或未收录时按**币种**兜底（HKD→HK、USD→US、SGD→SG、
+  CNH/CNY→CN）并记一条 info 警告 `MARKET_INFERRED_FROM_CURRENCY`；两者都判不出时持仓整份快照失败、成交行跳过
+  （`FLEX_TRADE_SKIPPED`）。判定表在 `ib-flex.mjs`（`marketFromListingExchange` / `marketFromCurrency` /
+  `resolveIbMarket`），Gateway 通道复用同一张表。港股代码按券商原样入快照（如 `678`），补五位仍由 `normalizeSymbol`
+  完成；不再写 `market=IBKR`（会被归一成 OTHER，港股整批落「待确认」）。
 - 原币现金 → market `CASH`、assetClass `cash`，symbol 用 `币种.CASH`（如 `HKD.CASH`）。
 - 身份 = `(symbol, market, 是否基金)`：同一身份全局唯一；跨市场同代码（如 000001）不合并。
 - 六位代码的股票与场外基金必须分开建档：`000001`（平安银行，CN）与 `000001`（华夏成长，FUND）
