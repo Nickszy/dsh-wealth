@@ -357,6 +357,38 @@ test('negative cash (margin financing) is dropped per currency with a degraded w
   assert.equal(normalized.holdings.filter(h => h.assetClass === 'cash').length, 1)
 })
 
+test('negative-cash edge cases: a currency that is also positive is not called excluded, and an all-negative account explains itself', async () => {
+  // 同一币种既有负行又有正行：正行已入库，警告就不能再说「该币种已排除」（否则文案与快照互相矛盾）。
+  const mixed = fixture({ statement: statementXml({ positions: [openPosition(111)], cash: [cashCurrencyRow('USD', '-40'), cashCurrencyRow('USD', '100')] }) })
+  const rawMixed = await fetchIbFlexSnapshot(source, secrets, undefined, mixed.deps)
+  assert.deepEqual(rawMixed.holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.qty]), [['CASH:USD', 100]])
+  assert.equal(rawMixed.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED'), undefined, '该币种并未被排除，不得声称排除')
+
+  // 只有一笔负现金、没有任何持仓：空结果文案要点出真实原因（按约定排除），不能只让用户去查 Query ID。
+  const onlyNegative = fixture({ statement: statementXml({ positions: [], cash: [cashCurrencyRow('USD', '-5')] }) })
+  await assert.rejects(
+    fetchIbFlexSnapshot(source, secrets, undefined, onlyNegative.deps),
+    error => /负现金 USD 已按约定排除/.test(error.message) && !isAuthFailure(error.message),
+  )
+})
+
+test('field edge cases: empty-string attributes fall back and parse cleanly; -0 cash is normalized', async () => {
+  // 真实报文里未填的字段会写成 attr=""。assetCategory="" 必须回落到兼容别名，而不是报「资产类别 不受支持」。
+  const alias = fixture({ statement: statementXml({ positions: [openPosition(111, { assetCategory: '', assetClass: 'ETF' })] }) })
+  const rawAlias = await fetchIbFlexSnapshot(source, secrets, undefined, alias.deps)
+  assert.equal(rawAlias.holdings.find(h => h.externalId === 'IBKR:111').assetClass, 'etf')
+  // levelOfDetail="" 按「未提供」处理（回落默认逐合约口径），不再抛错。
+  const blankLod = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: '' })] }) })
+  const rawLod = await fetchIbFlexSnapshot(source, secrets, undefined, blankLod.deps)
+  assert.equal(rawLod.holdings.find(h => h.externalId === 'IBKR:111').qty, 10)
+  // -0 现金不得以 qty=-0 入库（Object.is(-0, 0) 为 false，会让按值对账别扭）。
+  const negZero = fixture({ statement: statementXml({ positions: [openPosition(111)], cash: [cashCurrencyRow('USD', '-0')] }) })
+  const rawZero = await fetchIbFlexSnapshot(source, secrets, undefined, negZero.deps)
+  const zeroRow = rawZero.holdings.find(h => h.assetClass === 'cash')
+  assert.equal(zeroRow.qty, 0)
+  assert.ok(!Object.is(zeroRow.qty, -0), 'qty must be +0, not -0')
+})
+
 test('generation in progress is polled with the injected clock, then succeeds', async () => {
   const f = fixture({ sendScript: [failXml('1019', 'Statement generation in progress. Please try again shortly.'), failXml('1001', 'Statement could not be generated at this time. Please try again shortly.'), successXml('778899')] })
   const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
