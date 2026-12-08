@@ -134,6 +134,22 @@
   不新增写工具。授权表 `grants.json` 用独立文件锁，不与账本写锁竞争；单人 / 无授权时界面与
   CLI 行为与今天一致。见 `docs/GRANTS-DESIGN.md`，CLI 新增 `grants` 与 `audit` 子命令。
 
+### Fixed
+- **「部分成功」不再被估值口径提示误触发**：长桥原生快照的
+  `PRICE_UNAVAILABLE: stockPositions provides no quote; valuation may use a cost estimate…`
+  原本是纯字符串警告（schema 对字符串默认 `severity: 'degraded'`），于是 stock/fund/cash
+  三段全 `full` 的数据却被同步标成「部分成功」。这条提示与同段代码里缺 NAV 的
+  `PRICE_UNAVAILABLE:{symbol}` 语义相同，都只是「本轮没有现价、暂按成本估算」，现统一为
+  结构化 `info` 警告。同时把各适配器里同类「不影响覆盖、只提示估值/展示口径」的纯字符串警告
+  一并归为 `info`：富途（原生 + MCP）、长桥（原生 + MCP）、IB（Gateway + Flex）、老虎、复星、
+  且慢、嘉信、同花顺的「缺现价 / 缺净值 / 缺市值 / 缺份额」与「多币种合计省略」，
+  同花顺基金账本的 onway/clear 行跳过（活跃持仓一份不少），且慢子账户视图无成本。
+  **归类原则**：数据齐全、只是估值口径或派生合计缺失 → `info`（来源仍 `ok`）；
+  真的缺失/降级（某段 `failed`、段覆盖不全、分页被裁剪、行被跳过且没有替代）→ `degraded`
+  并照旧把来源标成 `partial`。「本轮没现价」的提示在有现价时自然消失，语义未变。
+  新增共享构造器 `snapshot-schema.mjs` 的 `infoWarning()`（`ths-client` 的本地同名函数改为复用），
+  API 形状、调度与连接器分发逻辑均未改动。
+
 ## [0.9.12] - 2026-12-07
 
 ### Fixed

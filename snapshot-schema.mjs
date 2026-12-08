@@ -5,6 +5,11 @@ import { normalizeSymbol } from './symbols.mjs'
 const CLASSES = new Set(['stock', 'fund', 'etf', 'cash', 'bond', 'crypto', 'other'])
 // v2.3：这些只属于数据质量、不影响同步状态的警告码，由适配器标注 severity 'info'。
 export const SAFE_PARTIAL = new Set(['NAME_LOOKUP_UNAVAILABLE', 'UPLOAD_TIME_UNAVAILABLE', 'QUOTE_DATE_UNAVAILABLE', 'QUOTE_TIME_UNAVAILABLE'])
+// v2.5：适配器共用的警告构造器。severity 'info' 表示「数据齐全、只是口径提示」
+// （本轮没有现价按成本估值、多币种派生合计省略、成本未知等），它不把来源打成 partial；
+// 真实缺失/降级（某段 failed、被裁剪、行被跳过且没有替代）继续用纯字符串或显式 degraded。
+// message 是该警告的展示文本，适配器保持既有文案不变，避免界面措辞随分级调整而漂移。
+export const infoWarning = (code, message) => ({ code, severity: 'info', message })
 // v2 分段覆盖：segment 使用资产类别键（etf 归入 stock/fund 由适配器决定，不单列）。
 const COVERAGE_SEGMENTS = new Set(['stock', 'fund', 'cash', 'bond', 'crypto', 'other'])
 const COVERAGE_STATES = new Set(['full', 'partial', 'failed'])

@@ -61,7 +61,9 @@ test('conid is preserved and missing ticker uses unambiguous contract identity',
   assert.equal(result.holdings[0].symbol, 'CONID-123')
   assert.equal(result.holdings[0].externalId, 'IBKR:123')
   assert.equal(result.holdings[0].manualPrice, null)
-  assert.ok(result.warnings.some(w => /PRICE_UNAVAILABLE/.test(w)))
+  // 缺现价只是估值口径提示（info）：整份快照仍然完整，不能因此把来源标成部分成功。
+  assert.ok(result.warnings.some(w => /PRICE_UNAVAILABLE/.test(String(w.code || w))))
+  assert.equal(result.warnings.find(w => String(w.code || w).includes('PRICE_UNAVAILABLE')).severity, 'info')
 })
 
 for (const [label, value] of [['null', null], ['object', {}], ['error response', { error: 'private response body' }]]) {

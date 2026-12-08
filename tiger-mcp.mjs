@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { cashSignOf, isFlowKind } from './model.mjs'
 import { createMcpHttpClient } from './mcp-http.mjs'
+import { infoWarning } from './snapshot-schema.mjs'
 
 export const TIGER_MCP_ENDPOINT = 'https://mcp.tigerfintech.com/mcp'
 export const TIGER_OAUTH_ISSUER = 'https://openapi-oauth2.tigerfintech.com'
@@ -536,11 +537,12 @@ export async function fetchTigerSnapshot(source, secrets, signal, deps = {}) {
     // 负现金是融资负债（已由 TIGER_MARGIN_CASH 告警说明），不能作为现金合计，否则整份快照被拒。
     const cashSum = summary.cash.reduce((sum, row) => sum + row.cash, 0)
     if (cashCurrencies.size === 1 && cashSum >= 0) sourceTotals.cash = cashSum
-    else if (cashCurrencies.size > 1) warnings.push(`TIGER_MIXED_CURRENCY_TOTALS:现金涉及 ${[...cashCurrencies].join('/')} 多个币种，未汇总 cash`)
+    else if (cashCurrencies.size > 1) warnings.push(infoWarning('TIGER_MIXED_CURRENCY_TOTALS', `TIGER_MIXED_CURRENCY_TOTALS:现金涉及 ${[...cashCurrencies].join('/')} 多个币种，未汇总 cash`))
     if (summary.unrealized !== null) sourceTotals.holdingProfit = summary.unrealized
 
     const priced = holdings.filter((h) => h.market !== 'CASH').every((h) => h.manualPrice != null)
-    if (!priced) warnings.push('部分证券缺少现价，按成本暂估')
+    if (!priced) warnings.push(infoWarning('PRICE_UNAVAILABLE', '部分证券缺少现价，按成本暂估'))
+    // 现金行缺失是真实缺口（旧值可能因此被当成过期），保持 degraded。
     if (!summary.cash.length && holdings.some((h) => h.market !== 'CASH')) warnings.push('来源未提供现金明细，现金行缺失')
 
     return {

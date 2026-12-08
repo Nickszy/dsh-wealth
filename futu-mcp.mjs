@@ -7,6 +7,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { cashSignOf, isFlowKind, marketCurrency } from './model.mjs'
 import { withFutu } from './brokers-sdk.mjs'
+import { infoWarning } from './snapshot-schema.mjs'
 
 const DEFAULT_ENDPOINT = 'https://mcp.futunn.com'
 const PROTOCOL_VERSION = '2025-11-25'
@@ -374,12 +375,14 @@ export async function fetchFutuMcpSnapshot(source, secrets, signal, deps = {}) {
     const sourceTotals = {}
     // Mixed-currency accounts cannot be summed without FX; only report a single-currency total.
     if (totals.assets.length === 1) sourceTotals.netAssets = totals.assets[0].assets
-    else if (totals.assets.length > 1) warnings.push('FUTU_MCP_MIXED_CURRENCY_TOTALS:多币种资产总额不做汇率折算，已省略合计')
+    // 合计是派生展示值，省略不等于数据缺失（各行都在）：口径提示，标 info。
+    else if (totals.assets.length > 1) warnings.push(infoWarning('FUTU_MCP_MIXED_CURRENCY_TOTALS', 'FUTU_MCP_MIXED_CURRENCY_TOTALS:多币种资产总额不做汇率折算，已省略合计'))
     const cashSum = cashList.length === 1 ? cashList[0].qty : null
     if (cashSum != null) sourceTotals.cash = cashSum
     const priced = all.filter(h => h.market !== 'CASH' && h.manualPrice != null).length
     const securityCount = all.filter(h => h.market !== 'CASH').length
-    if (securityCount && !priced) warnings.push('PRICE_UNAVAILABLE:富途持仓未返回市价，证券按成本价暂估')
+    // 没现价只影响估值口径（按成本暂估），持仓行完整入库：info，不把来源打成 partial。
+    if (securityCount && !priced) warnings.push(infoWarning('PRICE_UNAVAILABLE', 'PRICE_UNAVAILABLE:富途持仓未返回市价，证券按成本价暂估'))
     return {
       holdings: all,
       // v2.2 分段覆盖：持仓调用成功且没有缺 qty 的行即为完整；资金接口失败 → cash failed。

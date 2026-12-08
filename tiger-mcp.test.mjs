@@ -183,9 +183,9 @@ test('老虎 snapshot contract: missing price only warns and stays complete', as
       : FUND(),
   })
   const snapshot = await fetchTigerSnapshot({ brokerAccountId: 'A1' }, SECRETS, undefined, deps)
-  assertSnapshotContract(snapshot, { complete: true })
+  const normalized = assertSnapshotContract(snapshot, { complete: true, severity: { PRICE_UNAVAILABLE: 'info' } })
   assert.equal(snapshot.holdings.find((h) => h.symbol === 'AAPL').manualPrice, null)
-  assert.ok(snapshot.warnings.some((w) => /缺少现价/.test(w)))
+  assert.ok(normalized.warnings.some((w) => /缺少现价/.test(w)))
 })
 
 test('老虎 snapshot contract: unknown cost imports the row with null avgCost and stays complete', async () => {

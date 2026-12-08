@@ -158,6 +158,14 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 来源快照统一经过 `normalizeSnapshot`（connectors.mjs）：
 `{holdings[], complete, warnings[], queriedAt, uploadedAt?, quoteDate?, sourceTotals?}`。
 
+`warnings` 每项可以是纯字符串（v1，等价于 `severity:'degraded'`）或
+`{code, severity:'info'|'degraded', message}`；规范化后同时产出展示文本 `warnings[]`
+与结构化 `warningDetails[]`。只有 `degraded` 警告或覆盖不完整才把来源标成 `partial`。
+**分级原则**：数据齐全、只是估值口径或派生合计缺失（本轮没现价按成本估值、多币种不加总、
+成本未知、已清仓零份额、在途/清仓行跳过）→ `info`；真的缺失/降级（某段 `failed`、段覆盖
+不全、分页被裁剪、行被跳过且没有替代）→ `degraded`。适配器用
+`snapshot-schema.mjs` 的 `infoWarning(code, message)` 构造 `info` 级警告。
+
 `sourceTotals`（来源官方总额，**只展示不参与持仓求和**，避免双计）：
 `cash | totalValue | totalAsset | totalCost | totalLiability | investedPct | holdingProfit | dayProfit`。
 长桥 `net_assets/total_cash`、同花顺 `total_asset/total_cost` 都落在这里。
