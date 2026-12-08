@@ -444,6 +444,9 @@ function brokerAccount(config) {
 // markPrice 都在行里）；Positions 是逐持仓明细口径。两个都按逐持仓处理，只有 SymbolSummary
 // 这类聚合度更高的口径才拒绝——那种行会给错数量。
 const POSITION_LODS = new Set(['summary', 'positions'])
+// SUMMARY 口径下成本字段（costBasisPrice / costBasisMoney / openPrice / fifoPnlUnrealized）
+// 带标签但恒为 0（实机报文核实），不是真实的零成本；当 0 采信会让成本基数变 0、盈亏等于全部市值。
+const COST_UNAVAILABLE_SUMMARY_LOD = 'COST_UNAVAILABLE_SUMMARY_LOD'
 function position(row, account, warnings) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
@@ -466,7 +469,14 @@ function position(row, account, warnings) {
   const market = resolveIbMarket({ listingExchange: row.listingExchange, currency: ccy, symbol })
   if (!market) fail(`IB Flex 持仓 ${symbol} 无法判定市场（listingExchange=${text(row.listingExchange) || '缺失'}, currency=${ccy}）`)
   if (market.warning) warnings.push(market.warning)
-  const avgCost = row.costBasisPrice == null || row.costBasisPrice === '' ? null : numeric(row.costBasisPrice, '持仓成本价')
+  // SUMMARY 口径的成本恒为 0，整列都不解析（不采信、也不因畸形值报错），一律按「成本未知」处理（null）；
+  // Positions 口径才按数值采信（包括真实的 0）。整份快照只提示一次：这是数据口径提示
+  // （持仓与市值完整，只缺成本），用 info 而不是 degraded。
+  const summaryLod = lod === 'summary'
+  if (summaryLod && !warnings.some(warning => warning && warning.code === COST_UNAVAILABLE_SUMMARY_LOD)) {
+    warnings.push(infoWarning(COST_UNAVAILABLE_SUMMARY_LOD, 'Flex 查询的 Open Positions 级别是 Summary，成本字段恒为 0，已按成本未知处理；在 IBKR Portal 把该章节 Level of Detail 改为 Positions 后重新同步即可补齐成本'))
+  }
+  const avgCost = summaryLod || row.costBasisPrice == null || row.costBasisPrice === '' ? null : numeric(row.costBasisPrice, '持仓成本价')
   const manualPrice = row.markPrice == null || row.markPrice === '' ? null : numeric(row.markPrice, '持仓市价')
   if (manualPrice === null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE: IBKR:${conid}; Flex 报表未提供该合约市价`))
   // symbol 保持券商原样（港股 678 不在这里补零）：补五位是目录层 normalizeSymbol 的职责。

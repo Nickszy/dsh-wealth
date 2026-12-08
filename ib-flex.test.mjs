@@ -7,7 +7,8 @@ import { isAuthFailure } from './auth-errors.mjs'
 // 夹具逐项对齐 2026-12-08 实测的真实 Flex 报文形状，而不是文档示意形状：
 //   · 控制报文 FlexStatementResponse 的属性是单引号，IBKR 实际就是这么发的；
 //   · 日期字段是压缩格式 YYYYMMDD，生成/成交时间是 YYYYMMDD;HHMMSS；
-//   · 持仓用 assetCategory（STK/ETF/FUND）+ levelOfDetail="SUMMARY"，并带 listingExchange（上市交易所）；
+//   · 持仓用 assetCategory（STK/ETF/FUND）+ levelOfDetail="SUMMARY"（成本字段恒 0，不可采信），
+//     并带 listingExchange（上市交易所）；
 //   · 现金章节是 CashReport > CashReportCurrency，首行 BASE_SUMMARY / BaseCurrency 是折算汇总；
 //   · 成交行 levelOfDetail="EXECUTION"（单数、大写），同样带 listingExchange；
 //   · 报表里还有 PriorPeriodPosition / ConversionRate 这类不入账的章节，扫描器必须忽略。
@@ -21,9 +22,11 @@ const TO = '20260130'
 // undefined 表示「这条属性不写」；空字符串会如实写成 attr=""（真实报文里空字段就是这么发的）。
 const attrs = extra => Object.entries(extra).filter(([, value]) => value !== undefined).map(([k, v]) => ` ${k}="${v}"`).join('')
 const row = (tag, base, extra = {}) => `<${tag}${attrs({ ...base, ...extra })}/>`
+// 默认用 Positions（逐持仓明细）口径：只有这个口径的成本字段可信。SUMMARY 口径的成本恒为 0，
+// 由 COST_UNAVAILABLE_SUMMARY_LOD 相关用例单独覆盖（显式传 levelOfDetail: 'SUMMARY'）。
 const openPosition = (conid, extra) => row('OpenPosition', {
   accountId: 'U999', currency: 'USD', assetCategory: 'STK', position: '10', markPrice: '12.5', costBasisPrice: '9',
-  conid, symbol: `ABC${conid}`, description: `Fixture Industries ${conid}`, levelOfDetail: 'SUMMARY', multiplier: '1', reportDate: TO,
+  conid, symbol: `ABC${conid}`, description: `Fixture Industries ${conid}`, levelOfDetail: 'Positions', multiplier: '1', reportDate: TO,
   listingExchange: 'NASDAQ',
 }, extra)
 const tradeRow = (id, extra) => row('Trade', {
@@ -274,6 +277,10 @@ test('acceptance: a report in the real Flex shape goes end to end (snapshot, acc
   assertWarningSeverity(normalized, 'FLEX_EOD_DATA', 'info')
   assertWarningSeverity(normalized, 'MARKET_INFERRED_FROM_CURRENCY', 'info')
   assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market]), [['AAA1354', 'HK'], ['AAA1604', 'US']])
+  // 这两条持仓是 SUMMARY 口径：报文里的 costBasisPrice 不管写什么都不能当成本采信。
+  assertWarningSeverity(normalized, 'COST_UNAVAILABLE_SUMMARY_LOD', 'info')
+  assert.equal(raw.warnings.filter(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD').length, 1)
+  assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => h.avgCost), [null, null])
   // 账户列表读 AccountInformation 的 reporting currency。
   const accounts = await run((_s, deps) => listIbFlexAccounts(source, secrets, undefined, deps))
   assert.deepEqual(accounts.accounts.map(a => [a.id, a.currency]), [['U999', 'USD']])
@@ -414,6 +421,61 @@ test('position Level of Detail: SUMMARY (the real value) and Positions are both 
   }
   const bad = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: 'SymbolSummary' })] }) })
   await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, bad.deps), error => /SymbolSummary/.test(error.message) && /只接受 SUMMARY/.test(error.message))
+})
+
+// SUMMARY 口径的成本字段（costBasisPrice / costBasisMoney / openPrice / fifoPnlUnrealized）带标签但恒为 0
+// （实机报文核实）。此前 0 被当真实成本入库 → 成本基数 0、盈亏等于全部市值、涨跌幅空。
+test('SUMMARY level of detail never trusts the always-zero cost fields: avgCost is null and the whole snapshot carries exactly one info warning', async () => {
+  const summaryPosition = (conid, extra) => openPosition(conid, {
+    levelOfDetail: 'SUMMARY', costBasisPrice: '0', costBasisMoney: '0', openPrice: '0', fifoPnlUnrealized: '0', ...extra,
+  })
+  const f = fixture({ statement: statementXml({ positions: [summaryPosition(111), summaryPosition(222, { assetCategory: 'ETF', symbol: 'ETF222' }), summaryPosition(333)] }) })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  // 三条持仓的成本一律未知，不采信报文里的 0；市值与数量照常。
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.qty, h.avgCost, h.manualPrice]), [
+    ['ABC111', 10, null, 12.5], ['ETF222', 10, null, 12.5], ['ABC333', 10, null, 12.5],
+  ])
+  // 整份快照只推一条，不是每条持仓一条。
+  const costWarnings = raw.warnings.filter(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD')
+  assert.equal(costWarnings.length, 1, JSON.stringify(raw.warnings))
+  assert.equal(costWarnings[0].severity, 'info')
+  assert.equal(costWarnings[0].message, 'Flex 查询的 Open Positions 级别是 Summary，成本字段恒为 0，已按成本未知处理；在 IBKR Portal 把该章节 Level of Detail 改为 Positions 后重新同步即可补齐成本')
+  // info 而非 degraded：持仓与市值完整，只缺成本，来源不会被标成「部分成功」。
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assertWarningSeverity(normalized, 'COST_UNAVAILABLE_SUMMARY_LOD', 'info')
+  assert.equal(normalized.complete, true)
+  assert.ok(normalized.warningDetails.every(w => w.severity === 'info'), JSON.stringify(normalized.warningDetails))
+  assert.equal(normalized.holdings.filter(h => h.assetClass !== 'cash' && h.avgCost === null).length, 3)
+  // 大小写不敏感：小写 summary 同样是不可信口径。
+  for (const lod of ['summary', 'Summary']) {
+    const g = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: lod, costBasisPrice: '0' })] }) })
+    const out = await fetchIbFlexSnapshot(source, secrets, undefined, g.deps)
+    assert.equal(out.holdings.find(h => h.externalId === 'IBKR:111').avgCost, null, lod)
+    assert.equal(out.warnings.filter(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD').length, 1, lod)
+  }
+})
+
+test('Positions level of detail keeps the reported cost, including a genuine zero; an empty cost field is still null', async () => {
+  // 逐持仓明细口径的成本是可信的：0 就是真实的零成本，不能一并抹成 null。
+  const zero = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: 'Positions', costBasisPrice: '0' })] }) })
+  const rawZero = await fetchIbFlexSnapshot(source, secrets, undefined, zero.deps)
+  assert.equal(rawZero.holdings.find(h => h.externalId === 'IBKR:111').avgCost, 0)
+  assert.ok(!rawZero.warnings.some(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD'), 'Positions LoD must not raise the SUMMARY cost notice')
+  const priced = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: 'Positions', costBasisPrice: '12.5' })] }) })
+  assert.equal((await fetchIbFlexSnapshot(source, secrets, undefined, priced.deps)).holdings.find(h => h.externalId === 'IBKR:111').avgCost, 12.5)
+  // 空串仍是「没给」→ null，与 SUMMARY 的处理结果一致但成因不同，也不推 SUMMARY 提示。
+  const empty = fixture({ statement: statementXml({ positions: [openPosition(111, { levelOfDetail: 'Positions', costBasisPrice: '' })] }) })
+  const rawEmpty = await fetchIbFlexSnapshot(source, secrets, undefined, empty.deps)
+  assert.equal(rawEmpty.holdings.find(h => h.externalId === 'IBKR:111').avgCost, null)
+  assert.ok(!rawEmpty.warnings.some(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD'))
+  // 口径混排时（Positions 行带真实成本、SUMMARY 行恒 0）只影响 SUMMARY 行，提示仍只有一条。
+  const mixed = fixture({ statement: statementXml({ positions: [
+    openPosition(111, { levelOfDetail: 'Positions', costBasisPrice: '9' }),
+    openPosition(222, { levelOfDetail: 'SUMMARY', costBasisPrice: '0' }),
+  ] }) })
+  const rawMixed = await fetchIbFlexSnapshot(source, secrets, undefined, mixed.deps)
+  assert.deepEqual(rawMixed.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.externalId, h.avgCost]), [['IBKR:111', 9], ['IBKR:222', null]])
+  assert.equal(rawMixed.warnings.filter(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD').length, 1)
 })
 
 test('cash rows come from CashReportCurrency; the BASE_SUMMARY/BaseCurrency roll-up is skipped silently', async () => {

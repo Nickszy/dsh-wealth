@@ -5,6 +5,16 @@
 ## [Unreleased]
 
 ### Fixed
+- **IBKR Flex 的 SUMMARY 口径不再把恒为 0 的成本当真实零成本**：负责人导入后 6 条持仓「成本」全 0、「涨跌幅」空、
+  整体盈亏显示 +100%。实机报文核实：查询的 Open Positions 章节 `levelOfDetail="SUMMARY"`，6 条 `OpenPosition` 的
+  `costBasisPrice` / `costBasisMoney` / `openPrice` / `fifoPnlUnrealized` **带标签但值全是 `0`**（`markPrice` /
+  `positionValue` 正常），而 `position()` 只判「缺失/空串」，于是 0 被当真实成本入库，成本基数 0 → 盈亏等于全部市值。
+  现在按 `levelOfDetail` 区分口径（大小写不敏感）：**SUMMARY 行的 `avgCost` 一律置 null（成本未知）**，不采信报文里的 0；
+  整份快照只推**一条** info 警告 `COST_UNAVAILABLE_SUMMARY_LOD`（「Flex 查询的 Open Positions 级别是 Summary，成本字段
+  恒为 0，已按成本未知处理；在 IBKR Portal 把该章节 Level of Detail 改为 Positions 后重新同步即可补齐成本」）——持仓与
+  市值完整、只缺成本，是口径提示而非降级，来源仍是 ok。`levelOfDetail="Positions"` 保持原样：空串 → null，否则按数值
+  采信（**包括真实的 0**，逐持仓明细口径的 0 是可信的）。要根治成本缺失须在 IBKR Portal 把该 Flex 查询的 Open Positions
+  LoD 从 Summary 改成 Positions。未改账本、调度与其它连接器。
 - **IBKR 持仓/成交按 `listingExchange` 判定市场，不再写死 `market:'IBKR'`**：负责人导入 IBKR Flex 后，港股持仓（HKD）
   全部落成「待确认 · 券商报的是 OTHER · 公开目录未收录此代码」，美股两条靠手动确认才对。根因是 Flex 持仓、Flex 成交
   与 Gateway 持仓三处都把 `market` 写成 `'IBKR'`，`canonicalMarket('IBKR')` 归一成 **OTHER**：`normalizeSymbol` 只在

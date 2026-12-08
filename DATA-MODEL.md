@@ -138,6 +138,11 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
   （`FLEX_TRADE_SKIPPED`）。判定表在 `ib-flex.mjs`（`marketFromListingExchange` / `marketFromCurrency` /
   `resolveIbMarket`），Gateway 通道复用同一张表。港股代码按券商原样入快照（如 `678`），补五位仍由 `normalizeSymbol`
   完成；不再写 `market=IBKR`（会被归一成 OTHER，港股整批落「待确认」）。
+  **成本口径**：只有 `levelOfDetail="Positions"`（逐持仓明细）的成本字段可信。`SUMMARY`（按合约汇总）下
+  `costBasisPrice` / `costBasisMoney` / `openPrice` / `fifoPnlUnrealized` 带标签但**恒为 0**（实机报文核实），
+  当 0 采信会让成本基数变 0、盈亏等于全部市值；因此 SUMMARY 行的 `avgCost` **一律置 null（成本未知）**，
+  整份快照只推一条 info 警告 `COST_UNAVAILABLE_SUMMARY_LOD`（持仓与市值完整，来源仍是 ok）。
+  Positions 行按数值采信（包括真实的 0），空串仍是 null。要补齐成本须在 IBKR Portal 把该章节 LoD 改成 Positions。
 - 原币现金 → market `CASH`、assetClass `cash`，symbol 用 `币种.CASH`（如 `HKD.CASH`）。
 - 身份 = `(symbol, market, 是否基金)`：同一身份全局唯一；跨市场同代码（如 000001）不合并。
 - 六位代码的股票与场外基金必须分开建档：`000001`（平安银行，CN）与 `000001`（华夏成长，FUND）
