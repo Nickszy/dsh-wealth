@@ -146,7 +146,9 @@ test('expired Futu MCP token is refreshed once and reused without another login'
 })
 
 test('authorization discovery errors never echo saved secrets into the UI', async () => {
-  const f = fixture({ listAccounts: async (_source, secrets) => { throw new Error('upstream rejected ' + secrets.mcpToken) } })
+  // 用认证类失败（HTTP 401）走「写进授权 lastError」这条唯一的展示路径——非认证失败现在
+  // 只把原文抛给调用方，不落授权记录（见 reauth-ux.test.mjs 的口径用例）。
+  const f = fixture({ listAccounts: async (_source, secrets) => { throw new Error('upstream rejected ' + secrets.mcpToken + '：MCP 返回 HTTP 401') } })
   pendingFutu(f.vault, 'super-secret-token')
   const { auth } = await f.service.createAuthorization({ connector:'futu', transport:'mcp' })
   await assert.rejects(f.service.listAuthAccounts(auth.id), /super-secret-token/)

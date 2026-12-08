@@ -5,6 +5,20 @@
 ## [Unreleased]
 
 ### Fixed
+- **「授权已过期」横幅不再被一次偶发网络失败永久钉住**：负责人导入 IBKR 成功、8 条持仓都在，界面顶部却一直
+  显示「Interactive Brokers 授权已过期，数据已停放 0 天，请重新授权」，点进去同步又是好的。根因是
+  **`auth.lastError` 只写不清、且不区分错误类型**：`listAuthAccounts()` 的 catch 把**任何**「读取账户」失败的
+  原文写进授权 `lastError`（负责人这条是「IB Flex 请求失败；请检查到官方 Flex 服务的网络访问」，纯网络问题），
+  而同步成功路径只清**来源**的 `lastError`、没清**授权**的；`freshness.mjs` 的 `reauthReasons()` 又以
+  `if (auth.lastError) reasons.push('auth-error')` 触发全局横幅，于是来源早已 `lastSuccessAt` 同步成功、
+  授权还挂着 20 分钟前的网络失败，界面只信了后者。现在两处都改：① **成功同步一并清授权 `lastError`**
+  （紧挨来源落库、同一段无 await 间隙；清理失败不影响同步成功）；② **只有认证类失败才写授权 `lastError`**
+  ——网络超时 / 限流 / 空结果不再写进授权记录，仍原样 `throw` 给当次操作，界面照样看得到原因，但不再指向
+  「请重新授权」这条修不好它的方向。判定复用既有的 `auth-errors.mjs` 的 `isAuthFailure`（与同步失败分支同一
+  口径），`reauthReasons` 的三条触发条件本身未动。顺带修文案：`daysText()` 在 `days === 0` 时输出
+  「数据已停放 0 天」自相矛盾，改为「今天起暂停自动同步」（`null` 仍是「已暂停自动同步」，N 天不变）。
+  新增 4 条验收用例（非认证失败不写授权 / 认证失败照写 / 同步成功清空并把 `requiresReauth` 拉回 false /
+  三档文案）；未改账本、调度与连接器逻辑。
 - **IBKR Flex 的 SUMMARY 口径不再把恒为 0 的成本当真实零成本**：负责人导入后 6 条持仓「成本」全 0、「涨跌幅」空、
   整体盈亏显示 +100%。实机报文核实：查询的 Open Positions 章节 `levelOfDetail="SUMMARY"`，6 条 `OpenPosition` 的
   `costBasisPrice` / `costBasisMoney` / `openPrice` / `fifoPnlUnrealized` **带标签但值全是 `0`**（`markPrice` /
