@@ -36,9 +36,10 @@ import { checkThsToken, THS_ADMIN_URL } from './ths-data.mjs'
 import { refreshWestockToken } from './westock-mcp.mjs'
 import { createWestockLogin } from './westock-login.mjs'
 import qrcode from 'qrcode-generator'
-import { createCredentialStore } from './credentials.mjs'
+import { createCredentialStore, validateCredentials } from './credentials.mjs'
 import { createThsMcpLogin } from './ths-mcp-login.mjs'
 import { createFutuLogin } from './futu-login.mjs'
+import { createSchwabLogin } from './schwab-login.mjs'
 import { createHistoryService } from './history.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
 import { activeGrantsForGrantee, isActive, setGrantInclude } from './grants.mjs'
@@ -469,6 +470,42 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
     return { status, message:current.message, ...(current.authorizeUrl ? {authorizeUrl:current.authorizeUrl} : {}) }
   }
   defineEffect(() => () => futuLoginSlot?.dispose())
+  // 嘉信理财：固定回调端口 8432（已登记到开发者 App）+ OAuth 授权码流。
+  // App Key/Secret 是应用级凭据，由前端提交时先落 vault（auth/create 之前），
+  // 授权启动时从这里读：本模块从不把钥匙写进日志或返回体。
+  let schwabLoginSlot = null, schwabLoginTarget = null
+  const schwabLogin = () => {
+    if (!schwabLoginSlot) {
+      schwabLoginSlot = createSchwabLogin({
+        getCredentials: () => {
+          const slot = schwabLoginTarget ? 'pending-schwab:' + schwabLoginTarget : 'pending-schwab'
+          const pending = vault.get(slot) || {}
+          const saved = schwabLoginTarget ? vault.get(schwabLoginTarget) : {}
+          return { appKey: pending.appKey || saved.appKey || '', appSecret: pending.appSecret || saved.appSecret || '' }
+        },
+        onToken: t => {
+          // 授权拿到的令牌只进加密 vault；scope 到发起授权的那条记录，
+          // 别的授权无法消费（与富途/老虎同一口径）。
+          const slot = schwabLoginTarget ? 'pending-schwab:' + schwabLoginTarget : 'pending-schwab'
+          const fields = {
+            accessToken: t.accessToken, appKey: t.appKey, appSecret: t.appSecret,
+            authGrantedAt: t.authGrantedAt, accessExpiresAt: t.accessExpiresAt,
+          }
+          if (t.refreshToken) fields.refreshToken = t.refreshToken
+          if (t.appKey) fields.clientId = t.appKey
+          vault.set(slot, 'schwab', fields)
+        },
+        ...(config.schwabOptions || {}),
+      })
+    }
+    return schwabLoginSlot
+  }
+  const schwabStatus = () => {
+    const current = schwabLogin().status()
+    const status = current.status === 'ready' ? 'ready' : ['error','timeout','disposed'].includes(current.status) ? 'error' : ['starting','waiting'].includes(current.status) ? 'waiting' : 'idle'
+    return { status, message: current.message, ...(current.authorizeUrl ? { authorizeUrl: current.authorizeUrl } : {}), ...(current.redirectUri ? { redirectUri: current.redirectUri } : {}) }
+  }
+  defineEffect(() => () => schwabLoginSlot?.dispose())
   // Qieman 账户与资产 tools are user-scoped: browser OAuth (DCR + PKCE + loopback)
   // is the only route. The refresh token is stored under `pending-qieman-mcp`.
   let qiemanLoginSlot = null, qiemanLoginTarget = null
@@ -985,6 +1022,30 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'futu') : null
         futuLoginTarget = target ? target.id : null
         await futuLogin().start(); send(res,200,{ok:true,...futuStatus()}); return
+      }
+      // 嘉信授权：发起 → 8432 回跳 → 换 token 存 vault（pending 槽），
+      // 再由既有的 sources/auth/create 消费。API 形状与富途/老虎完全一致。
+      if (path === 'api/sources/schwab/login/start') {
+        if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
+        const body = await readJsonBody(req)
+        const target = body.authId ? sync.list().authorizations.find(a => a.id === body.authId && a.connector === 'schwab') : null
+        schwabLoginTarget = target ? target.id : null
+        // App Key/Secret 可由本次请求带上（首次授权填、或换 App）：只进单个 scoped 槽，
+        // 绝不提前写进已有授权——授权没走完就写会让「新钥匙 + 旧令牌」留在记录里，
+        // 下一次续期必然 invalid_client，把本来有效的授权误判成需要重新授权。
+        // 令牌到手后由 onToken 一起写 pending 槽，授权创建时再合并进授权记录。
+        const appKey = String(body.appKey || '').trim(), appSecret = String(body.appSecret || '').trim()
+        if (appKey || appSecret) {
+          if (!appKey || !appSecret) throw new OpError('bad-request', '嘉信 App Key 与 App Secret 需要同时填写')
+          const created = validateCredentials('schwab', { appKey, appSecret })
+          vault.set(schwabLoginTarget ? 'pending-schwab:' + schwabLoginTarget : 'pending-schwab', 'schwab', created)
+        }
+        await schwabLogin().start()
+        send(res, 200, { ok: true, ...schwabStatus() }); return
+      }
+      if (path === 'api/sources/schwab/login/status') {
+        if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+        send(res, 200, { ok: true, ...schwabStatus() }); return
       }
       if (path === 'api/sources/longbridge/mcp/exchange') {
         if (req.method !== 'POST') { res.writeHead(405); res.end(); return }

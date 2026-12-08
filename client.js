@@ -1532,7 +1532,7 @@ window.__ModuleLoader__.load({
       if (!r.ok || !d.ok) throw new Error(d.error?.message || '读取失败')
       return d
     }
-    const CONNECTOR_LABEL = { ths: '同花顺投资账本', futu: '富途', longbridge: '长桥', qieman: '且慢', tiger: '老虎证券', fosun: '复星证券', ib: 'Interactive Brokers', custom: '高级接口' }
+    const CONNECTOR_LABEL = { ths: '同花顺投资账本', futu: '富途', longbridge: '长桥', qieman: '且慢', tiger: '老虎证券', fosun: '复星证券', ib: 'Interactive Brokers', schwab: '嘉信理财', custom: '高级接口' }
     // 币种一律从有限集合里选，避免手输产生 CNH/CNY、小写、拼写错误等脏数据。
     const CURRENCY_OPTIONS = [['CNY', 'CNY 人民币'], ['HKD', 'HKD 港币'], ['USD', 'USD 美元'], ['CNH', 'CNH 离岸人民币'], ['SGD', 'SGD 新加坡元'], ['EUR', 'EUR 欧元'], ['JPY', 'JPY 日元'], ['GBP', 'GBP 英镑'], ['AUD', 'AUD 澳元'], ['CAD', 'CAD 加元'], ['CHF', 'CHF 瑞郎']]
     const currencyOptions = (extra = []) => {
@@ -1564,12 +1564,13 @@ window.__ModuleLoader__.load({
       ['tiger', '老虎证券', '官方远程 MCP · 浏览器授权', '虎'],
       ['fosun', '复星证券', '星财富 OpenAPI · 长期密钥', '复'],
       ['ib', 'Interactive Brokers', 'Gateway 登录 / Flex Token', 'IB'],
+      ['schwab', '嘉信理财', '官方 Trader API · OAuth 浏览器授权', '嘉'],
       ['manual', '手动添加', '自己录入持仓和流水', '✎'],
       ['file', '文件导入', 'CSV / TSV 表格', '↥'],
       ['custom', '高级 API / MCP', '标准化快照接口', '⌘'],
     ]
     const ADD_GROUPS = [
-      { key: 'sync', title: '登录券商，自动同步', note: '一次登录 / 授权就是一个账号，下面列出它的全部子账户。', ids: ['ths', 'futu', 'longbridge', 'qieman', 'tiger', 'fosun', 'ib'] },
+      { key: 'sync', title: '登录券商，自动同步', note: '一次登录 / 授权就是一个账号，下面列出它的全部子账户。', ids: ['ths', 'futu', 'longbridge', 'qieman', 'tiger', 'fosun', 'ib', 'schwab'] },
       { key: 'manual', title: '手工添加与导入', note: '自己录入，或从文件、接口导入已有数据。', ids: ['manual', 'file', 'custom'] },
     ]
     function useSources() {
@@ -2724,10 +2725,11 @@ window.__ModuleLoader__.load({
         ['tiger', '老虎证券', '官方远程 MCP · 浏览器授权', '虎'],
         ['fosun', '复星证券', '星财富 OpenAPI · 长期密钥', '复'],
         ['ib', 'Interactive Brokers', '官方 Client Portal Gateway / Flex', 'IB'],
+        ['schwab', '嘉信理财', '官方 Trader API · OAuth 浏览器授权', '嘉'],
         ['custom', '高级 API / MCP', '标准化快照接口或只读工具', '⌘'],
       ]
       // 自动更新默认每天 21:00（用户要求把默认更新放到晚上 9 点）。
-      const emptyForm = connector => ({ name: '', connector, transport: connector === 'custom' ? 'http' : 'native', lbInterface: 'mcp', futuInterface: 'mcp', ibInterface: 'gateway', accountId: '', portfolioId: '', thsBookType: 'common', brokerAccountId: '', queryId: '', scheduleKind: 'daily', scheduleTime: '21:00', scheduleMinutes: '15', enabled: true, host: '127.0.0.1', port: '33333', tls: false, tradeEnvironment: 'REAL', tradeMarket: 'HK', currency: 'HKD', gatewayUrl: connector === 'ib' ? 'https://localhost:5000/v1/api' : '', trustLocalGateway: false, mcpEndpoint: '', url: '', toolName: '', args: '{}', credentialRef: '' })
+      const emptyForm = connector => ({ name: '', connector, transport: connector === 'custom' ? 'http' : 'native', lbInterface: 'mcp', futuInterface: 'mcp', ibInterface: 'gateway', accountId: '', portfolioId: '', thsBookType: 'common', brokerAccountId: '', queryId: '', scheduleKind: 'daily', scheduleTime: '21:00', scheduleMinutes: '15', enabled: true, host: '127.0.0.1', port: '33333', tls: false, tradeEnvironment: 'REAL', tradeMarket: 'HK', currency: 'HKD', gatewayUrl: connector === 'ib' ? 'https://localhost:5000/v1/api' : '', trustLocalGateway: false, schwabAccountNumber: '', mcpEndpoint: '', url: '', toolName: '', args: '{}', credentialRef: '' })
       const ibInterfaceOf = row => (row?.connector === 'ib' && row?.transport === 'flex') ? 'flex' : 'gateway'
       const [choice, setChoice] = React.useState(reauth ? reauth.connector : (initialChoice || 'manual'))
       const [form, setForm] = React.useState(() => {
@@ -2810,7 +2812,8 @@ window.__ModuleLoader__.load({
         const mcp = transportOf() === 'mcp'
         const source = { id: form.id, name: form.name.trim(), connector: choice, transport: choice === 'custom' ? form.transport : (mcp ? 'mcp' : 'native'), accountId: form.accountId, schedule: scheduleValue(), enabled: !!form.enabled }
         if (choice === 'ths') { source.portfolioId = form.portfolioId; source.thsBookType = form.thsBookType || 'common' }
-        if (['futu','longbridge','qieman','tiger','fosun','ib'].includes(choice)) source.brokerAccountId = (choice === 'longbridge' && mcp) ? 'main' : form.brokerAccountId
+        if (['futu','longbridge','qieman','tiger','fosun','ib','schwab'].includes(choice)) source.brokerAccountId = (choice === 'longbridge' && mcp) ? 'main' : form.brokerAccountId
+        if (choice === 'schwab' && form.currency) source.currency = form.currency
         if (choice === 'futu' && !mcp) Object.assign(source, { host: form.host.trim(), port: Number(form.port), tls: !!form.tls, tradeEnvironment: form.tradeEnvironment, tradeMarket: form.tradeMarket, currency: form.currency })
         if (choice === 'futu' && mcp && form.currency) source.currency = form.currency
         if (choice === 'fosun') source.gatewayUrl = form.gatewayUrl.trim()
@@ -2841,6 +2844,7 @@ window.__ModuleLoader__.load({
         if (choice === 'futu' && form.futuInterface === 'mcp') { if (form.currency) out.currency = form.currency }
         if (choice === 'futu' && form.futuInterface !== 'mcp') Object.assign(out, { host: form.host.trim(), port: Number(form.port), tls: !!form.tls, tradeEnvironment: form.tradeEnvironment, tradeMarket: form.tradeMarket, currency: form.currency })
         if (choice === 'fosun' && form.gatewayUrl.trim()) out.gatewayUrl = form.gatewayUrl.trim().replace(/\/+$/,'')
+        if (choice === 'schwab' && form.currency) out.currency = form.currency
         if (choice === 'ib') {
           if (form.ibInterface === 'flex') {
             const queryId = Number(form.queryId)
@@ -2884,6 +2888,7 @@ window.__ModuleLoader__.load({
         if (!auth && choice === 'tiger' && !credentials.accessToken) throw new Error('请先完成老虎浏览器授权')
         if (!auth && choice === 'fosun' && !(credentials.apiKey && credentials.privateKey && credentials.serverPublicKey) && login?.status !== 'ready') throw new Error('请先扫码开通，或填入 API Key（ak_ 开头）、客户端私钥与服务端公钥')
         if (!auth && choice === 'ib' && form.ibInterface === 'flex' && !credentials.flexToken) throw new Error('请先在 IBKR Portal 生成 Flex Token 并粘贴到本页（Flex Queries → Flex Web Service Configuration）')
+        if (!auth && choice === 'schwab' && !credentials.accessToken && !(credentials.appKey && credentials.appSecret) && login?.status !== 'ready') throw new Error('请先填写嘉信 App Key / App Secret 并完成浏览器授权')
         const out = await requestAuth()
         if (!current()) return
         applyAuth(out)
@@ -2891,7 +2896,7 @@ window.__ModuleLoader__.load({
       })
       const startLogin = () => { if (disabled || lock.current) return; invalidate(); setForm(old => ({ ...old, portfolioId: '', brokerAccountId: '' })); loginAttempt.current++; const attempt = loginAttempt.current; return act('login', async current => { const r = await post('sources/login/start', { authId: auth?.id || reauth?.id || undefined, sourceId: form.id || undefined }); if (!current() || attempt !== loginAttempt.current) return; loginStart.current = Date.now(); setLogin({ status: r.status || 'opening', message: r.message, authorizeUrl: r.authorizeUrl }); }) }
       React.useEffect(() => {
-        if (!['ths','futu','tiger','qieman','fosun'].includes(choice) || login?.status !== 'ready' || !loginAttempt.current || adopted.current === loginAttempt.current || working || loading || busy || lock.current) return
+        if (!['ths','futu','tiger','qieman','fosun','schwab'].includes(choice) || login?.status !== 'ready' || !loginAttempt.current || adopted.current === loginAttempt.current || working || loading || busy || lock.current) return
         if (choice === 'futu' && form.futuInterface !== 'mcp') return
         adopted.current = loginAttempt.current
         adopt()
@@ -2962,6 +2967,39 @@ window.__ModuleLoader__.load({
       const completeFosunManual = () => act('fosun-complete', async () => {
         await post('sources/fosun/onboard/complete', { sessionId: login?.sessionId, apiKey: (credentials.apiKey || '').trim(), serverPublicKey: (credentials.serverPublicKey || '').trim() })
       })
+      // 嘉信：固定回调端口 8432 + 授权码流。App Key/Secret 随一次 start 提交（只进本机 vault），
+      // 之后每次授权/重新授权都从 vault 读，前端不回显。
+      const startSchwabAuth = () => {
+        if (disabled || lock.current) return
+        invalidate()
+        loginAttempt.current++
+        const attempt = loginAttempt.current
+        return act('schwab-auth', async current => {
+          const r = await post('sources/schwab/login/start', {
+            authId: auth?.id || reauth?.id,
+            appKey: (credentials.appKey || '').trim() || undefined,
+            appSecret: (credentials.appSecret || '').trim() || undefined,
+          })
+          if (!current() || attempt !== loginAttempt.current) return
+          setLogin({ status: r.status || 'waiting', message: r.message, authorizeUrl: r.authorizeUrl })
+        })
+      }
+      React.useEffect(() => {
+        if (choice !== 'schwab' || login?.status !== 'waiting') return
+        let live = true, inflight = false
+        const version = generation.current
+        const current = () => live && mounted.current && version === generation.current
+        const timer = setInterval(async () => {
+          if (inflight || !current()) return
+          inflight = true
+          try {
+            const r = await get('sources/schwab/login/status')
+            if (current() && r.status !== 'waiting') setLogin({ status: r.status, message: r.message, authorizeUrl: login?.authorizeUrl })
+          } catch { /* keep waiting; transient polling errors stay silent */ }
+          finally { inflight = false }
+        }, 2000)
+        return () => { live = false; clearInterval(timer) }
+      }, [login?.status, choice])
       const startQiemanAuth = () => {
         if (disabled || lock.current) return
         invalidate()
@@ -3203,6 +3241,21 @@ window.__ModuleLoader__.load({
               h('small', { style: { display: 'block', marginTop: 8, color: t.sub, fontSize: 11, lineHeight: 1.7 } },
                 '在 IBKR Portal「Performance & Reports → Flex Queries」开通 Flex Web Service：生成 Flex Token，选择 Activity 查询（需包含 Positions、Cash Report、Trades=Executions、Cash Transactions、Corporate Actions 章节）。Token 不经手任何云端，只存在本机加密库；报表为日终数据，非实时。')) :
               h('div', { className: 'wealth-source-fields', style: { marginTop: 12 } }, field('Client Portal Gateway URL', 'gatewayUrl', { type: 'url' }), check('信任本机 Gateway 的自签名证书', 'trustLocalGateway'))) : null,
+          choice === 'schwab' ? h('div', { style: { marginTop: 18 } },
+            h('div', { className: 'wealth-source-fields' },
+              secret('App Key（开发者 App）', 'appKey'),
+              secret('App Secret', 'appSecret'),
+              h('label', null, h('span', { style: T.label(t) }, '账户结算币种'),
+                h('select', { value: form.currency || 'USD', onChange: e => { update('currency', e.target.value); invalidate(); if (!reauth) setAuth(null) }, disabled, style: T.input(t), 'aria-label': '嘉信账户币种' },
+                  ['USD','HKD','CNY','CAD','EUR','GBP','JPY','AUD','SGD'].map(code => h('option', { key: code, value: code }, code))))),
+            h('div', { className: 'wealth-source-actions', style: { alignItems: 'center' } },
+              h('button', { style: T.btn(t, false), disabled: disabled || login?.status === 'waiting', onClick: startSchwabAuth }, working === 'schwab-auth' ? '正在准备授权…' : login?.status === 'waiting' ? '等待浏览器授权…' : credentials.accessToken || auth ? '重新授权' : '浏览器授权（读取账户）'),
+              h('span', { style: { color: login?.status === 'error' ? t.red : login?.status === 'ready' ? t.accent : t.sub, fontSize: 11 }, role: 'status' }, login ? loginText(login.status, login.message, { waiting: '请在浏览器完成嘉信登录并同意只读授权', ready: '嘉信授权已保存，可读取账户', error: '授权未完成' }) : credentials.accessToken ? '✓ 已获得嘉信授权' : '授权后自动续期；refresh token 7 天后需重新授权')),
+            login?.authorizeUrl && login?.status === 'waiting' ? h('div', { style: { marginTop: 10, padding: 10, border: '1px solid ' + t.border, borderRadius: 10, background: t.panel, fontSize: 12 } },
+              h('div', null, h('a', { href: login.authorizeUrl, target: '_blank', rel: 'noreferrer', style: { color: t.accent } }, '如果浏览器没有自动打开，点这里完成嘉信授权 ↗')),
+              h('div', { style: { marginTop: 6, color: t.sub, fontSize: 11 } }, '回调地址固定为 https://127.0.0.1:8432/callback（已登记到开发者 App）。本机用一次性自签名证书接回调，浏览器提示「证书不受信任」属正常现象，选择继续访问即可。')) : null,
+            h('small', { style: { display: 'block', marginTop: 10, color: t.sub, fontSize: 11, lineHeight: 1.7 } },
+              '在 developer.schwab.com 创建 App 后，把回调地址填成 https://127.0.0.1:8432/callback，等状态从「Approved - Pending」变成「Ready for Use」后再授权（官方审核可能要几天，Pending 阶段授权一定失败）。Trader API 只读账户、持仓与流水，插件不接任何下单接口。')) : null,
           choice !== 'custom' ? h('div', { style: { marginTop: 18 } },
             h('button', { style: T.btn(t, false), disabled: disabled || ['opening','waiting'].includes(login?.status), onClick: discover }, (working === 'accounts' || working === 'adopt') ? '读取中…' : auth ? '读取/更新账户' : choice === 'ths' ? '登录并读取账本' : '授权并读取账户'),
             form.id ? h('div', { style: { marginTop: 12, color: t.sub, fontSize: 12 } }, '来源账户：' + form[accountKey]) : null,

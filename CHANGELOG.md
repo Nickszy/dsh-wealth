@@ -19,6 +19,28 @@
   （未改 cli.mjs / tui-*.mjs，未改后端 API 形状）。新增纯函数单测（导航归位、简版分析字段挑选、待补录触发条件）。
 
 ### Added
+- **嘉信理财（Charles Schwab）Trader API 只读连接器**：新增独立连接器 `schwab`（`schwab-client.mjs` +
+  `schwab-login.mjs` + `schwab-tls.mjs`），走官方 Trader API（`https://api.schwabapi.com/trader/v1`），
+  **只调用账户映射 / 账户详情 / 流水三个读接口，不含任何下单接口**。
+  **OAuth 2.0 授权码流**：授权页 + 固定回环回调 `https://127.0.0.1:8432/callback`（已登记到开发者 App，
+  官方要求 https，回环是唯一例外，故现场生成一次性自签名证书起 https，只绑 127.0.0.1、拿到授权码立即关闭、
+  证书与私钥只留内存不落盘）；`state` 与会话绑定，不一致的回调绝不兑换；换 token 走 HTTP Basic
+  (`base64(appKey:appSecret)`) 且 `redirect_uri` 必须与登记值逐字节一致。
+  **凭据只进本机 AES-256-GCM 加密库**（appKey/appSecret/accessToken/refreshToken/authGrantedAt/
+  accessExpiresAt/clientId），不进日志、审计明文、测试夹具或仓库。
+  **令牌生命周期**：access token 以 `expires_in` 为准、留 5 分钟提前量主动续期（`auth.needsRefresh`），
+  续期单飞去重避免刷新风暴把旧令牌用废（官方是否轮换 refresh token 以响应为准，轮换则按 tokenFields 合并语义原子写回）；
+  **refresh token 自首次授权（`authGrantedAt`）起 7 天硬过期、无法续期**——到期前 2 天在快照里给 info 级提醒，
+  到期后本地直接给出命中 `isAuthFailure` 的「嘉信授权已过期…请重新授权」，自动同步暂停直到重新授权；
+  重新授权沿用既有横幅与 `createAuthorization(existing)` 口径，**只换凭据、不重导账户**。
+  **快照**：`GET /accounts/accountNumbers` 做 accountNumber→hash 映射（hash 只用于请求，不落明文），
+  `GET /accounts/{hash}?fields=positions` → 股票/ETF/共同基金 + `CASH:<账户币种>`；期权/期货/空头/保证金账户
+  一律 fail-closed，货币基金按 totalCash 口径去重不重复计算，缺失市价给 `PRICE_UNAVAILABLE` 警告而不伪造 0，
+  coverage full、quoteDate 按实时快照口径。**历史**：`GET /accounts/{hash}/transactions` → TRADE（含费用）、
+  DIVIDEND_OR_INTEREST、ACH/EFT 出入金、费税，`activityId` 作 externalId 去重，未知类型 other+告警，
+  费用缺失记 null 不填 0；单请求窗口 ≤365 天（官方限制），超窗分段、预算耗尽即停并在 `coverage.note` 报告水位。
+  **错误映射**：401/403、`invalid_grant`/`invalid_client`、refresh token 过期都命中 `isAuthFailure` 文案；
+  429 限流与网络错误不误判为认证失败（继续按退避重试）。
 - **IBKR Flex Web Service 只读连接器（IB 双通道之二）**：为现有 IB 连接器新增 `flex` 传输通道，
   实现 IBKR Flex Web Service 官方只读接口（`ib-flex.mjs`）；现有 Client Portal Gateway 原生通道
   （`ib-client.mjs`）保持原样。两步流 `SendRequest(Flex Token + Query ID) → ReferenceCode →
