@@ -1678,7 +1678,7 @@ window.__ModuleLoader__.load({
         try {
           const r = await post('accounts/sync', { accountId: account.id })
           const hs = r.history
-          const flow = r.historyError ? '流水同步失败：' + (r.historyError.message || r.historyError) : !hs ? '' : hs.skipped ? '流水：' + (hs.reason || '此来源暂不支持自动读取流水，可在「补录账单」导入') : '流水新增 ' + (hs.imported || 0) + ' 条' + (hs.duplicates ? '、已有 ' + hs.duplicates + ' 条' : '') + (hs.observedFrom ? '（' + hs.observedFrom + ' ～ ' + hs.observedTo + '）' : '')
+          const flow = r.historyError ? '流水同步失败：' + (r.historyError.message || r.historyError) : !hs ? '' : hs.skipped ? '流水：' + (hs.reason || '此来源暂不支持自动读取流水，可在「补录账单」导入') : '流水新增 ' + (hs.imported || 0) + ' 条' + (hs.duplicates ? '、已有 ' + hs.duplicates + ' 条' : '') + (hs.observedFrom ? '（' + hs.observedFrom + ' ～ ' + hs.observedTo + '）' : '') + (hs.readTo && hs.readTo !== hs.to ? '，实际读取至 ' + hs.readTo + '（请求至 ' + hs.to + '）' : '') + (hs.error ? '；未读完：' + hs.error : '')
           setNote({ ok: true, text: '「' + account.name + '」已同步到最新：持仓已更新' + (flow ? '；' + flow : '') + '。', warnings: (hs?.warnings || []).map(w => typeof w === 'string' ? w : w?.message).filter(Boolean) })
         } catch (e) { setNote({ ok: false, text: '「' + account.name + '」同步失败：' + e.message }) }
         finally { setSyncing(''); await reload(); if (refreshSources) refreshSources() }
@@ -1692,6 +1692,21 @@ window.__ModuleLoader__.load({
         h('button', { style: { ...T.btn(t, false), padding: '2px 8px', minHeight: 26 }, onClick: onClose, 'aria-label': '关闭提示' }, '✕'))
     }
     const dateTimeText = v => { if (!v) return ''; const d = new Date(v); return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleString('zh-CN', { hour12: false }) }
+    // IB Flex 是日终报表：结束日填「今天」会被券商直接拒（错误码 1003），所以 API 回补的默认结束日
+    // 预填本地时间的昨天。其它连接器不受影响，仍是空（必填、不猜）。
+    function historyDefaultEnd(connector, transport, now = new Date()) {
+      if (connector !== 'ib' || transport !== 'flex') return ''
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+    }
+    // 「上次自动回补失败：…（时间）」。没有失败记录就返回空串（什么都不显示）；
+    // formatTime 由调用方给（界面用 dateTimeText），不给就原样显示时间戳。
+    function historyFailureText(syncState, formatTime = v => v || '') {
+      const error = syncState?.lastError
+      if (!error || !error.message) return ''
+      const when = formatTime(error.at)
+      return '上次自动回补失败：' + error.message + (when ? '（' + when + '）' : '')
+    }
 
     function AccountForm({ t, account, call, busy, onDone }) {
       const [form, setForm] = React.useState({ name: account?.name || '', type: account?.type || 'broker', currency: account?.currency || 'CNY', note: account?.note || '', includeInAggregate: account ? account.includeInAggregate !== false : true })
@@ -2585,6 +2600,8 @@ window.__ModuleLoader__.load({
       const existing = state.ledger.accounts.find(a => a.id === accountId)
       const capability = caps?.accounts?.find(a => a.accountId === accountId)
       const apiAvailable = !!capability?.apiAvailable
+      // API 回补的结束日：IB Flex 没填时预填昨天（见 historyDefaultEnd），其它连接器仍是空。
+      const endValue = to || (method === 'api' ? historyDefaultEnd(capability?.connector, capability?.transport) : '')
       const maxBytes = Math.min(5 * 1024 * 1024, Number(caps?.limits?.maxFileBytes) || 5 * 1024 * 1024)
       const frozen = busy || working === 'commit'
       const change = setter => e => { if (committing.current) return; reset(); setter(e.target.value) }
@@ -2614,15 +2631,15 @@ window.__ModuleLoader__.load({
         if (frozen || working || !existing || !caps) return
         reset()
         if (method === 'api' && !apiAvailable) { setError(capability?.description || '此账户暂不支持 API 历史回补，请使用文件导入'); return }
-        if (method === 'api' && (!from || !to)) { setError('API 回补需要填写开始和结束日期'); return }
-        if (from && to && from > to) { setError('开始日期不能晚于结束日期'); return }
+        if (method === 'api' && (!from || !endValue)) { setError('API 回补需要填写开始和结束日期'); return }
+        if (from && endValue && from > endValue) { setError('开始日期不能晚于结束日期'); return }
         if (method === 'file' && !file?.fileBase64 && !text.trim()) { setError('请选择文件或粘贴表格'); return }
         if (method === 'file' && !file?.fileBase64 && new TextEncoder().encode(text).length > maxBytes) { setError('文本超过文件大小上限，请拆分后导入'); return }
         if (method === 'file' && sheet && summarySheet(sheet)) { setError('持仓 / 已平仓汇总不是交易流水，请选择交易记录工作表'); return }
         const version = generation.current, current = () => mounted.current && generation.current === version
         setWorking('preview')
         try {
-          const r = await post('history/preview', { accountId, method, ...(from ? { from } : {}), ...(to ? { to } : {}), ...(method === 'file' ? { ...(file?.fileBase64 ? { fileBase64: file.fileBase64 } : { text }), ...(file?.fileName ? { fileName: file.fileName } : {}), ...(sheet ? { sheet } : {}), ...(currency ? { defaultCurrency: currency } : {}) } : {}) })
+          const r = await post('history/preview', { accountId, method, ...(from ? { from } : {}), ...(endValue ? { to: endValue } : {}), ...(method === 'file' ? { ...(file?.fileBase64 ? { fileBase64: file.fileBase64 } : { text }), ...(file?.fileName ? { fileName: file.fileName } : {}), ...(sheet ? { sheet } : {}), ...(currency ? { defaultCurrency: currency } : {}) } : {}) })
           if (!current()) return
           if (r.selectedSheet && summarySheet(r.selectedSheet)) throw new Error('服务返回了汇总工作表，请改选交易记录后重新预览')
           setPreview(r); setWorkbook({ sheets: r.sheets || [], ignoredSheets: r.ignoredSheets || [] }); setSheet(r.selectedSheet || sheet); setPage(0)
@@ -2647,6 +2664,7 @@ window.__ModuleLoader__.load({
         finally { committing.current = false; if (current()) setWorking('') }
       }
       const pages = Math.max(1, Math.ceil(rows.length / 100)), observedFrom = counts.observedFrom || preview?.coverage?.observedFrom, observedTo = counts.observedTo || preview?.coverage?.observedTo
+      const lastFailure = historyFailureText(state.ledger.historySync?.[accountId], dateTimeText)
       const batches = (state.ledger.historyBatches || []).filter(batch => batch.accountId === accountId).slice().reverse()
       const field = (label, value, setter) => h('label', null, h('span', { style: T.label(t) }, label), h('input', { type: 'date', value, disabled: frozen, onChange: change(setter), style: T.input(t) }))
       return h('div', null,
@@ -2655,10 +2673,12 @@ window.__ModuleLoader__.load({
           h('p', { style: { color: t.sub, fontSize: 12, lineHeight: 1.8 } }, lockAccount ? '「同步」已自动读取来源接口能提供的全部流水。这里用于补录接口没有的记录（如银证转账），上传券商导出的账单文件，先预览再归档；不改变当前持仓，金额按原币照录。' : '选择已有账户，先预览、再归档。仅补充历史流水，不创建或绑定账户，也不改变当前持仓。原始金额按文件或来源原币照录，不做汇率换算。'),
           h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(170px,1fr))', gap: 12 } },
             lockAccount ? null : h('label', null, h('span', { style: T.label(t) }, '已有账户'), h('select', { value: accountId, disabled: frozen, onChange: change(setAccountId), style: T.input(t), 'aria-label': '历史回补账户' }, h('option', { value: '' }, '请选择已有账户'), state.ledger.accounts.map(a => h('option', { key: a.id, value: a.id }, a.name + ' · ' + a.currency)))),
-            field(method === 'api' ? '开始日期（必填）' : '开始日期（可留空）', from, setFrom), field(method === 'api' ? '结束日期（必填）' : '结束日期（可留空）', to, setTo)),
+            field(method === 'api' ? '开始日期（必填）' : '开始日期（可留空）', from, setFrom), field(method === 'api' ? '结束日期（必填）' : '结束日期（可留空）', endValue, setTo)),
           !state.ledger.accounts.length ? h('p', { style: { color: t.sub } }, '尚无已有账户，请先到数据源页导入账户，再补充历史。') : null,
+          lastFailure ? h('div', { role: 'alert', style: { color: t.red, fontSize: 12, marginTop: 10 } }, lastFailure) : null,
           h('div', { style: { display: 'flex', gap: 10, marginTop: 18, flexWrap: 'wrap' } }, h('button', { style: T.btn(t, method === 'file'), disabled: frozen, 'aria-pressed': method === 'file', onClick: () => { if (!committing.current) { reset(); setMethod('file') } } }, '文件回补'), h('button', { style: T.btn(t, method === 'api'), disabled: frozen || !apiAvailable, title: capability?.description || '先选择支持历史 API 的已有账户', 'aria-pressed': method === 'api', onClick: () => { reset(); setMethod('api') } }, 'API 回补')),
           h('p', { style: { color: t.sub, fontSize: 12 } }, !caps ? '正在读取各账户回补能力…' : capability?.description || '此账户没有可用历史 API，可用券商导出文件补充历史流水。'),
+          method === 'api' && capability?.connector === 'ib' && capability?.transport === 'flex' ? h('p', { style: { color: t.sub, fontSize: 12 } }, 'IBKR Flex 是日终报表：当天的报表通常要到纽约时间次日凌晨才生成，结束日期填今天会被直接拒绝（错误码 1003「报表尚不可用」），所以这里默认填到昨天；遇到报表尚不可用，把结束日期再往前选一天即可。') : null,
           method === 'file' ? h('div', null,
             h('p', { style: { color: t.sub, fontSize: 12 } }, '支持 XLSX / CSV / TSV 与券商对账单（富途年度账单 xlsx、富途月結單 PDF、长桥对账单 JSON/CSV/XLSX），最大 ' + (maxBytes / 1024 / 1024).toFixed(1) + ' MiB' + (caps?.limits?.maxRows ? '、' + caps.limits.maxRows + ' 行' : '') + '。日期均留空时读取全部可用流水。XLSX 优先选择「交易记录」；持仓和已平仓汇总不作为流水导入。源文件保持原样。'),
             h('div', { style: { display: 'flex', alignItems: 'end', gap: 12, flexWrap: 'wrap', marginBottom: 12 } },
@@ -2677,6 +2697,7 @@ window.__ModuleLoader__.load({
           h('p', { style: { color: t.sub, fontSize: 12 } }, '类型分布：' + Object.entries(counts.byKind || rows.reduce((all,row) => { all[row.kind || 'other'] = (all[row.kind || 'other'] || 0) + 1; return all }, {})).map(([kind,count]) => (HISTORY_KINDS[kind] || kind) + ' ' + count).join(' · ')),
           h('p', { style: { color: t.sub, fontSize: 12 } }, '实际记录区间：' + (observedFrom || '无记录') + ' ～ ' + (observedTo || '无记录') + '。仅描述此次可见记录，不代表完整历史覆盖。'),
           preview.coverage?.note ? h('p', { style: { color: t.sub, fontSize: 12 } }, preview.coverage.note) : null,
+          preview.coverage?.readTo && preview.coverage.readTo !== preview.coverage.requestedTo ? h('p', { style: { color: t.sub, fontSize: 12 } }, '接口实际读取至 ' + preview.coverage.readTo + '（请求至 ' + preview.coverage.requestedTo + '）；没读到的日期不会被当成已覆盖。') : null,
           (preview.ignoredSheets || []).length ? h('p', { style: { color: t.sub, fontSize: 12 } }, '未导入工作表：' + preview.ignoredSheets.join('、')) : null,
           (preview.errors || []).map((item,i) => h('div', { key: 'e' + i, role: 'alert', style: { color: t.red, fontSize: 12, marginTop: 6 } }, (item.row != null ? '第 ' + item.row + ' 行 ' : '') + (item.field ? item.field + '：' : '') + item.message)),
           (preview.warnings || []).length ? h('details', { style: { color: t.terra, fontSize: 12, marginTop: 10 } }, h('summary', { style: { cursor: 'pointer' } }, '导入提示 · ' + preview.warnings.length + ' 项（展开核对）'), preview.warnings.map((item,i) => h('div', { key: 'w' + i, style: { marginTop: 6 } }, typeof item === 'string' ? item : item.message))) : null,

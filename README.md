@@ -114,7 +114,7 @@
 | **且慢（盈米）** | 官方 MCP，用户级 OAuth | 总账户与四笔钱子账户、市值、收益 |
 | **老虎证券** | 官方远程 MCP，浏览器授权 | 账户、资产、持仓、历史订单 |
 | **复星证券 / 星财富** | 官方 OpenAPI，App 扫码开通 | 交易账户、现金汇总、持仓、资金流水 |
-| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金（两条通道都支持负数量：股票空头与融资/保证金负债按真实负数入账）；Flex 通道另可回补成交/资金历史（日终报表，单请求 ≤365 天） |
+| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金（两条通道都支持负数量：股票空头与融资/保证金负债按真实负数入账）；Flex 通道另可回补成交/资金历史（日终报表，默认按 180 天窗口分段；当天的报表通常要到纽约时间次日凌晨才生成，结束日期请选更早的日期） |
 | **嘉信理财** | 官方 Trader API，OAuth 2.0 浏览器授权（回调固定 `https://127.0.0.1:8432/callback`） | 交易账户、持仓、原币现金；成交与资金流水（分红/利息、ACH/EFT 出入金、费税）。**refresh token 自首次授权起 7 天硬过期、无法续期**，到期前后需重新授权 |
 | 手工 / 文件 / 高级 API·MCP | 内置 | CSV / XLSX、标准快照接口，兜底任何来源 |
 

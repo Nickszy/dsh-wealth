@@ -189,6 +189,25 @@ test('metadata updates follow the saved holding, not the first matching code', (
   assert.equal(pick(ledger, null), null)
 })
 
+test('historyDefaultEnd：IB Flex 的 API 回补默认结束日是昨天（本地日期），其它连接器不预填', () => {
+  const end = realClientHelper('historyDefaultEnd')
+  assert.equal(end('ib', 'flex', new Date(2026, 11, 9, 1, 30)), '2026-12-08')
+  assert.equal(end('ib', 'flex', new Date(2026, 0, 1)), '2025-12-31', '跨年也按本地日历往前一天')
+  assert.equal(end('ib', 'native', new Date(2026, 11, 9)), '')
+  assert.equal(end('schwab', 'native', new Date(2026, 11, 9)), '')
+  assert.equal(end(undefined, undefined, new Date(2026, 11, 9)), '')
+})
+
+test('historyFailureText：上次自动回补失败的文案，带失败时间；没有失败记录就什么都不显示', () => {
+  const text = realClientHelper('historyFailureText')
+  const stamp = (v) => v === '2026-12-09T13:00:00.000Z' ? '2026/12/9 21:00:00' : String(v || '')
+  assert.equal(text({ lastError: { message: 'IB Flex 报表尚不可用（错误码 1003）', at: '2026-12-09T13:00:00.000Z' } }, stamp), '上次自动回补失败：IB Flex 报表尚不可用（错误码 1003）（2026/12/9 21:00:00）')
+  assert.equal(text({ lastError: { message: 'x' } }, stamp), '上次自动回补失败：x')
+  assert.equal(text({ lastTo: '2026-12-08' }, stamp), '')
+  assert.equal(text(undefined, stamp), '')
+  assert.equal(text({ lastError: { at: 't' } }, stamp), '')
+})
+
 test('displayCodeOf renders the agreed full local code in the holdings table', () => {
   const code = realClientHelper('displayCodeOf')
   assert.equal(code({ symbol: '600519', market: 'CN', assetClass: 'stock' }), '600519.SH')

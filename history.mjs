@@ -101,7 +101,7 @@ export function createHistoryService(options = {}) {
     if (source.connector==='futu') return {apiAvailable:true,description:'从本机 OpenD 读取历史成交；范围受券商权限和可查期限限制，费用未知时保留未知'}
     if (source.connector==='longbridge' && source.transport==='mcp') return {apiAvailable:true,description:'读取长桥官方 MCP 的历史成交与资金流水（存入取出、股息等）；未成交订单与费用分摊仍需账单补录'}
     if (source.connector==='longbridge') return {apiAvailable:true,description:'读取长桥历史成交；分段获取并核验账户通道，非成交流水仍需账单补录'}
-    if (source.connector==='ib' && source.transport==='flex') return {apiAvailable:true,description:'读取 IBKR Flex Web Service 的成交（Executions）、资金流水（出入金/分红/利息/费税）与公司行动；Flex 为日终报表，当日业务须等报表生成，超过 365 天按窗口分段回补'}
+    if (source.connector==='ib' && source.transport==='flex') return {apiAvailable:true,description:'读取 IBKR Flex Web Service 的成交（Executions）、资金流水（出入金/分红/利息/费税）与公司行动；Flex 为日终报表，当天的报表通常要到纽约时间次日凌晨才生成（结束日期请选更早的日期，自动回补遇到报表尚不可用会提前一天重读），按 180 天窗口分段回补'}
     if (source.connector==='schwab') return {apiAvailable:true,description:'读取嘉信 Trader API 的成交与资金流水（分红/利息、ACH/EFT 出入金、费税）；单请求窗口 ≤1 年、超出按窗口分段，未授权（refresh token 满 7 天）时自动同步会暂停'}
     if (source.connector==='ib') return {apiAvailable:false,description:'现有 Gateway 持仓接口不提供完整历史流水；请导出成交/资金账单上传，或改用 Flex 通道（粘贴 Flex Token）回补'}
     if (source.connector==='ths') return {apiAvailable:true,description:'读取同花顺投资账本资金流水（买卖、回购、派息、缴税、入账）；银证转账等银行侧记录仍需文件补录。基金账本支持申购、定投、赎回、分红与转入转出记录'}
@@ -109,7 +109,7 @@ export function createHistoryService(options = {}) {
   }
   function capabilities() {
     const db=readLedger(), list=sources()
-    return {accounts:db.accounts.map(a=>{const s=list.find(x=>x.accountId===a.id);return {accountId:a.id,name:a.name,sourceId:s?.id || null,connector:s?.connector || 'manual',...capability(s)}}),limits:HISTORY_LIMITS}
+    return {accounts:db.accounts.map(a=>{const s=list.find(x=>x.accountId===a.id);return {accountId:a.id,name:a.name,sourceId:s?.id || null,connector:s?.connector || 'manual',transport:s?.transport || null,...capability(s)}}),limits:HISTORY_LIMITS}
   }
   const prune=()=>{for (const [id,p] of drafts) if(now()-p.createdAt > ttl) drafts.delete(id)}
   async function preview(input = {}) {
@@ -163,7 +163,32 @@ export function createHistoryService(options = {}) {
   }
   // 一键同步：无需选择区间。首次从最早可查日期读到今天，之后从上次水位回看 30 天增量读取；
   // 去重后直接归档新增记录（与预览→确认走同一套校验和去重），冲突/无效记录跳过并报告。
+  // 水位只记「连续读完的最后一天」：连接器报了 coverage.readTo（IB Flex 遇结束日退让、预算用尽、
+  // 中途失败、报表期末更早时都早于请求的结束日）就记那一天，不越过没读到的日期；没报的沿用请求的
+  // 结束日（其它连接器行为不变）。读到一半出错时已读部分照常归档、水位停在那天，下一轮从这里接着读。
+  // 失败也记账：historySync[accountId] 上记 lastAttemptAt / failCount / lastError，水位原地不动，
+  // auto-sync.mjs 据此退避（5 分钟起、翻倍、封顶 6 小时）；成功后清掉、回到 6 小时节奏。
   const running=new Map()
+  const shiftDays=(iso,days)=>{const d=new Date(iso+'T00:00:00Z');d.setUTCDate(d.getUTCDate()+days);return d.toISOString().slice(0,10)}
+  const errorText=error=>String(error?.message||error).slice(0,300)
+  const sameSource=(state,source)=>state?.sourceId===source.id?state:null
+  const readWatermark=(coverage,from,to)=>{
+    if(coverage?.readTo==null) return to
+    const readTo=historyDate(coverage.readTo,'实际读到的结束日')
+    if(readTo<from||readTo>to) throw bad('实际读到的结束日不在请求区间内')
+    return readTo
+  }
+  const failureOf=coverage=>typeof coverage?.failure?.message==='string'&&coverage.failure.message.trim()?coverage.failure:null
+  // 失败记一笔：不写水位（lastTo 原样保留），只记尝试时间、连续失败次数和原因。只认同一来源的记录——
+  // 换绑来源后的失败不沿用旧来源的水位与计数；账户已删除就不记（别把删掉的条目又写回去）。
+  const recordFailure=(accountId,source,state,message,at)=>{
+    const staged=structuredClone(readLedger())
+    if(disposed||!staged.accounts.some(a=>a.id===accountId)) return
+    const previous=sameSource(state,source),failCount=previous?.failCount>0?previous.failCount:0
+    staged.historySync||={}
+    staged.historySync[accountId]={...(previous||{}),sourceId:source.id,lastAttemptAt:at,failCount:failCount+1,lastError:{message,at}}
+    writeLedger(staged)
+  }
   async function syncAccount(accountId,{full=false}={}) {
     if(disposed) throw bad('历史回补服务已停止')
     if(running.has(accountId)) return running.get(accountId)
@@ -179,8 +204,9 @@ export function createHistoryService(options = {}) {
         from=d.toISOString().slice(0,10) < HISTORY_EPOCH ? HISTORY_EPOCH : d.toISOString().slice(0,10)
       }
       // 本机 OpenD 的历史成交按 90 天窗口分段且有调用预算，首次只回看约两年；其余来源从最早可查日期开始。
-      // IB Flex 同理：首次全量只回看约两年（2 个 365 天窗口，稳在单次请求预算内），
-      // 更早的年份用「历史回补」按区间手动补；避免半途预算耗尽却把 lastTo 记到今天。
+      // IB Flex 同理：首次全量只回看约两年（按 180 天切窗是 5 窗，在默认请求预算内），更早的年份用
+      // 「历史回补」按区间手动补。水位只记实际读到的结束日，半途预算耗尽、结束日退让或报表不可用时
+      // 不会把 lastTo 记到今天——下一轮从水位往前 30 天接着读，不会每次都从 730 天前重读同一段。
       if(source.connector==='futu' && source.transport==='native') {
         const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-800)
         if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
@@ -194,7 +220,16 @@ export function createHistoryService(options = {}) {
         const d=new Date(today+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-730)
         if(from<d.toISOString().slice(0,10)) from=d.toISOString().slice(0,10)
       }
-      const parsed=await options.readSourceHistory(accountId,{from,to:today})
+      // 读取失败，或连接器报的「实际读到的结束日」不可信：记一笔失败（水位原地不动）后原样抛出。
+      const attemptedAt=new Date(now()).toISOString()
+      let parsed,readTo
+      try {
+        parsed=await options.readSourceHistory(accountId,{from,to:today})
+        readTo=readWatermark(parsed.coverage,from,today)
+      } catch(error) {
+        recordFailure(accountId,source,state,errorText(error),attemptedAt)
+        throw error
+      }
       if(disposed) throw bad('历史回补服务已停止')
       const db=readLedger()
       if(!db.accounts.some(a=>a.id===accountId)) throw bad('账户已删除')
@@ -202,8 +237,13 @@ export function createHistoryService(options = {}) {
       const staged=structuredClone(db),importedAt=new Date(now()).toISOString()
       const fresh=prepared.rows.filter(r=>r.status==='new')
       const skipped=prepared.rows.filter(r=>r.status==='conflict')
-      const result={imported:fresh.length,duplicates:prepared.summary.duplicate,skipped:skipped.length,from,to:today,observedFrom:prepared.summary.observedFrom,observedTo:prepared.summary.observedTo,
-        warnings:[...prepared.warnings,...prepared.errors.slice(0,5).map(e=>({message:'已跳过：'+e.message}))].map(w=>w.message).slice(0,10)}
+      // 中途没读完（coverage.failure）：已读部分照常归档，水位停在连续读完的最后一天，同时按失败记账，
+      // 让 auto-sync 退避后再来补剩下的日期。
+      const failure=failureOf(parsed.coverage)
+      const failureText=failure?`${failure.message}；已读到 ${readTo}`+(readTo<today?`，${shiftDays(readTo,1)} 至 ${today} 未读到，下一轮从这里继续`:''):null
+      const result={imported:fresh.length,duplicates:prepared.summary.duplicate,skipped:skipped.length,from,to:today,readTo,observedFrom:prepared.summary.observedFrom,observedTo:prepared.summary.observedTo,
+        warnings:[...prepared.warnings,...prepared.errors.slice(0,5).map(e=>({message:'已跳过：'+e.message}))].map(w=>w.message).slice(0,10),
+        ...(failureText?{error:failureText}:{})}
       staged.historyEvents ||= [];staged.historyBatches ||= [];staged.historySync ||= {}
       if(fresh.length) {
         const batchId='HIST_'+randomUUID()
@@ -212,7 +252,9 @@ export function createHistoryService(options = {}) {
           coverage:{method:'api',requestedFrom:from,requestedTo:today,complete:false,...parsed.coverage,observedFrom:result.observedFrom,observedTo:result.observedTo},byKind:prepared.summary.byKind})
         result.batchId=batchId
       }
-      staged.historySync[accountId]={sourceId:source.id,lastFrom:from,lastTo:today,at:importedAt,imported:fresh.length,skipped:skipped.length,note:parsed.coverage?.note || null}
+      const previous=sameSource(state,source)
+      staged.historySync[accountId]={sourceId:source.id,lastFrom:from,lastTo:readTo,at:importedAt,lastAttemptAt:importedAt,imported:fresh.length,skipped:skipped.length,note:parsed.coverage?.note || null,
+        failCount:failureText?(previous?.failCount>0?previous.failCount:0)+1:0,lastError:failureText?{message:failureText,at:importedAt}:null}
       writeLedger(staged)
       return result
     })()
