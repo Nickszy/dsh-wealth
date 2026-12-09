@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Fixed
+- **IBKR Flex：`side` 与 `position` 符号交叉校验**：`OpenPosition` 的 `side`（`Long`/`Short`）与 `position`
+  是两个独立来源，之前解析器只看 `position` 的符号，`side="Short"` 配 `position="100"` 会被静默记成多头。
+  方向记反比拒绝更糟，但**符号仍以 `position` 为准**——IBKR 自己报的 `positionValue` / `costBasisMoney` /
+  `fifoPnlUnrealized` 三项都按 `qty×price`、`qty×avgCost` 及其差额对得上，所以 `side` 只做一致性校验：
+  矛盾时（`side=Short` 但数量为正，或 `side=Long` 但数量为负）推一条 `info` 警告 `SIDE_SIGN_MISMATCH`
+  （带 `IBKR:<conid>` 前缀，便于定位），**不回退、不改符号**；`side` 缺失或空串不告警（有些查询配置不带这个属性）。
 - **仪表盘环形图：净值与负债分开显示（旧实现把负债过滤掉，高估总资产）**：旧代码
   `.filter(a => a.value > 0)` 之后拿过滤后的合计当中心那个大数字，负债分类在环图与图例里直接消失。
   融资账户「多头 100,000 + 现金 −30,000」时中心写的是 **100,000**，真实净值 **70,000**——高估了全部负债额。

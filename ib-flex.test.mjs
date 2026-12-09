@@ -666,6 +666,40 @@ test('short positions (negative position) import as real negative quantities ins
   assert.deepEqual(normalized.holdings.filter(h => h.qty < 0).map(h => [h.externalId, h.qty]), [['IBKR:111', -5], ['IBKR:222', -1234.56], ['cash:USD', -99.5]])
 })
 
+// side 与 position 符号是两个独立来源，符号以 position 为准（IBKR 报的
+// positionValue / costBasisMoney / fifoPnlUnrealized 都按 qty×price 对得上），
+// side 只做一致性校验：矛盾时告警、不回退、不改符号；缺失或空串不是异常。
+test('side is a consistency check against the position sign: mismatch warns, agreement and absence stay quiet', async () => {
+  const mismatches = code => snapshot => snapshot.warnings.filter(w => w.code === code)
+  const cases = [
+    ['Short', '-100', -100, false],
+    ['Long', '100', 100, false],
+    ['Short', '100', 100, true],
+    ['Long', '-100', -100, true],
+  ]
+  for (const [side, position, qty, warns] of cases) {
+    const f = fixture({ statement: statementXml({ positions: [openPosition(111, { side, position })], cash: [cashCurrencyRow('USD', '10')] }) })
+    const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+    const holding = raw.holdings.find(h => h.externalId === 'IBKR:111')
+    assert.equal(holding.qty, qty, `side=${side} position=${position} 的数量应按 position 符号入账`)
+    const found = mismatches('SIDE_SIGN_MISMATCH')(raw)
+    assert.equal(found.length, warns ? 1 : 0, `side=${side} position=${position} 的告警数不对`)
+    if (warns) {
+      assert.equal(found[0].severity, 'info')
+      assert.match(found[0].message, new RegExp(`SIDE_SIGN_MISMATCH: IBKR:111; .*side=${side}.*${qty}`))
+      assert.equal(isAuthFailure(found[0].message), false, '告警文案不能命中重新授权措辞')
+      assertWarningSeverity(assertSnapshotContract(raw, { complete: true }), 'SIDE_SIGN_MISMATCH', 'info')
+    }
+  }
+  // 缺失与空串都按「没给」处理，不告警（有些查询配置本来就不带 side）。
+  for (const side of [undefined, '']) {
+    const f = fixture({ statement: statementXml({ positions: [openPosition(111, { side })], cash: [cashCurrencyRow('USD', '10')] }) })
+    const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+    assert.equal(raw.holdings.find(h => h.externalId === 'IBKR:111').qty, 10)
+    assert.equal(mismatches('SIDE_SIGN_MISMATCH')(raw).length, 0, `side=${JSON.stringify(side)} 不该告警`)
+  }
+})
+
 test('missing price warns, imports null, and coverage stays complete; missing cost imports null', async () => {
   const f = fixture({ statement: statementXml({ positions: [openPosition(111, { markPrice: '' })], cash: [cashCurrencyRow('USD', '10')] }) })
   const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)

@@ -461,6 +461,17 @@ function position(row, account, warnings) {
   const qty = numeric(row.position, '持仓数量')
   if (qty === 0) return null
   const conid = numeric(row.conid, '持仓 conid')
+  // side（Long/Short）与 position 的符号是两个独立来源，符号以 position 为准：
+  // IBKR 自己报的 positionValue / costBasisMoney / fifoPnlUnrealized 三项都按
+  // qty×price、qty×avgCost 及其差额对得上，所以 side 只做一致性校验，绝不改符号。
+  // 缺失或其它值（""、未知字符串）不告警——有些查询配置本来就不带这个属性。
+  const side = (given(row.side) ?? '').toLowerCase()
+  const sideSaysShort = side === 'short'
+  const sideSaysLong = side === 'long'
+  if ((sideSaysShort && qty > 0) || (sideSaysLong && qty < 0)) {
+    warnings.push(infoWarning('SIDE_SIGN_MISMATCH',
+      `SIDE_SIGN_MISMATCH: IBKR:${conid}; 报表的 side=${given(row.side)} 与持仓数量符号（${qty}）不一致，已按数量符号入账；若方向有误请核对该合约`))
+  }
   if (!Number.isSafeInteger(conid) || conid < 1) fail('IB Flex 持仓 conid 必须是正整数')
   const classes = { STK: 'stock', ETF: 'etf', FUND: 'fund' }
   // 真实字段是 assetCategory（STK/ETF/FUND）；assetClass 是早期夹具写法的兼容别名。

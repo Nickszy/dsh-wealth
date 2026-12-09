@@ -219,6 +219,9 @@ IB Flex 读到的负余额**逐币种按负数入库**，整份快照只推**一
 
 **各连接器的空头口径（数量负号）**：
 - **IB Flex**：`OpenPosition` 的 `position` 为负就是空头，按真实负数入库（不再整份失败）；`position=0` 视为已清仓。
+  `position` 的符号是权威来源（IBKR 报的 `positionValue` / `costBasisMoney` / `fifoPnlUnrealized` 都按
+  `qty×price` 对得上），同行的 `side`（`Long`/`Short`）只做一致性校验：与数量符号矛盾时推一条 `info`
+  警告 `SIDE_SIGN_MISMATCH`，**不改符号**；`side` 缺失或空串不是异常（有些查询配置不带这个属性）。
 - **IB Client Portal Gateway**：`/portfolio/{accountId}/positions` 的 `position` 为负同样按负数入库；
   `cashbalance` 可为负（融资负债）。**保证金账户（`tradingType` 为 `MRGN`/`PMRGN`）照常读**：融资负债就是
   `cashbalance` 的负号，净资产由 `summarize()` 自然扣减；ledger 里的
