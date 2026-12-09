@@ -380,12 +380,9 @@ export function applyOp(db, op, payload = {}) {
       const p = payload.holding || payload
       if (!p.accountId) throw new OpError('bad-request', '缺少 accountId')
       if (!findAccount(db, p.accountId)) throw new OpError('not-found', '账户不存在: ' + p.accountId)
-      // 先解析标的再校验数量：只有现金类允许负数量——保证金账户的融资负债按真实负数入账
-      // （现金合计即净值，含融资负债）；股票/基金/ETF/债券的负数量仍是空头/杠杆，继续拒绝，
-      // 文案保持「qty 必须是有限非负数」。类别以解析出的标的为准，不采信 payload 自称的类别。
-      const instrument = resolveInstrument(db, p, { create: true })
-      // 历史账本里可能有未归一的大写类别：按小写比较，别让一条旧数据把负现金拒之门外。
-      const qty = numeric(p.qty, 'qty', { optional: true, signed: String(instrument.assetClass || '').toLowerCase() === 'cash' })
+      // 数量对所有类别都允许负数：负 = 空头（现金则可能是融资负债），是合法状态，按真实值入库。
+      // 价格（manualPrice/quotePrice）仍须非负；成交数量的正负由 trade.add 自己管，与这里无关。
+      const qty = numeric(p.qty, 'qty', { optional: true, signed: true })
       // 摊薄成本可以为负（分红超过投入）；null 表示成本未知（v2），与真实的 0 成本区分。
       const avgCost = numeric(p.avgCost, 'avgCost', { optional: true, nullable: true, signed: true })
       const manualPrice = numeric(p.manualPrice, 'manualPrice', { optional: true, nullable: true })
@@ -395,6 +392,7 @@ export function applyOp(db, op, payload = {}) {
       let quoteAt = p.quoteAt === undefined ? undefined : p.quoteAt === null ? null : String(p.quoteAt)
       if (quoteAt !== undefined && quoteAt !== null && !/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z?)?$/.test(quoteAt)) throw new OpError('bad-request', 'quoteAt 必须是 ISO 时间或日期')
       if (quotePrice === null && quoteAt === undefined) quoteAt = null
+      const instrument = resolveInstrument(db, p, { create: true })
       let holding = p.id ? db.holdings.find((h) => h.id === p.id) : findHolding(db, p.accountId, instrument.id)
       if (p.id && (!holding || holding.accountId !== p.accountId || holding.instrumentId !== instrument.id)) throw new OpError('bad-request', '持仓 id 与账户或标的不匹配')
       if (holding) {
@@ -883,20 +881,16 @@ export function summarize(db) {
       exclude(h, cur, 'missing-fx', '缺少有效汇率: ' + cur); continue
     }
     const cls = ins.assetClass || 'other'
-    // 现金判断大小写不敏感：旧账本里可能有未归一的大写类别。
-    const cashBalance = String(cls).toLowerCase() === 'cash'
     const valueBase = h.qty * price * rate
     // 成本未知（null）时只计入市值，不进入成本与盈亏；0 是真实的零成本。
     const hasCost = h.avgCost != null
     const costBase = hasCost ? h.qty * h.avgCost * rate : null
     const pnlBase = hasCost ? valueBase - costBase : null
     // 负平均成本是合法状态（累计分红超过投入），仅要求有限数值；价格仍须非负。
-    // 数量：现金行可以是负数——融资/保证金负债按真实负数入账，valueBase 自然为负、
-    // 合计（总资产/现金分类）相应下降，这是预期口径而不是错误数据；
-    // 其它类别仍须非负，股票/基金/ETF/债券的负数量是空头/杠杆，另议。
+    // 数量对所有类别都可以为负（负 = 空头）：valueBase/costBase/pnlBase 的符号随之自洽——
+    // 空头跌价 pnlBase 为正，总资产相应扣减，这是真实持仓而不是错误数据。
     const finiteNonNegative = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0
-    const finiteQty = cashBalance ? typeof h.qty === 'number' && Number.isFinite(h.qty) : finiteNonNegative(h.qty)
-    if (!finiteQty || !finiteNonNegative(price) || (hasCost && !Number.isFinite(h.avgCost)) || !Number.isFinite(valueBase) || (hasCost && (!Number.isFinite(costBase) || !Number.isFinite(totalPnl + pnlBase))) || !Number.isFinite(totalBase + valueBase) || (hasCost && !Number.isFinite(totalCost + costBase))) {
+    if (!Number.isFinite(h.qty) || !finiteNonNegative(price) || (hasCost && !Number.isFinite(h.avgCost)) || !Number.isFinite(valueBase) || (hasCost && (!Number.isFinite(costBase) || !Number.isFinite(totalPnl + pnlBase))) || !Number.isFinite(totalBase + valueBase) || (hasCost && !Number.isFinite(totalCost + costBase))) {
       exclude(h, cur, 'invalid-valuation', '持仓数值无效或超出可计算范围'); continue
     }
     if (h.manualPrice == null && h.quotePrice == null && h.sourcePrice == null && h.qty > 0) warnings.push({ code: 'cost-estimate-price', message: '未设置现价，使用平均成本估值（点「⟳ 更新行情」补现价后此提示自动消失）', holdingId: h.id, currency: cur })

@@ -225,15 +225,22 @@ test('merged rows flag mixed currencies and holdings without a price', () => {
   assert.ok(text.includes('苹果 AAPL.US'), 'display code is used in the table')
 })
 
-test('negative cash rows render the real negative quantity and market value, never flipped to positive', () => {
+// 负数量的持仓行（现金负债 / 股票空头）在持仓表里如实显示负数：界面不取绝对值、不当 0。
+test('negative quantities render as real negative rows: cash debt and a stock short', () => {
   const { Holdings } = makeHoldings()
   const state = {
     ledger: {
       baseCurrency: 'CNY',
       fx: { CNY: 1, USD: 8 },
       accounts: [{ id: 'a1', name: 'IBKR' }],
-      instruments: [{ id: 'c1', symbol: 'USD.CASH', name: 'USD cash', market: 'CASH', assetClass: 'cash', currency: 'USD' }],
-      holdings: [{ id: 'h1', accountId: 'a1', instrumentId: 'c1', qty: -99.5, avgCost: 1, currency: 'USD', manualPrice: null, sourcePrice: 1 }],
+      instruments: [
+        { id: 'c1', symbol: 'USD.CASH', name: 'USD cash', market: 'CASH', assetClass: 'cash', currency: 'USD' },
+        { id: 's1', symbol: 'SHORT', name: '短期标的', market: 'US', assetClass: 'stock', currency: 'USD' },
+      ],
+      holdings: [
+        { id: 'h1', accountId: 'a1', instrumentId: 'c1', qty: -99.5, avgCost: 1, currency: 'USD', manualPrice: null, sourcePrice: 1 },
+        { id: 'h2', accountId: 'a1', instrumentId: 's1', qty: -100, avgCost: 60, currency: 'USD', manualPrice: null, sourcePrice: 50 },
+      ],
     },
   }
   const tree = Holdings({ t: theme, state, call: async () => ({ ok: true }), busy: false })
@@ -243,6 +250,12 @@ test('negative cash rows render the real negative quantity and market value, nev
   // 数量与市值都带负号：现金负债就是负的，界面不取绝对值、不当 0。
   assert.ok(rows[0].includes('-99.5'), rows[0])
   assert.ok(rows[0].includes('-796'), rows[0])
+  // 股票空头同理：数量 −100、市值 −100×50×8 = −40000。
+  const shortRows = []
+  walk(tree, (node) => { if (node.type === 'tr' && textOf(node).includes('短期标的')) shortRows.push(textOf(node)) })
+  assert.equal(shortRows.length, 1)
+  assert.ok(shortRows[0].includes('-100'), shortRows[0])
+  assert.ok(shortRows[0].includes('-40000'), shortRows[0])
   // 分组小计同样是负数。
   assert.ok(textOf(tree).includes('-796'), 'the cash group subtotal keeps the negative sign')
 })

@@ -306,6 +306,25 @@ test('negative cash in a snapshot is merged as a real liability, overwrites the 
  assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,-99.5)
 })
 
+// 端到端（同一主题的另一半）：快照里的负数量是空头，要穿过 normalizeSnapshot → holding.upsert →
+// summarize 三层原样入账，且把旧的多头就地覆盖成空头（不是跳过、不是取绝对值）。
+test('a short position in a snapshot merges as a real negative quantity and lowers the total',()=>{
+ const f=setup(),db=f.db(),src={id:'s',accountId:'a'}
+ const shortRow=q=>row('SHORT',{qty:q,avgCost:60,manualPrice:80})
+ let merged=mergeSnapshot(db,src,snapshot([row(),shortRow(100)])).ledger
+ const before=summarize(merged).totalValueBase
+ assert.equal(merged.holdings.find(h=>h.qty===100).qty,100)
+ merged=mergeSnapshot(merged,src,snapshot([row(),shortRow(-100)])).ledger
+ const short=merged.holdings.find(h=>h.qty<0)
+ assert.ok(short,'the short is stored as a negative holding')
+ assert.equal(short.qty,-100,'the short replaces the stale long row')
+ // 由 +100 股变 −100 股：总值下降 200×80×0.9 = 14400（夹具 1 HKD = 0.9 CNY）。
+ assert.equal(summarize(merged).totalValueBase,before-2*100*80*0.9)
+ // 再同步一次同一份空头快照：不重复建行、不报错。
+ merged=mergeSnapshot(merged,src,snapshot([row(),shortRow(-100)])).ledger
+ assert.equal(merged.holdings.filter(h=>h.qty<0).length,1)
+})
+
 test('invalid snapshot and unmanaged conflicts leave original ledger intact',()=>{
  const src={id:'s',accountId:'a'},db=setup().db()
  applyOp(db,'holding.upsert',{...row(),accountId:'a'})

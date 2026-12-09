@@ -22,10 +22,12 @@ const plain = value => value !== null && typeof value === 'object' && !Array.isA
 class IbError extends Error {}
 const fail = message => { throw new IbError(message) }
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
-function numeric(value, field) {
+// 通用数值校验：默认仍要求非负（价格、成本、乘数、conid 等负号没有意义）。
+// 只有「数量 / 余额」类调用点显式传 signed：负数量 = 空头，负现金 = 融资负债，都是真实状态。
+function numeric(value, field, signed = false) {
   if (!(typeof value === 'number' || (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())))) fail(`IB ${field} is missing or invalid`)
   const result = Number(value)
-  if (!Number.isFinite(result) || result < 0) fail(`IB ${field} must be finite and nonnegative; short positions and margin debt are unsupported`)
+  if (!Number.isFinite(result) || (!signed && result < 0)) fail(`IB ${field} must be finite${signed ? '' : ' and nonnegative'}`)
   return result
 }
 function currency(value) {
@@ -148,7 +150,8 @@ export async function listIbAccounts(source, secrets = {}, signal, deps = {}) {
 function position(row, accountId, warnings) {
   if (!plain(row)) fail('IB positions contains an invalid row')
   if (row.acctId != null && row.acctId !== accountId) fail('IB position account does not match the selected account')
-  const qty = numeric(row.position, 'position quantity')
+  // 负数 = 空头：Gateway 报表怎么给就怎么记，不拦、不改符号（0 视为已清仓）。
+  const qty = numeric(row.position, 'position quantity', true)
   if (qty === 0) return null
   const conid = numeric(row.conid, 'position conid')
   if (!Number.isSafeInteger(conid) || conid < 1) fail('IB position conid must be a positive safe integer')
@@ -191,7 +194,9 @@ function cashFrom(response, accountId) {
       if (numeric(row[field], 'unsupported ledger exposure') !== 0) fail('IB ledger contains unsupported derivative, commodity or bond exposure')
     }
     for (const field of ['marginDebit', 'marginbalance', 'borrowed', 'totalLiability']) if (row[field] != null && numeric(row[field], 'margin debt') !== 0) fail('IB ledger contains margin debt')
-    holdings.push({ symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: numeric(row.cashbalance, 'ledger cashbalance'), avgCost: 1, manualPrice: 1, externalId: `cash:${code}` })
+    // 现金余额可为负（融资负债）；marginDebit / marginbalance 等保证金字段的「必须为 0」
+    // 检查仍在上面保留，真正的保证金负债照样 fail-closed。
+    holdings.push({ symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: numeric(row.cashbalance, 'ledger cashbalance', true), avgCost: 1, manualPrice: 1, externalId: `cash:${code}` })
   }
   return holdings
 }

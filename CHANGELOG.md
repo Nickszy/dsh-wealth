@@ -5,40 +5,48 @@
 ## [Unreleased]
 
 ### Fixed
+- **负数量一律按真实值入账：负 = 空头，不按资产类别开后门**：负责人两次原话——「那就记成负的呗 是啥就是啥」
+  「负的就负的呗 你按照真实情况 存进来 股票是负的 说明是空呀」。上一版只放开了**现金**（其它类别仍拒，
+  注释写「股票空头另议」），这次把口径扩到**所有类别**：股票/基金/ETF/债券/加密/其他的负数量都是空头，
+  按真实负数入库；价格仍须非负、成交数量仍须为正。三层同步改：
+  ① `snapshot-schema.mjs` 的 `quantity()` 去掉类别参数，**一律 `signed=true`**（只要求有限数），
+  `-0 → +0` 的归一化保留，持仓行与成交行仍共用这一点；② `store.mjs` 的 `holding.upsert` 改成
+  `numeric(p.qty, 'qty', { optional: true, signed: true })`（不再需要「先 `resolveInstrument` 再判类别」，
+  回到原来的校验顺序，`resolveInstrument` 仍在写入前调用）；价格（`manualPrice`/`quotePrice`）的
+  非负要求不变；③ `summarize()` 里数量的判断只剩 `Number.isFinite(h.qty)`（`finiteNonNegative` 只用于价格）。
+  数学保持自洽：`valueBase = qty × price × rate`、`costBase = qty × avgCost × rate`、
+  `pnlBase = valueBase − costBase`——空头跌价时 `pnlBase` 为正（空头赚钱），总资产相应扣减，这是真实持仓
+  不是错误数据；负数数量**不产生** `invalid-valuation`。
+  **三处同主题的硬拒绝一并放开**（语义各不相同）：(a) `ib-flex.mjs` 的 `position()` 删掉
+  `qty < 0 → fail`，负 `position` 照常产出负数持仓行（`position=0` 仍视为已清仓跳过）；
+  (b) `schwab-client.mjs` 的 `positionRow()` 删掉 `qty < 0 → fail`，负 `longQuantity` 按负数入库
+  （成交行 `mapTransaction()` 里的 `Math.abs(qtyRaw)` **不动**——那是成交数量，方向由买卖表达）；
+  (c) `ib-client.mjs` 的 `numeric()` 加 `signed` 参数（默认仍非负），只有持仓数量与 `cashbalance`
+  两个调用点传 `signed: true`，价格/成本/乘数/conid 保持非负；账户级 `tradingType=MRGN` 与 ledger 的
+  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 非 0 仍 fail-closed；嘉信用 `shortQuantity`
+  报空头（成本口径不同）与 `MARGIN` 账户同样仍 fail-closed。
+  **明确不动**（那些是「方向」不是「数量」）：`trade.add` 的 `positive:true`、`history.mjs` 的
+  「成交数量不能为负数」、`applyTradeToHolding` 的「卖出数量超过持仓」拦截、`importer.mjs` 与
+  富途/长桥 SDK 的成交数量校验、所有价格的非负要求。用卖出成交开空头不在支持范围——空头只能靠
+  `holding.upsert` 直录或券商同步带进来。
+  文档同步改口径：DATA-MODEL.md §3（三层符号规则表改成「数量一律可负 / 价格非负」+ 各连接器空头口径小节）、
+  SYNC-DESIGN.md:46、README.md（「负数量 = 空头」小节与 IBKR 数据源说明）、HISTORY-DESIGN.md:64、CHANGELOG。
+  测试：把上一版断言「股票负数量被拒」的用例反向（schema 六种类别全部接受、store 各类型负数量入库、
+  `import.holdings` 负数量入库、IB Flex 空头行、IB Gateway 空头与负现金、嘉信负 `longQuantity`），
+  并保留**回归**断言：`trade.add` 的 `qty: -1` 仍被拒、`price: -1` 仍被拒、保证金账户/`shortQuantity`/
+  保证金负债字段仍 fail-closed。全量 `node --test` 的计数与失败集合见 PR 描述（与本次改动前逐条相同）。
 - **IBKR Flex 的负现金按真实负数入账（现金合计即净值），不再逐币种排除**：负责人定调「记成负的，是啥就是啥」。
   #26 的做法是「schema 的 `qty` 不接受负数 → 逐币种排除 + 一条 `degraded` 警告」：现金为负的币种被从账本里
   拿掉，`totalValueBase` 少算了融资负债（实测 SEK / USD 两个负币种），现金合计既不等于净值、也不再等于
-  Portal 里的期末余额——数字是「故意记错」的。现在三层同时只为 **`assetClass: 'cash'`** 的行放行负数量，
-  其余类别（股票 / 基金 / ETF / 债券 / 加密 / 其他）的负数量仍拒绝（空头与杠杆另议）：
-  ① `snapshot-schema.mjs` 新增 `quantity()`（持仓行与成交行共用），现金行允许负（只要求有限数）、
-  其余仍是 `qty must be finite and nonnegative`，并把 `-0` 归一化成 `+0`；② `store.mjs` 的 `holding.upsert`
-  改成**先 `resolveInstrument` 再校验 qty**，现金类走 `signed:true`（类别以解析出的标的为准，payload 自称
-  `assetClass: 'cash'` 骗不到已存在的股票标的；类别比较大小写不敏感，旧账本里未归一的大写 `CASH` 仍按现金），
-  负数非现金仍是 `qty 必须是有限非负数`；`summarize()` 里
-  现金行的 qty 也改成只要求有限数——`valueBase = qty × price × rate` 自然为负，`totalValueBase` /
-  `assetClasses[cash]` / `currencies[币种]` 相应下降，**总资产变少是预期效果、不是 bug**，也不产生
-  `invalid-valuation` 排除、不影响 `holdingsWithoutCost`；③ `ib-flex.mjs` 删掉 `cashRow()` 的负余额排除与
+  Portal 里的期末余额——数字是「故意记错」的。现在 `ib-flex.mjs` 删掉 `cashRow()` 的负余额排除与
   `FLEX_NEGATIVE_CASH_EXCLUDED` 整套，负余额直接产出负数现金持仓，整份快照只推**一条 `info`** 警告
   `NEGATIVE_CASH_INCLUDED`（「现金余额为负的币种已按负债计入（SEK、USD）：现金合计为净值（含融资负债），
   总资产相应下降」），`coverage.cash` 保持 `full`（负数也是真实读到的），同一币种两行现金仍是
-  `重复币种行` 整份拒绝（明细口径每币种只有一行，相加或挑一行都是猜）。**交易数量不是余额**：
-  `trade.add` / `historyEvent.add` 的 `positive:true` 与 `importer.mjs` 的文件导入都不动。
-  `ib-client.mjs`（Gateway）也不动——它的 ledger `cashbalance` 为负仍按「不得为负」拒绝，那是另一条通道
-  （只支持现金现货账户），差异写进 DATA-MODEL.md / SYNC-DESIGN.md / README.md。
-  改动仅限 `snapshot-schema.mjs` / `store.mjs` / `ib-flex.mjs` + 三份文档 + 测试（`client.js` **未改**：
-  现金行的 `qtyText` 与 `fmtMoney(市值)` 本来就不取绝对值，负数照原样显示——新增一条前端用例把这一点钉住）；
-  未动账本历史数据、调度与其它连接器。
-  新增 5 条用例（schema：现金负数通过、六种类别仍拒绝、`-0`→`+0`；store：现金负数入库、股票仍拒绝、
-  payload 类别骗不过已有标的；store：汇总按 `qty × rate` 下降且无 `invalid-valuation`；sync：端到端负现金
-  覆盖旧正余额；前端：负现金行不取绝对值），并把 2 条既有的负现金用例改写为「按负数入账」口径
-  （真实报文形状 10 条持仓全在、两条为负、恰好一条 info、`coverage.cash='full'`、无排除码）。
-  变异验证（逐个改回旧逻辑，对应用例必须失败，均为实跑结果）：schema 去掉现金放行 → 4 条失败
-  （connectors 1 + ib-flex 3）；schema 去掉 `-0` 归一化 → 1 条失败；store `holding.upsert` 去掉现金放行 →
-  3 条失败（store 2 + sync 1）；`summarize()` 恢复全类别非负 → 2 条失败（store 1 + sync 1）；
-  ib-flex 恢复「负现金排除 + degraded」→ 3 条失败（含两条验收用例）；store 改用 payload 的 `assetClass` 判类 →
-  1 条失败；store 现金判断改成大小写敏感（旧账本里的大写 `CASH` 就不算现金）→ 2 条失败；
-  前端把现金数量取绝对值 → 1 条失败。全量 `node --test`：902 条、18 条失败；失败集合与 main 基线
-  （897 条、18 条失败）逐条相同（都是既有的预览服务 / 授权路由 / 登录流程类用例，与本次改动无关）。
+  `重复币种行` 整份拒绝（明细口径每币种只有一行，相加或挑一行都是猜）。
+  （本条的放行范围当时**只到现金**；后续已扩到「所有类别的负数量 = 空头」，见 [Unreleased] 第一条。）
+  新增用例覆盖：真实报文形状 10 条持仓全在、两条为负、恰好一条 info、`coverage.cash='full'`、无排除码，
+  以及 schema / store / sync / 前端各自对负数现金的处理；变异验证逐个改回旧逻辑均有对应用例失败。
+  当时未改 `client.js`：现金行的 `qtyText` 与 `fmtMoney(市值)` 本来就不取绝对值，负数照原样显示。
 - **IBKR Flex 的几处边界：负现金文案不再自相矛盾、空串字段不再拼出无名报错、`-0` 现金归一化成 `+0`**：
   > 注：本条的 ① ② 描述的是**已经被取代**的行为——上一条 [Unreleased]「负现金按真实负数入账」删掉了
   > `FLEX_NEGATIVE_CASH_EXCLUDED` 整套（负余额不再排除，也就没有「已排除」文案可自相矛盾，负现金账户

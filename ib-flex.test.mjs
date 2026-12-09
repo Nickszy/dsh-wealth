@@ -502,7 +502,7 @@ test('cash rows come from CashReportCurrency; the BASE_SUMMARY/BaseCurrency roll
 })
 
 // 负现金（保证金账户的融资负债）按真实负数入账：现金合计就是净值（含融资负债），
-// 总资产相应下降是预期口径。只有现金行允许负数，股票空头仍在 position() 里整份失败（见 fail-closed 用例）。
+// 总资产相应下降是预期口径。数量为负对所有类别都成立（股票空头见下一条用例），不按类别开后门。
 test('negative cash (margin financing) is recorded as a real negative balance with one info warning naming the currencies', async () => {
   const f = fixture({
     statement: statementXml({
@@ -619,11 +619,10 @@ test('auth failures are phrased so isAuthFailure fires; rate limit, config, empt
   await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, network.deps), error => { assert.ok(!isAuthFailure(error.message) && !/private/.test(error.message)); return true })
 })
 
-test('snapshot fail-closed: unsupported classes, shorts, aggregated LoD, duplicates and mismatched accounts reject whole snapshots', async () => {
+test('snapshot fail-closed: unsupported classes, aggregated LoD, duplicates and mismatched accounts reject whole snapshots', async () => {
   const cases = [
     statementXml({ positions: [openPosition(111, { assetCategory: 'OPT' })] }),
     statementXml({ positions: [openPosition(111, { assetCategory: '' })] }),
-    statementXml({ positions: [openPosition(111, { position: '-5' })] }),
     statementXml({ positions: [openPosition(111, { multiplier: '100' })] }),
     statementXml({ positions: [openPosition(111).replace('markPrice="12.5"', 'markPrice=""').concat(openPosition(111))] }),
     statementXml({ cash: [cashCurrencyRow('USD', '1'), cashCurrencyRow('USD', '2')] }),
@@ -642,6 +641,29 @@ test('snapshot fail-closed: unsupported classes, shorts, aggregated LoD, duplica
   await assert.rejects(fetchIbFlexSnapshot(source, { flexToken: '' }, undefined, fixture().deps), /Flex Token/)
   await assert.rejects(fetchIbFlexSnapshot(source, { flexToken: secrets.flexToken, apiKey: 'nope' }, undefined, fixture().deps), /flexToken/)
   await assert.rejects(fetchIbFlexSnapshot({ ...source, queryId: 'abc' }, secrets, undefined, fixture().deps), /Query ID/)
+})
+
+// 数量为负 = 空头：Flex 报表里空头行就是这么给的，按真实负数入账（不再整份失败）。
+test('short positions (negative position) import as real negative quantities instead of failing the snapshot', async () => {
+  const f = fixture({ statement: statementXml({
+    positions: [
+      openPosition(111, { position: '-5' }),
+      openPosition(222, { position: -1234.56, assetCategory: 'ETF', symbol: 'ETF222' }),
+      openPosition(333, { position: '0' }), // 已清仓：不生成行
+      openPosition(444),
+    ],
+    cash: [cashCurrencyRow('USD', '-99.5')],
+  }) })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  assert.deepEqual(raw.holdings.map(h => [h.externalId, h.assetClass, h.qty]), [
+    ['IBKR:111', 'stock', -5], ['IBKR:222', 'etf', -1234.56], ['IBKR:444', 'stock', 10], ['cash:USD', 'cash', -99.5],
+  ])
+  // 空头行照样带成本与市价，符号只体现在数量上。
+  assert.equal(raw.holdings.find(h => h.externalId === 'IBKR:111').manualPrice, 12.5)
+  // 负数也是真实读到的：覆盖段保持 full，归一化后负数量原样存活。
+  assert.deepEqual(raw.coverage, { stock: 'full', fund: 'full', cash: 'full' })
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assert.deepEqual(normalized.holdings.filter(h => h.qty < 0).map(h => [h.externalId, h.qty]), [['IBKR:111', -5], ['IBKR:222', -1234.56], ['cash:USD', -99.5]])
 })
 
 test('missing price warns, imports null, and coverage stays complete; missing cost imports null', async () => {

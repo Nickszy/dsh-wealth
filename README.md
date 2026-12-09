@@ -114,18 +114,22 @@
 | **且慢（盈米）** | 官方 MCP，用户级 OAuth | 总账户与四笔钱子账户、市值、收益 |
 | **老虎证券** | 官方远程 MCP，浏览器授权 | 账户、资产、持仓、历史订单 |
 | **复星证券 / 星财富** | 官方 OpenAPI，App 扫码开通 | 交易账户、现金汇总、持仓、资金流水 |
-| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金（Flex 通道支持现金为负：融资/保证金负债按真实负数入账）；Flex 通道另可回补成交/资金历史（日终报表，单请求 ≤365 天） |
+| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金（两条通道都支持负数量：股票空头与融资/保证金负债按真实负数入账）；Flex 通道另可回补成交/资金历史（日终报表，单请求 ≤365 天） |
 | **嘉信理财** | 官方 Trader API，OAuth 2.0 浏览器授权（回调固定 `https://127.0.0.1:8432/callback`） | 交易账户、持仓、原币现金；成交与资金流水（分红/利息、ACH/EFT 出入金、费税）。**refresh token 自首次授权起 7 天硬过期、无法续期**，到期前后需重新授权 |
 | 手工 / 文件 / 高级 API·MCP | 内置 | CSV / XLSX、标准快照接口，兜底任何来源 |
 
-### Interactive Brokers：Flex 通道支持现金为负
+### 负数量 = 空头：按真实值入账
 
-IBKR 的保证金账户期末现金可以是负数（融资负债）。**IB Flex 通道按真实负数入账**——「是啥就是啥」：
-现金合计就是净值（含融资负债），总资产因此相应下降，这是预期口径，快照里只给一条 info 提示点名是哪几个币种
-（`NEGATIVE_CASH_INCLUDED`），不算降级、不把来源标成「部分成功」。
+**数量对所有资产类别都可以是负数，负 = 空头**（现金为负则是融资负债）——「是啥就是啥」，不按类别开后门：
+股票/基金/ETF/债券的空头、负现金都按真实负数写入账本，`市值 = 数量 × 价格 × 汇率` 随之是负数，
+总资产相应扣减，这是预期口径，不是数据错误。空头跌价时浮动盈亏为正（空头赚钱）。
 
-放行范围**仅限现金行**：股票 / 基金 / ETF / 债券的负数量仍是空头 / 杠杆，继续拒绝；
-其它连接器（IB Client Portal Gateway 的 `cashbalance`、嘉信等）的保证金账户仍 fail-closed。
+- **IBKR**：Flex 与 Client Portal Gateway 两条通道的 `position` 为负都按空头入库；期末现金为负按融资负债入库
+  （Flex 快照里会给一条 info 提示点名负的币种 `NEGATIVE_CASH_INCLUDED`）。Gateway 的**保证金账户**（账户级）
+  与 ledger 里的融资负债字段仍 fail-closed。
+- **嘉信**：`longQuantity` 为负按空头入库；用 `shortQuantity` 字段报的空头与 `MARGIN` 账户仍 fail-closed。
+- **价格仍须非负**；**成交数量仍须为正**（方向由 `buy`/`sell` 表达）——用卖出成交去开空头不在支持范围，
+  空头只能靠手工录入持仓或券商同步带进来。
 
 ### 嘉信理财（Charles Schwab）接入说明
 

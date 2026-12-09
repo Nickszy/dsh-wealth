@@ -160,7 +160,7 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 {
   "id": "POS_8E12F4A9",
   "accountId": "ACC_…", "instrumentId": "INS_…",
-  "qty": 100,                       // 份额/股数；仅现金行（assetClass=cash）可为负，见下
+  "qty": 100,                       // 份额/股数；可为负（负 = 空头 / 融资负债），见下
   "avgCost": 350.5,                 // 单位成本（原币）。基金=单位成本（percost），非总成本
   "currency": "HKD",                // 冗余自 instrument，账户内一致性由 store 校验
   "manualPrice": 380.2,             // 来源现价/净值；未知保持 null（按成本估值+警告）
@@ -171,27 +171,28 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 来源快照统一经过 `normalizeSnapshot`（connectors.mjs）：
 `{holdings[], complete, warnings[], queriedAt, uploadedAt?, quoteDate?, sourceTotals?}`。
 
-**`qty` 的符号规则（三层同一口径）**：持仓数量默认非负；**只有 `assetClass: 'cash'` 的行允许负数**——
-IBKR Flex 保证金账户的期末现金为负（融资负债），按真实负数入账，「是啥就是啥」。
-判定依据都是「这条持仓到底是什么类别」：快照层用行自带的 `assetClass`（`identity()` 已归一成小写枚举），
-账本层用**解析出的标的**（已存在的标的以自己的类别为准，payload 自称 `assetClass: 'cash'` 骗不过股票标的）：
+**`qty` 的符号规则（三层同一口径）**：**数量对所有资产类别都允许负数**——负 = 空头
+（股票/基金/ETF/债券/加密/其他），现金为负则是融资负债；都是合法状态，按真实值入库，
+「是啥就是啥」，不按类别开后门。三层各有一道，判断标准只有「是不是有限数」：
 
-| 层 | 位置 | 现金行 | 其它类别 |
+| 层 | 位置 | 数量 | 价格 |
 |---|---|---|---|
-| 快照 schema | `snapshot-schema.mjs` 的 `quantity()`（持仓行与成交行共用） | 允许负（只要有限数） | 拒绝（`qty must be finite and nonnegative`） |
-| 账本写入 | `store.mjs` 的 `holding.upsert`（先 `resolveInstrument` 再校验 qty，类别取解析后的标的） | 允许负 | 拒绝（`qty 必须是有限非负数`） |
-| 汇总估值 | `store.mjs` 的 `summarize()` | 只要求有限数 | 仍要求非负 |
+| 快照 schema | `snapshot-schema.mjs` 的 `quantity()`（持仓行与成交行共用） | 允许负（只要有限数） | 非负（`price must be finite and nonnegative`） |
+| 账本写入 | `store.mjs` 的 `holding.upsert`（`numeric(..., { signed: true })`） | 允许负 | 非负（`manualPrice`/`quotePrice` 不放松） |
+| 汇总估值 | `store.mjs` 的 `summarize()` | 只要求 `Number.isFinite(h.qty)` | 非负 |
 
 `-0` 在三道闸都归一化成 `+0`（`Object.is(-0, 0)` 为 false，会让按值比对的对账 / 去重别扭）。
-**交易数量不是余额**：schema 的 `trades[]` 行与持仓行走同一条类别规则（同一个 `quantity()`，不另立口径），
-但账本侧的 `trade.add` / `historyEvent.add` 仍要求**正数量**（side 已经表达了方向，负数量是双重否定），
-所以一条 `assetClass: 'cash'` 的负数量成交行会在入库时被 `qty 必须是有限正数` 拒绝；
-`importer.mjs` 的文件导入同理（负数量在导入时即拒绝）。
+**交易数量不是余额**：schema 的 `trades[]` 行与持仓行共用同一个 `quantity()`，账本侧的
+`trade.add` / `historyEvent.add` 仍要求**正数量**（side 已经表达了方向，负数量是双重否定），
+所以一条负数量成交行会在入库时被 `qty 必须是有限正数` 拒绝；`importer.mjs` 的文件导入同理。
+**开空头只能靠 `holding.upsert` 直录或券商同步带进来**——用卖出成交去开空头（`applyTradeToHolding`
+的「卖出数量超过持仓」拦截）不在支持范围，那是另一件事。
 
-对汇总的含义：现金行的 `avgCost=1`，`valueBase = qty × price × rate` 自然为负，
-`costBase = qty`、`pnlBase = 0`；因此 `totalValueBase` / `assetClasses[cash]` / `currencies[币种]`
-都会相应下降——**总资产变少是预期效果，不是数据错误**（净值 = 资产 + 负现金）。
-现金负数**不会**产生 `invalid-valuation` 排除，也不影响 `holdingsWithoutCost`。
+对汇总的含义：`valueBase = qty × price × rate`、`costBase = qty × avgCost × rate`、
+`pnlBase = valueBase − costBase` 三个符号随数量一起为负，自洽：
+空头跌价（现价 < 成本价）时 `pnlBase` 为**正**（空头赚钱），总资产相应扣减。
+负数数量**不会**产生 `invalid-valuation` 排除，也不影响 `holdingsWithoutCost`
+（只有非有限的数量/价格才排除）；`weight = valueBase / totalBase` 在 `totalBase ≤ 0` 时为 0。
 
 `warnings` 每项可以是纯字符串（v1，等价于 `severity:'degraded'`）或
 `{code, severity:'info'|'degraded', message}`；规范化后同时产出展示文本 `warnings[]`
@@ -209,15 +210,22 @@ IBKR Flex 保证金账户的期末现金为负（融资负债），按真实负�
 cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花顺 stock_position
 的可用字段；来源不含现金明细时省略该行并把快照标 `complete:false`。
 
-`qty` 为负的现金行只有两个来源口径：IB Flex 的期末现金（保证金 / 融资负债）与用户手工录入。
+`qty` 为负的现金行（融资负债）来自 IB Flex 的期末现金、IB Gateway 的 `cashbalance` 与用户手工录入。
 IB Flex 读到的负余额**逐币种按负数入库**，整份快照只推**一条** `info` 警告
 `NEGATIVE_CASH_INCLUDED`（点名哪几个币种、说明「现金合计为净值（含融资负债），总资产相应下降」）；
 数据是完整的（负数也是真实读到的），`coverage.cash` 保持 `full`，来源不会被标成「部分成功」。
 同一币种出现两行现金（例如一正一负）仍是 `重复币种行`，整份拒绝：明细口径的现金章节每币种只有一行，
 出现两行多半是报表 LoD 配错，相加或挑一行都是猜。
-**IB Client Portal Gateway 通道口径不同**：`/portfolio/{accountId}/ledger` 的 `cashbalance` 为负仍按
-fail-closed 拒绝（那条通道只支持现金现货账户）；嘉信、老虎、长桥等其它连接器的负现金同样不放行。
-股票 / 基金 / ETF / 债券的负数量在任何一层都不放行（空头与杠杆另议）。
+
+**各连接器的空头口径（数量负号）**：
+- **IB Flex**：`OpenPosition` 的 `position` 为负就是空头，按真实负数入库（不再整份失败）；`position=0` 视为已清仓。
+- **IB Client Portal Gateway**：`/portfolio/{accountId}/positions` 的 `position` 为负同样按负数入库；
+  `cashbalance` 可为负（融资负债）。账户级 `tradingType` 为保证金（`MRGN`）与 ledger 里的
+  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 非 0 仍 fail-closed（那是「杠杆账户」而不是「有持仓」）。
+- **嘉信**：`longQuantity` 为负按负数入库；但嘉信把空头放在独立的 `shortQuantity` 字段（成本口径不同），
+  本版未映射，仍 fail-closed；保证金账户（`type: MARGIN`）同样不放行。
+- **其它连接器**（富途/长桥/老虎/同花顺/复星等）的适配器层负数量拦截不在本次范围，行为不变；
+  但即使它们传了负数量，schema 与账本层现在都会接受——拦截发生在适配器自己的口径判断里。
 
 ## 4. Flow 流水（历史事实）
 

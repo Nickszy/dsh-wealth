@@ -332,14 +332,26 @@ test('a missing market price is a warning, never a fabricated zero', async () =>
   assert.ok(raw.warnings.some(w => String(w.code || w).includes('PRICE_UNAVAILABLE')))
 })
 
-test('derivative, short and margin accounts fail closed instead of returning a partial snapshot', async () => {
+test('a negative quantity is a short and imports as-is; derivatives, shortQuantity, margin and missing balances still fail closed', async () => {
   // 期权持仓
   const options = fixture({ account: defaultAccount({ positions: [{ longQuantity: 1, instrument: { assetType: 'OPTION', symbol: 'ABC 260116C00100000', instrumentId: 7 } }] }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, options.deps), /不受支持/)
   // 期货
   const futures = fixture({ account: defaultAccount({ positions: [{ longQuantity: 1, instrument: { assetType: 'FUTURE', symbol: '/ESZ6', instrumentId: 8 } }] }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, futures.deps), /不受支持/)
-  // 空头
+  // 数量为负（负 = 空头）：照常入库，不取绝对值、不整份失败。
+  const negative = fixture({ account: defaultAccount({ positions: [
+    { longQuantity: -50, averagePrice: 60, averageLongPrice: 60, marketValue: -3000, instrument: { assetType: 'EQUITY', symbol: 'SHORT', description: 'Short Co', instrumentId: 9 } },
+  ] }) })
+  const raw = await fetchSchwabSnapshot(source, secrets, undefined, negative.deps)
+  const shortRow = raw.holdings.find(h => h.symbol === 'SHORT')
+  assert.equal(shortRow.qty, -50)
+  assert.equal(shortRow.avgCost, 60)
+  // 空头市值是负数（负债），manualPrice = marketValue / qty 仍是正的价格。
+  assert.equal(shortRow.manualPrice, 60)
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assert.equal(normalized.holdings.find(h => h.symbol === 'SHORT').qty, -50)
+  // 用 shortQuantity 报空头的行仍未映射（成本口径不同），继续 fail-closed。
   const shorts = fixture({ account: defaultAccount({ positions: [{ shortQuantity: 5, longQuantity: 0, instrument: { assetType: 'EQUITY', symbol: 'SHORT', instrumentId: 9 } }] }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, shorts.deps), /空头/)
   // 保证金账户

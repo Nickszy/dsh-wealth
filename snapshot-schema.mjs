@@ -30,12 +30,12 @@ function number(value, field, signed = false) {
   if (!Number.isFinite(n) || (!signed && n < 0)) fail(`${field} must be finite and nonnegative`)
   return n
 }
-// 数量（qty）按标的类别决定符号：只有现金行的余额可以是负数——IB Flex 的保证金/融资负债
-// 按真实负数入账，现金合计即净值（含融资负债）。股票/基金/ETF/债券的负数量仍是空头/杠杆，
-// 继续拒绝。两个 qty 落点（持仓与成交行）共用这一条规则，不各自发明。
+// 数量（qty）对**所有类别**都允许负数：负 = 空头（或现金的融资负债），是合法状态，
+// 按真实值入库——「是啥就是啥」，不对某几个类别开后门。价格另算：价格仍须非负。
+// 两个 qty 落点（持仓行与成交行）共用这一条规则，不各自发明。
 // -0 归一化成 +0：数值上等于 0，但 Object.is(-0, 0) 为 false，按值比对的对账/去重会别扭。
-function quantity(value, field, assetClass) {
-  const n = number(value, field, assetClass === 'cash')
+function quantity(value, field) {
+  const n = number(value, field, true)
   return n === 0 ? 0 : n
 }
 // v1 警告是字符串；v2 允许 { code, severity?, message? }。这里同时产出展示字符串与结构化明细。
@@ -126,7 +126,7 @@ export function normalizeSnapshot(snapshot) {
     const key = JSON.stringify([out.market, out.symbol, out.currency])
     if (keys.has(key)) fail(`duplicate holding: ${out.market}/${out.symbol}/${out.currency}`)
     keys.add(key)
-    out.qty = quantity(row.qty, `${field}.qty`, out.assetClass)
+    out.qty = quantity(row.qty, `${field}.qty`)
     // 摊薄成本可为负；null 表示未知成本（v2），与真实的 0 成本区分，绝不伪造。
     out.avgCost = row.avgCost === null ? null : number(row.avgCost, `${field}.avgCost`, true)
     out.manualPrice = row.manualPrice === null ? null : number(row.manualPrice, `${field}.manualPrice`)
@@ -152,7 +152,7 @@ export function normalizeSnapshot(snapshot) {
       const field = `trades[${i}]`, row = object(raw, field), out = identity(row, field)
       out.side = text(row.side, `${field}.side`).toLowerCase()
       if (!['buy', 'sell'].includes(out.side)) fail(`${field}.side must be buy or sell`)
-      out.qty = quantity(row.qty, `${field}.qty`, out.assetClass)
+      out.qty = quantity(row.qty, `${field}.qty`)
       out.price = number(row.price, `${field}.price`)
       out.date = date(row.date, `${field}.date`)
       if (row.fee !== undefined) out.fee = number(row.fee, `${field}.fee`)

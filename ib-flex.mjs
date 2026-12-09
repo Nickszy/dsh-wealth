@@ -456,8 +456,9 @@ function position(row, account, warnings) {
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
   const lod = (given(row.levelOfDetail) ?? 'SUMMARY').toLowerCase()
   if (!POSITION_LODS.has(lod)) fail(`IB Flex Positions 章节的 Level of Detail 是 ${given(row.levelOfDetail) ?? '缺失'}（聚合口径）；只接受 SUMMARY 或 Positions 的逐合约明细，请在 Portal 调整该章节 LoD`)
+  // 数量为负就是空头：报表怎么给就怎么记，不拦、不改符号（负 = 空头，是合法状态）。
+  // 数量为 0 视为已清仓，不生成持仓行。
   const qty = numeric(row.position, '持仓数量')
-  if (qty < 0) fail('IB Flex 持仓数量为负（空头）；空头与杠杆持仓不受支持，未返回任何快照')
   if (qty === 0) return null
   const conid = numeric(row.conid, '持仓 conid')
   if (!Number.isSafeInteger(conid) || conid < 1) fail('IB Flex 持仓 conid 必须是正整数')
@@ -499,8 +500,8 @@ function isBaseSummaryRow(row) {
 }
 /** 现金汇总行 → 现金持仓行（qty 即期末余额，可为负）。
  * 保证金账户的负现金是融资负债，按真实负数入账：现金合计就是净值（含融资负债），
- * 总资产相应下降是预期口径。快照层只对 assetClass='cash' 放行负数（store.mjs
- * holding.upsert 与 snapshot-schema.mjs 同口径），股票空头另议。 */
+ * 总资产相应下降是预期口径。数量允许负号对所有类别都成立（snapshot-schema.mjs 的
+ * quantity() 与 store.mjs holding.upsert 同一口径），股票空头行同理。 */
 function cashRow(row, account) {
   if (!plain(row)) fail('IB Flex 现金汇总行格式无效')
   const code = currency(String(row.currency ?? '').trim())
