@@ -22,20 +22,52 @@ test('normalizer keeps broker transfer totals and their period while stripping u
     transferFrom: '2000-01-01', transferTo: '2026-11-08',
   })
 })
-test('normalizer rejects missing required values, shorts, duplicates and invalid metadata', () => {
+test('normalizer rejects missing required values, duplicates and invalid metadata', () => {
   for (const field of ['symbol', 'name', 'market', 'currency', 'assetClass', 'qty', 'avgCost', 'manualPrice']) {
     const raw = canonical(); delete raw.holdings[0][field]; assert.throws(() => normalizeSnapshot(raw), undefined, field)
   }
-  for (const mutate of [s => { s.complete = 'yes' }, s => { s.warnings = [1] }, s => { s.queriedAt = '2026-02-30' }, s => { s.holdings[0].qty = -1 }, s => { s.holdings.push({ ...s.holdings[0], market: 'cn', currency: 'cny' }) }]) {
+  for (const mutate of [s => { s.complete = 'yes' }, s => { s.warnings = [1] }, s => { s.queriedAt = '2026-02-30' }, s => { s.holdings[0].qty = 'abc' }, s => { s.holdings.push({ ...s.holdings[0], market: 'cn', currency: 'cny' }) }]) {
     const raw = canonical(); mutate(raw); assert.throws(() => normalizeSnapshot(raw))
   }
+})
+test('a negative quantity is accepted for every asset class: minus means short, not a rejected row', () => {
+  const rowFor = (assetClass, extra = {}) => ({
+    symbol: assetClass === 'cash' ? 'CASH:USD' : 'SHORT', name: 'fixture', market: assetClass === 'cash' ? 'CASH' : 'US',
+    assetClass, currency: 'USD', qty: -99.5, avgCost: 1, manualPrice: 1, ...extra,
+  })
+  // 所有类别一律放行：负 = 空头（现金则是融资负债），normalizeSnapshot 不翻正、不丢行。
+  for (const assetClass of ['stock', 'fund', 'etf', 'bond', 'crypto', 'other', 'cash']) {
+    const normalized = normalizeSnapshot({ ...canonical(), holdings: [rowFor(assetClass)] })
+    assert.equal(normalized.holdings[0].qty, -99.5, assetClass)
+  }
+  // 字符串写法同样接受（各适配器会用字符串传数）。
+  assert.equal(normalizeSnapshot({ ...canonical(), holdings: [rowFor('stock', { qty: '-1234.56' })] }).holdings[0].qty, -1234.56)
+  // 类别大小写不敏感：identity() 已把 assetClass 归一成小写。
+  assert.equal(normalizeSnapshot({ ...canonical(), holdings: [rowFor('cash', { assetClass: 'CASH' })] }).holdings[0].qty, -99.5)
+  // 放宽的只是符号：非有限 / 非数字的数量仍然拒绝（任何类别都一样）。
+  for (const qty of ['abc', '', ' ', Infinity, NaN, true, [], null]) {
+    assert.throws(() => normalizeSnapshot({ ...canonical(), holdings: [rowFor('stock', { qty })] }), undefined, String(qty))
+  }
+  // -0 归一化成 +0（任何类别都一样），Object.is 不再区分。
+  for (const assetClass of ['cash', 'stock']) {
+    const row = normalizeSnapshot({ ...canonical(), holdings: [rowFor(assetClass, { qty: assetClass === 'cash' ? -0 : '-0' })] }).holdings[0]
+    assert.equal(row.qty, 0, assetClass)
+    assert.ok(!Object.is(row.qty, -0), `${assetClass} qty must be +0, not -0`)
+  }
+  // 成交行与持仓行共用同一条数量规则：负数量在 schema 层放行，方向由 side 表达；
+  // 账本侧 trade.add 仍要求正数量（见 store.test.mjs 的回归用例）。
+  const trade = { symbol: 'AAPL', name: 'Apple', market: 'US', assetClass: 'stock', currency: 'USD', qty: -5, price: 1, date: '2026-11-06', side: 'sell' }
+  assert.equal(normalizeSnapshot({ ...canonical(), trades: [trade] }).trades[0].qty, -5)
+  // 价格的符号没有放宽：负价格仍然拒绝（数量与价格是两回事）。
+  assert.throws(() => normalizeSnapshot({ ...canonical(), holdings: [rowFor('stock', { manualPrice: -1 })] }), /manualPrice must be finite and nonnegative/)
+  assert.throws(() => normalizeSnapshot({ ...canonical(), trades: [{ ...trade, price: -1 }] }), /price must be finite and nonnegative/)
 })
 test('optional trades validate identity, numbers, dates and external IDs, strip unrelated fields', () => {
   const raw = canonical(); raw.trades = [{ ...raw.holdings[0], side: 'buy', price: '11', date: '2026-11-06', fee: '1', secret: 'remove' }]
   const result = normalizeSnapshot(raw)
   assert.equal(result.trades[0].price, 11); assert.equal(result.trades[0].date, '2026-11-06')
   assert.equal(result.trades[0].secret, undefined); assert.equal(result.trades[0].manualPrice, undefined)
-  for (const [field, value] of [['price', null], ['qty', -1], ['date', '2026-02-30'], ['externalId', ''], ['fee', -1], ['side', 'short']]) {
+  for (const [field, value] of [['price', null], ['qty', 'abc'], ['date', '2026-02-30'], ['externalId', ''], ['fee', -1], ['side', 'short']]) {
     const copy = structuredClone(raw); copy.trades[0][field] = value; assert.throws(() => normalizeSnapshot(copy))
   }
 })

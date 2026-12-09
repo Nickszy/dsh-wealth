@@ -74,15 +74,52 @@ for (const [label, value] of [['null', null], ['object', {}], ['error response',
   })
 }
 
-for (const [field, values] of Object.entries({ position: [null, undefined, '', -1, NaN, Infinity, true], avgCost: ['', -1, NaN, true], conid: [null, 0, -1, 1.5], currency: [null, 'BASE', ''], assetClass: [null, 'OPT', 'FUT', 'BOND', 'CFD'] })) {
+for (const [field, values] of Object.entries({ position: [null, undefined, '', 'abc', NaN, Infinity, true], avgCost: ['', -1, NaN, true], conid: [null, 0, -1, 1.5], currency: [null, 'BASE', ''], assetClass: [null, 'OPT', 'FUT', 'BOND', 'CFD'] })) {
   test(`rejects invalid or unsupported ${field} without inventing values`, async () => {
     for (const value of values) await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ pages: [[stock(1, { [field]: value })]] }).deps))
   })
 }
 
-test('rejects short, margin-enabled accounts and non-unit multiplier', async () => {
-  await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ accounts: [{ ...account, tradingType: 'PMRGN' }] }).deps), /margin/i)
+test('a negative position quantity is a short and imports as-is; margin accounts are read, unsupported exposures are not', async () => {
+  // 负数量 = 空头：Gateway 报表怎么给就怎么记，不再整份失败。
+  const f = fixture({ pages: [[stock(1, { position: -50 }), stock(2), stock(3, { position: 0 })]] })
+  const raw = await fetchIbSnapshot(source, {}, undefined, f.deps)
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.externalId, h.qty]), [['IBKR:1', -50], ['IBKR:2', 2]])
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assert.equal(normalized.holdings.find(h => h.externalId === 'IBKR:1').qty, -50, 'the short must survive normalization as a real negative')
+  // 负的现金余额（融资负债）同样按真实负数入账。
+  const withDebt = fixture({ pages: [[stock(1)]], cash: { ...ledger, USD: { ...ledger.USD, cashbalance: -42.5 } } })
+  const debt = assertSnapshotContract(await fetchIbSnapshot(source, {}, undefined, withDebt.deps), { complete: true })
+  assert.equal(debt.holdings.find(h => h.assetClass === 'cash').qty, -42.5)
+  // 价格 / 成本 / 乘数仍须非负：负号在那些字段没有意义。
+  await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ pages: [[stock(1, { mktPrice: -1 })]] }).deps))
+  await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ pages: [[stock(1, { avgCost: -1 })]] }).deps))
+  // 非 1 乘数仍然 fail-closed（杠杆合约，不是现货）。
   await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ pages: [[stock(1, { multiplier: 100 })]] }).deps), /multiplier/i)
+})
+
+// 融资（保证金）账户是正常使用场景，不再整条拒掉：负债就是现金行的负数量。
+test('a margin (MRGN) account is read instead of rejected, and its debt shows up as negative cash', async () => {
+  for (const tradingType of ['MRGN', 'PMRGN', 'margin']) {
+    const f = fixture({
+      accounts: [{ ...account, tradingType }],
+      pages: [[stock(1)]],
+      cash: { ...ledger, USD: { ...ledger.USD, cashbalance: -30000, marginDebit: 30000, marginbalance: -30000 } },
+    })
+    const raw = await fetchIbSnapshot(source, {}, undefined, f.deps)
+    const normalized = assertSnapshotContract(raw, { complete: true })
+    assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.externalId, h.qty]), [['IBKR:1', 2]], tradingType)
+    assert.equal(normalized.holdings.find(h => h.assetClass === 'cash').qty, -30000, `${tradingType}: margin debt is the negative cash balance`)
+    // 融资负债字段只是格式校验，不再是拒绝条件。
+    assert.equal(f.calls.filter(c => new URL(c.url).pathname.endsWith('/ledger')).length, 1, tradingType)
+  }
+  // 衍生品 / 商品 / 债券敞口仍 fail-closed：那是本插件没有映射的资产类别，与「有没有负债」无关。
+  for (const field of ['stockoptionmarketvalue', 'futuremarketvalue', 'corporatebondsmarketvalue']) {
+    const f = fixture({ cash: { ...ledger, USD: { ...ledger.USD, [field]: 20 } } })
+    await assert.rejects(fetchIbSnapshot(source, {}, undefined, f.deps), /derivative, commodity or bond exposure/, field)
+  }
+  // 保证金负债字段写坏（非数字）仍然报错，不静默忽略。
+  await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ cash: { ...ledger, USD: { ...ledger.USD, marginDebit: 'abc' } } }).deps), /margin debt/i)
 })
 
 test('ETF and mutual fund classes are supported; zero positions are ignored', async () => {
@@ -179,8 +216,9 @@ test('duplicate contracts, ticker collisions and wrong account data fail closed'
   await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ cash: { USD: { ...ledger.USD, acctcode: 'U999' } } }).deps), /account/i)
 })
 
-for (const cash of [null, {}, [], { BASE: ledger.BASE }, { USD: null }, { USD: { cashbalance: null } }, { USD: { cashbalance: -1 } }, { USD: { cashbalance: 1, stockoptionmarketvalue: 20 } }]) {
-  test(`invalid, missing, negative or derivative ledger rejects: ${JSON.stringify(cash)}`, async () => {
+// 注意 cashbalance 为负不在这个列表里：负现金是融资负债，按真实负数入账（单独用例覆盖）。
+for (const cash of [null, {}, [], { BASE: ledger.BASE }, { USD: null }, { USD: { cashbalance: null } }, { USD: { cashbalance: 'abc' } }, { USD: { cashbalance: 1, stockoptionmarketvalue: 20 } }]) {
+  test(`invalid, missing or derivative ledger rejects: ${JSON.stringify(cash)}`, async () => {
     await assert.rejects(fetchIbSnapshot(source, {}, undefined, fixture({ cash }).deps))
   })
 }

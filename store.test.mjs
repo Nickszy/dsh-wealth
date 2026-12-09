@@ -75,8 +75,8 @@ test('summary distributions reconcile to unrounded totals and use fractional wei
   assert.equal(summary.currencies.find((c) => c.currency === 'CNY').valueBase, 80)
 })
 
-test('holding and price validation rejects invalid, negative, blank, nonfinite and boolean inputs', () => {
-  for (const value of [-1, '', ' ', 'abc', Infinity, NaN, true, [], null]) {
+test('holding and price validation rejects invalid, blank, nonfinite and boolean inputs', () => {
+  for (const value of ['', ' ', 'abc', Infinity, NaN, true, [], null]) {
     bad(fixture(), 'holding.upsert', { accountId: 'a', symbol: 'TEST', qty: value })
   }
   for (const value of ['', ' ', 'abc', Infinity, NaN, true, []]) {
@@ -89,6 +89,74 @@ test('holding and price validation rejects invalid, negative, blank, nonfinite a
   assert.equal(summarize(db).totalValueBase, 0)
   applyOp(db, 'price.set', { holdingId: h.id, price: null })
   assert.equal(db.holdings[0].manualPrice, null)
+})
+
+// 数量对所有类别都允许负数：负 = 空头（现金则是融资负债），按真实值入库。
+// 价格仍须非负；成交数量的正负由 trade.add 自己管，与 holding.upsert 无关。
+test('holding.upsert accepts a negative quantity for every asset class, and keeps prices nonnegative', () => {
+  const db = fixture()
+  // 股票空头：负数量原样入库（不是拒绝，也不是取绝对值）。
+  const short = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'SHORT', market: 'US', assetClass: 'stock', currency: 'USD', qty: -100, avgCost: 60, manualPrice: 50 }).holding
+  assert.equal(short.qty, -100)
+  assert.equal(db.instruments.find((i) => i.id === short.instrumentId).assetClass, 'stock')
+  // 字符串写法同样入库。
+  assert.equal(applyOp(db, 'holding.upsert', { holding: { id: short.id, accountId: 'a', instrumentId: short.instrumentId, qty: '-120' } }).holding.qty, -120)
+  // 其它类别也一律接受（基金 / ETF / 债券 / 加密 / 现金）。
+  for (const [symbol, assetClass] of [['F1', 'fund'], ['E1', 'etf'], ['B1', 'bond'], ['C1', 'crypto'], ['CASH:USD', 'cash']]) {
+    const h = applyOp(db, 'holding.upsert', { accountId: 'a', symbol, market: assetClass === 'cash' ? 'CASH' : 'US', assetClass, currency: 'USD', qty: -5, avgCost: 1, manualPrice: 1 }).holding
+    assert.equal(h.qty, -5, assetClass)
+  }
+  // 现金仍是「余额」：融资负债按真实负数入账。
+  assert.equal(applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'CASH:USD', market: 'CASH', assetClass: 'cash', currency: 'USD', qty: -99.5, avgCost: 1, manualPrice: 1 }).holding.qty, -99.5)
+  // import.holdings 走同一条 holding.upsert：批量导入的负数量（空头）同样入库。
+  const imported = applyOp(db, 'import.holdings', { rows: [{ accountId: 'a', symbol: 'IMPORTED', market: 'US', qty: -7, avgCost: 2, manualPrice: 3 }] })
+  assert.equal(imported.holdings[0].qty, -7)
+  // 放宽的只是数量：负价格仍然拒绝（价格是「单价」，负号没有意义）。
+  assert.throws(() => applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'BADPRICE', market: 'US', qty: 1, manualPrice: -1 }), (e) => e.code === 'bad-request' && /manualPrice 必须是有限非负数/.test(e.message))
+  assert.throws(() => applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'BADQUOTE', market: 'US', qty: 1, quotePrice: -1 }), (e) => e.code === 'bad-request' && /quotePrice 必须是有限非负数/.test(e.message))
+  // 交易数量不是余额：trade.add 仍然要求正数量（方向由 side 表达，用成交开空头不在本次范围）。
+  const before = structuredClone(db)
+  assert.throws(() => applyOp(db, 'trade.add', { accountId: 'a', symbol: 'SHORT', market: 'US', side: 'sell', qty: -5, price: 1, date: '2026-11-06' }), (e) => e.code === 'bad-request' && /qty 必须是有限正数/.test(e.message))
+  assert.deepEqual(db, before)
+})
+
+test('summary values a short position as a real negative holding and never calls it an invalid valuation', () => {
+  const db = fixture()
+  const before = summarize(db)
+  assert.equal(before.totalValueBase, 0)
+  // 空头 100 股、现价 50、成本 60（夹具 1 USD = 8 CNY）：市值 −5000 USD = −40000 CNY、
+  // 成本 −6000 USD = −48000 CNY、盈亏 +1000 USD = +8000 CNY（空头跌价赚钱）。
+  const short = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'SHORT', market: 'US', assetClass: 'stock', currency: 'USD', qty: -100, avgCost: 60, manualPrice: 50 }).holding
+  const summary = summarize(db)
+  assert.equal(summary.totalValueBase, -40000)
+  assert.equal(summary.totalCostBase, -48000)
+  assert.equal(summary.totalPnlBase, 8000)
+  assert.equal(summary.excludedCount, 0)
+  assert.ok(!summary.warnings.some((w) => w.code === 'invalid-valuation'), JSON.stringify(summary.warnings))
+  assert.equal(summary.holdingsWithoutCost, before.holdingsWithoutCost)
+  assert.equal(summary.assetClasses.find((c) => c.assetClass === 'stock').valueBase, -40000)
+  assert.equal(summary.currencies.find((c) => c.currency === 'USD').valueBase, -40000)
+  assert.equal(summary.accounts.find((a) => a.accountId === 'a').valueBase, -40000)
+  // 现金负数同理：99.5 美元的融资负债 → −796 CNY，成本同比为负、盈亏仍为 0。
+  const cash = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'CASH:USD', market: 'CASH', assetClass: 'cash', currency: 'USD', qty: -99.5, avgCost: 1, manualPrice: 1 }).holding
+  const withCash = summarize(db)
+  assert.equal(withCash.totalValueBase, -40000 - 796)
+  assert.equal(withCash.totalPnlBase, 8000)
+  assert.equal(withCash.excludedCount, 0)
+  // 现金不能触发「按成本估算现价」提示（它有真实单价 1），也没有「成本未知」。
+  assert.ok(!withCash.warnings.some((w) => w.code === 'cost-estimate-price' && w.holdingId === cash.id))
+  // 与多头混排：空头负债冲减总资产，多头照常计。
+  applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'TEST', market: 'US', qty: 10, avgCost: 2, manualPrice: 3 })
+  assert.equal(summarize(db).totalValueBase, -40000 - 796 + 240)
+  // 旧账本里未归一的大写类别（assetClass: 'CASH'）同样按现金估值，不被当成 invalid-valuation。
+  db.instruments.push({ id: 'INS_LEGACY_CASH', symbol: 'CASH:EUR', name: 'EUR cash', market: 'CASH', assetClass: 'CASH', currency: 'EUR', createdAt: '2026-01-01T00:00:00Z' })
+  db.holdings.push({ id: 'POS_LEGACY', accountId: 'a', instrumentId: 'INS_LEGACY_CASH', qty: -2, avgCost: 1, currency: 'EUR', manualPrice: 1 })
+  assert.equal(summarize(db).totalValueBase, -40000 - 796 + 240 - 20)
+  db.holdings = db.holdings.filter((h) => h.id !== 'POS_LEGACY')
+  // 只有非有限的数量才是 invalid-valuation（负数量是合法状态，不再是错误）。
+  db.holdings.push({ id: 'POS_BAD', accountId: 'a', instrumentId: short.instrumentId, qty: Number.NaN, avgCost: 1, currency: 'USD', manualPrice: 1 })
+  const broken = summarize(db)
+  assert.deepEqual(broken.excludedHoldings.map((h) => [h.holdingId, h.reason]), [['POS_BAD', 'invalid-valuation']])
 })
 
 test('trade validates side, positive quantity, price, fee and date before recording', () => {
@@ -142,7 +210,8 @@ test('default imports apply holdings once and failed batches commit no partial s
   const before = structuredClone(db)
   bad(db, 'import.trades', { rows: [trade(db, { price: 9 }), trade(db, { side: 'sell', qty: 99 })] })
   assert.deepEqual(db, before)
-  bad(db, 'import.holdings', { rows: [{ accountId: 'a', symbol: 'NEW', qty: 1 }, { accountId: 'a', symbol: 'BAD', qty: -1 }] })
+  // 数量为负是合法的空头，不会再让整批失败；真正无效的数量（非数字）才回滚整批。
+  bad(db, 'import.holdings', { rows: [{ accountId: 'a', symbol: 'NEW', qty: 1 }, { accountId: 'a', symbol: 'BAD', qty: 'abc' }] })
   assert.deepEqual(db, before)
   bad(db, 'import.trades', { rows: [], applyHoldings: 'false' })
 })

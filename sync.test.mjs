@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createSyncService,mergeSnapshot,snapshotContentHash,sourceStore} from './sync.mjs'
 import {fetchLongbridgeSnapshot} from './brokers-sdk.mjs'
-import {applyOp} from './store.mjs'
+import {applyOp,summarize} from './store.mjs'
 const row=(symbol='00700',extra={})=>({symbol,name:'测试标的',market:'HK',assetClass:'stock',currency:'HKD',qty:100,avgCost:300,manualPrice:400,...extra})
 const snapshot=(holdings=[row()],extra={})=>({holdings,complete:true,warnings:[],queriedAt:'2026-11-07T00:00:00Z',uploadedAt:null,quoteDate:null,...extra})
 function setup(extra={}) {
@@ -289,6 +289,42 @@ test('core reconciliation warns on mismatching totals and cash, skips matching a
  r=mergeSnapshot(db,src,snapshot([row(),cash],{sourceTotals:{cash:500}}))
  assert.deepEqual(warningsOf(r),[])
 })
+// 端到端：快照里的负现金（融资负债）要穿过 normalizeSnapshot → holding.upsert → summarize
+// 三层的现金放行，账本里就是负数，且把旧的正余额就地覆盖（不是「跳过不写」）。
+test('negative cash in a snapshot is merged as a real liability, overwrites the old positive row and lowers the total',()=>{
+ const f=setup(),db=f.db(),src={id:'s',accountId:'a'}
+ const cash=q=>({symbol:'CASH:USD',name:'USD cash',market:'CASH',assetClass:'cash',currency:'USD',qty:q,avgCost:1,manualPrice:1})
+ let merged=mergeSnapshot(db,src,snapshot([row(),cash(100)])).ledger
+ assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,100)
+ const positive=summarize(merged).totalValueBase
+ merged=mergeSnapshot(merged,src,snapshot([row(),cash(-99.5)])).ledger
+ assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,-99.5,'the negative balance replaces the stale positive row')
+ assert.equal(summarize(merged).totalValueBase, positive - 199.5*7, 'total value drops by the liability (1 USD = 7 CNY in this fixture)')
+ // 再同步一次同一份负数快照：不重复建行、不报错。
+ merged=mergeSnapshot(merged,src,snapshot([row(),cash(-99.5)])).ledger
+ assert.equal(merged.holdings.filter(h=>h.currency==='USD').length,1)
+ assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,-99.5)
+})
+
+// 端到端（同一主题的另一半）：快照里的负数量是空头，要穿过 normalizeSnapshot → holding.upsert →
+// summarize 三层原样入账，且把旧的多头就地覆盖成空头（不是跳过、不是取绝对值）。
+test('a short position in a snapshot merges as a real negative quantity and lowers the total',()=>{
+ const f=setup(),db=f.db(),src={id:'s',accountId:'a'}
+ const shortRow=q=>row('SHORT',{qty:q,avgCost:60,manualPrice:80})
+ let merged=mergeSnapshot(db,src,snapshot([row(),shortRow(100)])).ledger
+ const before=summarize(merged).totalValueBase
+ assert.equal(merged.holdings.find(h=>h.qty===100).qty,100)
+ merged=mergeSnapshot(merged,src,snapshot([row(),shortRow(-100)])).ledger
+ const short=merged.holdings.find(h=>h.qty<0)
+ assert.ok(short,'the short is stored as a negative holding')
+ assert.equal(short.qty,-100,'the short replaces the stale long row')
+ // 由 +100 股变 −100 股：总值下降 200×80×0.9 = 14400（夹具 1 HKD = 0.9 CNY）。
+ assert.equal(summarize(merged).totalValueBase,before-2*100*80*0.9)
+ // 再同步一次同一份空头快照：不重复建行、不报错。
+ merged=mergeSnapshot(merged,src,snapshot([row(),shortRow(-100)])).ledger
+ assert.equal(merged.holdings.filter(h=>h.qty<0).length,1)
+})
+
 test('invalid snapshot and unmanaged conflicts leave original ledger intact',()=>{
  const src={id:'s',accountId:'a'},db=setup().db()
  applyOp(db,'holding.upsert',{...row(),accountId:'a'})
@@ -337,12 +373,23 @@ test('scheduler respects enabled, zero interval, due time and failed backoff',as
  await f.service.tick();assert.equal(calls,2)
  f.service.saveSource({...f.service.list().sources[0],enabled:false});f.advance(6*60000);await f.service.tick();assert.equal(calls,2)
 })
-test('older upstream timestamps and margin liabilities cannot overwrite stored values',async()=>{
+test('older upstream timestamps cannot overwrite stored values',async()=>{
  let uploadedAt='2026-11-06T20:00:00Z',qty=100
  const f=setup({fetchSnapshot:async()=>snapshot([row('00700',{qty})],{uploadedAt})}),src=f.add();await f.service.sync(src.id)
  const before=f.db();uploadedAt='2026-11-05T20:00:00Z';qty=1
  await assert.rejects(f.service.sync(src.id),/早于/);assert.deepEqual(f.db(),before)
- assert.throws(()=>mergeSnapshot(before,src,snapshot([row()],{sourceTotals:{totalLiability:1}})),/负债/)
+})
+// 带融资负债的保证金账户是正常场景：来源上报的 totalLiability 只留档展示，不能当拒绝条件。
+// 原来这里有一条 `totalLiability > 0 → throw` 的守卫，但 ib-flex 从不设置该字段，实际是死代码；
+// 现在删掉守卫，用这条用例钉住「不拒」。
+test('a snapshot reporting margin liabilities is merged, not rejected',()=>{
+ const db=setup().db(),src={id:'s',accountId:'a'}
+ const withLiability=snapshot([row()],{sourceTotals:{totalLiability:30000,totalAsset:70000}})
+ const merged=mergeSnapshot(db,src,withLiability).ledger
+ assert.equal(merged.holdings.length,1)
+ // 来源总额留档在账户上（只展示，不进持仓求和）。
+ assert.deepEqual(merged.accounts.find(a=>a.id==='a').sourceTotals,{totalLiability:30000,totalAsset:70000})
+ assert.equal(summarize(merged).totalValueBase,row().qty*row().manualPrice*.9,'holdings sum ignores the reported liability')
 })
 test('removing connection keeps data and detaches ownership',async()=>{
  const f=setup(),src=f.add();await f.service.sync(src.id);f.service.removeSource(src.id)

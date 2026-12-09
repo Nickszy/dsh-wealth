@@ -380,7 +380,9 @@ export function applyOp(db, op, payload = {}) {
       const p = payload.holding || payload
       if (!p.accountId) throw new OpError('bad-request', '缺少 accountId')
       if (!findAccount(db, p.accountId)) throw new OpError('not-found', '账户不存在: ' + p.accountId)
-      const qty = numeric(p.qty, 'qty', { optional: true })
+      // 数量对所有类别都允许负数：负 = 空头（现金则可能是融资负债），是合法状态，按真实值入库。
+      // 价格（manualPrice/quotePrice）仍须非负；成交数量的正负由 trade.add 自己管，与这里无关。
+      const qty = numeric(p.qty, 'qty', { optional: true, signed: true })
       // 摊薄成本可以为负（分红超过投入）；null 表示成本未知（v2），与真实的 0 成本区分。
       const avgCost = numeric(p.avgCost, 'avgCost', { optional: true, nullable: true, signed: true })
       const manualPrice = numeric(p.manualPrice, 'manualPrice', { optional: true, nullable: true })
@@ -878,14 +880,17 @@ export function summarize(db) {
     if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) {
       exclude(h, cur, 'missing-fx', '缺少有效汇率: ' + cur); continue
     }
+    const cls = ins.assetClass || 'other'
     const valueBase = h.qty * price * rate
     // 成本未知（null）时只计入市值，不进入成本与盈亏；0 是真实的零成本。
     const hasCost = h.avgCost != null
     const costBase = hasCost ? h.qty * h.avgCost * rate : null
     const pnlBase = hasCost ? valueBase - costBase : null
-    // 负平均成本是合法状态（累计分红超过投入），仅要求有限数值；数量与价格仍须非负。
+    // 负平均成本是合法状态（累计分红超过投入），仅要求有限数值；价格仍须非负。
+    // 数量对所有类别都可以为负（负 = 空头）：valueBase/costBase/pnlBase 的符号随之自洽——
+    // 空头跌价 pnlBase 为正，总资产相应扣减，这是真实持仓而不是错误数据。
     const finiteNonNegative = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0
-    if (!finiteNonNegative(h.qty) || !finiteNonNegative(price) || (hasCost && !Number.isFinite(h.avgCost)) || !Number.isFinite(valueBase) || (hasCost && (!Number.isFinite(costBase) || !Number.isFinite(totalPnl + pnlBase))) || !Number.isFinite(totalBase + valueBase) || (hasCost && !Number.isFinite(totalCost + costBase))) {
+    if (!Number.isFinite(h.qty) || !finiteNonNegative(price) || (hasCost && !Number.isFinite(h.avgCost)) || !Number.isFinite(valueBase) || (hasCost && (!Number.isFinite(costBase) || !Number.isFinite(totalPnl + pnlBase))) || !Number.isFinite(totalBase + valueBase) || (hasCost && !Number.isFinite(totalCost + costBase))) {
       exclude(h, cur, 'invalid-valuation', '持仓数值无效或超出可计算范围'); continue
     }
     if (h.manualPrice == null && h.quotePrice == null && h.sourcePrice == null && h.qty > 0) warnings.push({ code: 'cost-estimate-price', message: '未设置现价，使用平均成本估值（点「⟳ 更新行情」补现价后此提示自动消失）', holdingId: h.id, currency: cur })
@@ -897,7 +902,6 @@ export function summarize(db) {
       holdingsWithoutCost++
       warnings.push({ code: 'unknown-cost', message: '成本未知，未计入成本与盈亏', holdingId: h.id, currency: cur })
     }
-    const cls = ins.assetClass || 'other'
     if (!byClass.has(cls)) byClass.set(cls, aggregate({ assetClass: cls }))
     if (!byCurrency.has(cur)) byCurrency.set(cur, aggregate({ currency: cur }))
     // 行业 / 风格：缺失时归入「未分类」，分类数据只来自用户或来源，不猜测。

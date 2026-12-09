@@ -22,10 +22,12 @@ const plain = value => value !== null && typeof value === 'object' && !Array.isA
 class IbError extends Error {}
 const fail = message => { throw new IbError(message) }
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
-function numeric(value, field) {
+// 通用数值校验：默认仍要求非负（价格、成本、乘数、conid 等负号没有意义）。
+// 只有「数量 / 余额」类调用点显式传 signed：负数量 = 空头，负现金 = 融资负债，都是真实状态。
+function numeric(value, field, signed = false) {
   if (!(typeof value === 'number' || (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())))) fail(`IB ${field} is missing or invalid`)
   const result = Number(value)
-  if (!Number.isFinite(result) || result < 0) fail(`IB ${field} must be finite and nonnegative; short positions and margin debt are unsupported`)
+  if (!Number.isFinite(result) || (!signed && result < 0)) fail(`IB ${field} must be finite${signed ? '' : ' and nonnegative'}`)
   return result
 }
 function currency(value) {
@@ -148,7 +150,8 @@ export async function listIbAccounts(source, secrets = {}, signal, deps = {}) {
 function position(row, accountId, warnings) {
   if (!plain(row)) fail('IB positions contains an invalid row')
   if (row.acctId != null && row.acctId !== accountId) fail('IB position account does not match the selected account')
-  const qty = numeric(row.position, 'position quantity')
+  // 负数 = 空头：Gateway 报表怎么给就怎么记，不拦、不改符号（0 视为已清仓）。
+  const qty = numeric(row.position, 'position quantity', true)
   if (qty === 0) return null
   const conid = numeric(row.conid, 'position conid')
   if (!Number.isSafeInteger(conid) || conid < 1) fail('IB position conid must be a positive safe integer')
@@ -190,8 +193,16 @@ function cashFrom(response, accountId) {
     for (const field of unsupportedLedger) if (row[field] != null) {
       if (numeric(row[field], 'unsupported ledger exposure') !== 0) fail('IB ledger contains unsupported derivative, commodity or bond exposure')
     }
-    for (const field of ['marginDebit', 'marginbalance', 'borrowed', 'totalLiability']) if (row[field] != null && numeric(row[field], 'margin debt') !== 0) fail('IB ledger contains margin debt')
-    holdings.push({ symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: numeric(row.cashbalance, 'ledger cashbalance'), avgCost: 1, manualPrice: 1, externalId: `cash:${code}` })
+    // 融资负债（marginDebit / marginbalance / borrowed / totalLiability）不再拒：
+    // 保证金账户是正常场景，负债已经体现在 cashbalance 的负号里，再按这些字段拒一次就是
+    // 「支持融资账户」自相矛盾。这里只把它们读成数字做格式校验，不当拒绝条件。
+    // 符号按 signed 读：真实报文里 marginbalance 本身可以是负的（它是余额口径，不是负债的
+    // 绝对值），既然不再据此判断，符号就不该成为格式错误。
+    // 衍生品 / 商品 / 债券敞口（上面的 unsupportedLedger）仍然 fail-closed——那是本插件
+    // 压根没有映射的资产类别，与「有没有负债」是两回事。
+    for (const field of ['marginDebit', 'marginbalance', 'borrowed', 'totalLiability']) if (row[field] != null) numeric(row[field], 'margin debt', true)
+    // 现金余额可为负（融资负债），按真实负数入库。
+    holdings.push({ symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: numeric(row.cashbalance, 'ledger cashbalance', true), avgCost: 1, manualPrice: 1, externalId: `cash:${code}` })
   }
   return holdings
 }
@@ -207,7 +218,8 @@ export async function fetchIbSnapshot(source, secrets = {}, signal, deps = {}) {
     const accounts = await accountsFrom(get)
     const account = accounts.find(item => item.id === accountId)
     if (!account) fail('IB selected account was not returned by /portfolio/accounts')
-    if (/MRGN|MARGIN/i.test(account.tradingType ?? '')) fail('IB margin accounts are unsupported; select a cash account')
+    // 保证金账户（tradingType=MRGN/PMRGN）不再拒：融资负债就是现金行的负数量，
+    // 净资产由 summarize() 自然扣减。归档组成不变（仍是 stock/fund/cash 三段全量）。
     const holdings = [], warnings = [], ids = new Set(), keys = new Set()
     let finished = false
     for (let page = 0; page < settings.maxPages; page++) {

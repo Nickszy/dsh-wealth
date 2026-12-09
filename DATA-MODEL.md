@@ -144,6 +144,7 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
   整份快照只推一条 info 警告 `COST_UNAVAILABLE_SUMMARY_LOD`（持仓与市值完整，来源仍是 ok）。
   Positions 行按数值采信（包括真实的 0），空串仍是 null。要补齐成本须在 IBKR Portal 把该章节 LoD 改成 Positions。
 - 原币现金 → market `CASH`、assetClass `cash`，symbol 用 `币种.CASH`（如 `HKD.CASH`）。
+  IB Flex 的负现金（保证金 / 融资负债）同样落 `CASH:币种`，只是 `qty` 为负（见 §3 的符号规则）。
 - 身份 = `(symbol, market, 是否基金)`：同一身份全局唯一；跨市场同代码（如 000001）不合并。
 - 六位代码的股票与场外基金必须分开建档：`000001`（平安银行，CN）与 `000001`（华夏成长，FUND）
   是两只标的；旧数据里以 `market=CN` 保存的基金会在下次同步时被基金引用认领，不再新建。
@@ -159,7 +160,7 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 {
   "id": "POS_8E12F4A9",
   "accountId": "ACC_…", "instrumentId": "INS_…",
-  "qty": 100,                       // ≥0；份额/股数
+  "qty": 100,                       // 份额/股数；可为负（负 = 空头 / 融资负债），见下
   "avgCost": 350.5,                 // 单位成本（原币）。基金=单位成本（percost），非总成本
   "currency": "HKD",                // 冗余自 instrument，账户内一致性由 store 校验
   "manualPrice": 380.2,             // 来源现价/净值；未知保持 null（按成本估值+警告）
@@ -169,6 +170,29 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 
 来源快照统一经过 `normalizeSnapshot`（connectors.mjs）：
 `{holdings[], complete, warnings[], queriedAt, uploadedAt?, quoteDate?, sourceTotals?}`。
+
+**`qty` 的符号规则（三层同一口径）**：**数量对所有资产类别都允许负数**——负 = 空头
+（股票/基金/ETF/债券/加密/其他），现金为负则是融资负债；都是合法状态，按真实值入库，
+「是啥就是啥」，不按类别开后门。三层各有一道，判断标准只有「是不是有限数」：
+
+| 层 | 位置 | 数量 | 价格 |
+|---|---|---|---|
+| 快照 schema | `snapshot-schema.mjs` 的 `quantity()`（持仓行与成交行共用） | 允许负（只要有限数） | 非负（`price must be finite and nonnegative`） |
+| 账本写入 | `store.mjs` 的 `holding.upsert`（`numeric(..., { signed: true })`） | 允许负 | 非负（`manualPrice`/`quotePrice` 不放松） |
+| 汇总估值 | `store.mjs` 的 `summarize()` | 只要求 `Number.isFinite(h.qty)` | 非负 |
+
+`-0` 在三道闸都归一化成 `+0`（`Object.is(-0, 0)` 为 false，会让按值比对的对账 / 去重别扭）。
+**交易数量不是余额**：schema 的 `trades[]` 行与持仓行共用同一个 `quantity()`，账本侧的
+`trade.add` / `historyEvent.add` 仍要求**正数量**（side 已经表达了方向，负数量是双重否定），
+所以一条负数量成交行会在入库时被 `qty 必须是有限正数` 拒绝；`importer.mjs` 的文件导入同理。
+**开空头只能靠 `holding.upsert` 直录或券商同步带进来**——用卖出成交去开空头（`applyTradeToHolding`
+的「卖出数量超过持仓」拦截）不在支持范围，那是另一件事。
+
+对汇总的含义：`valueBase = qty × price × rate`、`costBase = qty × avgCost × rate`、
+`pnlBase = valueBase − costBase` 三个符号随数量一起为负，自洽：
+空头跌价（现价 < 成本价）时 `pnlBase` 为**正**（空头赚钱），总资产相应扣减。
+负数数量**不会**产生 `invalid-valuation` 排除，也不影响 `holdingsWithoutCost`
+（只有非有限的数量/价格才排除）；`weight = valueBase / totalBase` 在 `totalBase ≤ 0` 时为 0。
 
 `warnings` 每项可以是纯字符串（v1，等价于 `severity:'degraded'`）或
 `{code, severity:'info'|'degraded', message}`；规范化后同时产出展示文本 `warnings[]`
@@ -185,6 +209,30 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 现金也是持仓行（market CASH），`qty=现金金额`、`avgCost=1`；现金明细来自长桥
 cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花顺 stock_position
 的可用字段；来源不含现金明细时省略该行并把快照标 `complete:false`。
+
+`qty` 为负的现金行（融资负债）来自 IB Flex 的期末现金、IB Gateway 的 `cashbalance` 与用户手工录入。
+IB Flex 读到的负余额**逐币种按负数入库**，整份快照只推**一条** `info` 警告
+`NEGATIVE_CASH_INCLUDED`（点名哪几个币种、说明「现金合计为净值（含融资负债），总资产相应下降」）；
+数据是完整的（负数也是真实读到的），`coverage.cash` 保持 `full`，来源不会被标成「部分成功」。
+同一币种出现两行现金（例如一正一负）仍是 `重复币种行`，整份拒绝：明细口径的现金章节每币种只有一行，
+出现两行多半是报表 LoD 配错，相加或挑一行都是猜。
+
+**各连接器的空头口径（数量负号）**：
+- **IB Flex**：`OpenPosition` 的 `position` 为负就是空头，按真实负数入库（不再整份失败）；`position=0` 视为已清仓。
+  `position` 的符号是权威来源（IBKR 报的 `positionValue` / `costBasisMoney` / `fifoPnlUnrealized` 都按
+  `qty×price` 对得上），同行的 `side`（`Long`/`Short`）只做一致性校验：与数量符号矛盾时推一条 `info`
+  警告 `SIDE_SIGN_MISMATCH`，**不改符号**；`side` 缺失或空串不是异常（有些查询配置不带这个属性）。
+- **IB Client Portal Gateway**：`/portfolio/{accountId}/positions` 的 `position` 为负同样按负数入库；
+  `cashbalance` 可为负（融资负债）。**保证金账户（`tradingType` 为 `MRGN`/`PMRGN`）照常读**：融资负债就是
+  `cashbalance` 的负号，净资产由 `summarize()` 自然扣减；ledger 里的
+  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 只做数值格式校验（不参与求和，也不当拒绝条件）。
+  衍生品/商品/债券敞口（`stockoptionmarketvalue`、`futuremarketvalue` 等）仍 fail-closed——那是没有映射的
+  资产类别，与「账户有没有负债」是两回事。
+- **嘉信**：`longQuantity` 为负按负数入库；**保证金账户（`type: MARGIN`）照常读**，`currentBalances.totalCash`
+  在保证金账户下通常是含融资的净现金（可为负），负现金按真实负数入库。但嘉信把空头放在独立的
+  `shortQuantity` 字段（成本口径不同、需要 `averageShortPrice` 一类的映射），本版未映射，仍 fail-closed。
+- **其它连接器**（富途/长桥/老虎/同花顺/复星等）的适配器层负数量拦截不在本次范围，行为不变；
+  但即使它们传了负数量，schema 与账本层现在都会接受——拦截发生在适配器自己的口径判断里。
 
 ## 4. Flow 流水（历史事实）
 

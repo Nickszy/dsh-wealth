@@ -114,9 +114,25 @@
 | **且慢（盈米）** | 官方 MCP，用户级 OAuth | 总账户与四笔钱子账户、市值、收益 |
 | **老虎证券** | 官方远程 MCP，浏览器授权 | 账户、资产、持仓、历史订单 |
 | **复星证券 / 星财富** | 官方 OpenAPI，App 扫码开通 | 交易账户、现金汇总、持仓、资金流水 |
-| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金；Flex 通道另可回补成交/资金历史（日终报表，单请求 ≤365 天） |
+| **Interactive Brokers** | 本机 Client Portal Gateway；或 IBKR Flex Web Service（粘贴 Flex Token） | 账户、持仓、原币现金（两条通道都支持负数量：股票空头与融资/保证金负债按真实负数入账）；Flex 通道另可回补成交/资金历史（日终报表，单请求 ≤365 天） |
 | **嘉信理财** | 官方 Trader API，OAuth 2.0 浏览器授权（回调固定 `https://127.0.0.1:8432/callback`） | 交易账户、持仓、原币现金；成交与资金流水（分红/利息、ACH/EFT 出入金、费税）。**refresh token 自首次授权起 7 天硬过期、无法续期**，到期前后需重新授权 |
 | 手工 / 文件 / 高级 API·MCP | 内置 | CSV / XLSX、标准快照接口，兜底任何来源 |
+
+### 负数量 = 空头：按真实值入账
+
+**数量对所有资产类别都可以是负数，负 = 空头**（现金为负则是融资负债）——「是啥就是啥」，不按类别开后门：
+股票/基金/ETF/债券的空头、负现金都按真实负数写入账本，`市值 = 数量 × 价格 × 汇率` 随之是负数，
+总资产相应扣减，这是预期口径，不是数据错误。空头跌价时浮动盈亏为正（空头赚钱）。
+
+- **IBKR**：Flex 与 Client Portal Gateway 两条通道的 `position` 为负都按空头入库；期末现金为负按融资负债入库
+  （Flex 快照里会给一条 info 提示点名负的币种 `NEGATIVE_CASH_INCLUDED`）。**融资/保证金账户照常读**：
+  账户级 `tradingType` 是 `MRGN`/`PMRGN` 不再拒绝，负债就是 `cashbalance` 的负号，ledger 里的
+  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 只做数值格式校验。
+- **嘉信**：`longQuantity` 为负按空头入库；**保证金账户（`type: MARGIN`）照常读**，
+  `currentBalances.totalCash` 在保证金账户下通常是含融资的净现金（可为负），负现金按真实负数入库。
+  用 `shortQuantity` 字段报的空头仍 fail-closed（缺 `averageShortPrice` 一类的成本映射，属能力缺口而非策略）。
+- **价格仍须非负**；**成交数量仍须为正**（方向由 `buy`/`sell` 表达）——用卖出成交去开空头不在支持范围，
+  空头只能靠手工录入持仓或券商同步带进来。
 
 ### 嘉信理财（Charles Schwab）接入说明
 
@@ -128,7 +144,7 @@
    - 浏览器提示「证书不受信任」是**预期行为**（官方要求 https，回环地址是唯一例外），选择继续访问即可。
 4. **refresh token 自首次授权起 7 天硬过期，无法续期**。access token 30 分钟自动续期不受影响；满 7 天后同步会显示「嘉信授权已过期…请重新授权」，横幅上的「重新授权」会原地替换凭据——**已导入的账户与持仓原样保留，不需要重新导入**。
 
-插件只调用 `GET /accounts/accountNumbers`、`GET /accounts/{hash}`、`GET /accounts/{hash}/transactions` 三个只读接口，**不含任何下单/交易接口**。持仓与流水按账户结算币种记账（Trader API 不返回逐笔币种），多币种不跨币种加总；期权、期货、空头与保证金账户一律 fail-closed，明确报错而不是返回半截快照。
+插件只调用 `GET /accounts/accountNumbers`、`GET /accounts/{hash}`、`GET /accounts/{hash}/transactions` 三个只读接口，**不含任何下单/交易接口**。持仓与流水按账户结算币种记账（Trader API 不返回逐笔币种），多币种不跨币种加总；期权、期货与用 `shortQuantity` 报的空头一律 fail-closed，明确报错而不是返回半截快照（保证金账户可读，负债体现为负现金）。
 
 连接一次后每天 **21:00** 自动同步（时间可改，也可设为仅手动）。
 历史流水按需回补，行情数据缓存在本机，只增量更新。
