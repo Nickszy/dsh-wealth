@@ -703,7 +703,11 @@ export function createSyncService(ctx, options = {}) {
     } catch (error) {
       let message = String(error?.message || error)
       for (const value of Object.values(vault.get(authId) || {})) if (value && String(value).length > 3) message = message.split(String(value)).join('[已隐藏]')
-      try { updateAuth(authId, { lastError: message.slice(0, 500) }) } catch { /* keep the original failure */ }
+      // 只有「凭据失效」才写授权 lastError——它是全局「授权已过期」横幅的触发信号
+      // （freshness.mjs reauthReasons 的 auth-error）。网络抖动 / 限流 / 空结果写进去，
+      // 横幅就会指向「请重新授权」这条根本修不好的方向，而且一直挂着。
+      // 判定复用 auth-errors.mjs 的 isAuthFailure（与 sync 失败分支同一口径）。
+      if (isAuthFailure(message)) { try { updateAuth(authId, { lastError: message.slice(0, 500) }) } catch { /* keep the original failure */ } }
       throw error
     }
   }
@@ -1016,6 +1020,13 @@ export function createSyncService(ctx, options = {}) {
       // v2.3：仅 degraded 警告或覆盖不完整才标 partial，纯 info 警告保持 ok。
       const degraded = snapshot.warningDetails.some(d => d.severity === 'degraded')
       const updated = updateRecord(id, { lastSuccessAt:iso(),lastStatus:degraded || !snapshot.complete ? 'partial' : 'ok',lastError:null,warnings:snapshot.warnings,warningDetails:snapshot.warningDetails,coverage:snapshot.coverage ?? null,uploadedAt:snapshot.uploadedAt,quoteDate:snapshot.quoteDate,uploadedAtWatermark:latestDate(uploadWatermark,snapshot.uploadedAt),quoteDateWatermark:latestDate(quoteWatermark,snapshot.quoteDate),queriedAt:snapshot.queriedAt,imported,complete:snapshot.complete,snapshotHash:contentHash,needsReauth:false,failCount:0 })
+      // 本次同步成功即证明这条授权的凭据当下可用：一并清掉授权记录上的 lastError，
+      // 与来源落库紧挨着、中间没有 await。否则一次偶发失败（网络抖动 / 限流）写下的
+      // 授权 lastError 会一直留着，reauthReasons 据此把「授权已过期」横幅永久钉在界面上，
+      // 而来源侧其实早就同步成功了。
+      // 只在确实挂着 lastError 时才写：没有可清的东西就不必落盘，也不会把读时合成的
+      // legacy 授权物化成真实记录（那会改变移除来源时的清理口径）。
+      if (current.authId) { try { if (authById(current.authId)?.lastError) updateAuth(current.authId, { lastError: null }) } catch { /* 清理失败不影响同步成功 */ } }
       // 深扫过的账户随同步增量收尾新转账；失败或未开通游标都不影响本次持仓结果。
       let transferScan = null
       try { transferScan = await syncThsTransfers(current, abort.signal) } catch (error) { transferScan = { error: String(error?.message || error).slice(0, 200) } }

@@ -154,6 +154,81 @@ test('6c: a fresh login that lacks the bound sub-account fails loudly and does n
   assert.equal(f.vault.get('AUTH_X').mcpToken, 'stale', '报错时不写入未经核验的新凭据')
 })
 
+// ---- 授权 lastError 的写入与清理口径 ----
+// 它同时是全局「授权已过期」横幅的触发信号（reauthReasons → auth-error），所以
+// 「只有认证类失败才写」「成功同步就清」两条都必须成立，否则一次网络抖动就能把横幅永久钉住。
+
+// 干净的授权 + 绑定来源：没有 lastError、没有 needsReauth。
+function cleanAuth() {
+  return {
+    id: 'AUTH_X', connector: 'futu', transport: 'mcp', label: '富途 · 主账户', config: {},
+    accounts: [{ id: 'A1', name: '富途证券 · 主账户' }], authorizedAt: '2026-11-01T00:00:00Z', lastError: null,
+  }
+}
+function cleanSource() {
+  return {
+    id: 'SRC_1', name: '主账户', connector: 'futu', transport: 'mcp', authId: 'AUTH_X',
+    brokerAccountId: 'A1', accountId: 'ACC1', schedule: { kind: 'daily', time: '21:00' }, enabled: true,
+    lastSuccessAt: '2026-12-06T00:00:00Z',
+  }
+}
+
+test('非认证类读取失败不写授权 lastError，因此不会拉起「授权已过期」横幅', async () => {
+  for (const message of ['IB Flex 请求失败；请检查到官方 Flex 服务的网络访问', 'fetch failed', 'MCP 返回 HTTP 429']) {
+    const f = fixture({ authorizations: [cleanAuth()], sources: [cleanSource()], listAccounts: async () => { throw new Error(message) } })
+    f.vault.set('AUTH_X', 'futu', { mcpToken: 'secret-token-value' })
+    // 报错原文照样抛给调用方：当次操作界面看得到原因，只是不进授权记录。
+    const error = await f.service.listAuthAccounts('AUTH_X').then(() => null, (e) => e)
+    assert.equal(error?.message, message, '读取失败的原文仍抛给调用方：' + message)
+    assert.equal(f.authorizations()[0].lastError, null, '非认证失败不写授权 lastError：' + message)
+    const auth = f.service.list().authorizations[0]
+    assert.equal(auth.requiresReauth, false, '非认证失败不触发重新授权横幅：' + message)
+    assert.deepEqual(auth.reauthReasons, [], '没有任何 reauth 理由：' + message)
+  }
+})
+
+test('认证类读取失败写授权 lastError，并让该授权进入 requiresReauth', async () => {
+  for (const message of ['MCP 返回 HTTP 401', 'MCP 认证失败：凭据无效或已过期', '富途 MCP 授权已失效，请重新授权']) {
+    const f = fixture({ authorizations: [cleanAuth()], sources: [cleanSource()], listAccounts: async () => { throw new Error(message) } })
+    f.vault.set('AUTH_X', 'futu', { mcpToken: 'secret-token-value' })
+    await assert.rejects(f.service.listAuthAccounts('AUTH_X'))
+    assert.equal(f.authorizations()[0].lastError, message, '认证失败写进授权 lastError：' + message)
+    const auth = f.service.list().authorizations[0]
+    assert.equal(auth.requiresReauth, true, '认证失败触发重新授权横幅：' + message)
+    assert.ok(auth.reauthReasons.includes('auth-error'), '理由为 auth-error：' + message)
+  }
+})
+
+test('同步的认证类失败仍然标记来源 needsReauth（停止自动轮询）', async () => {
+  const f = fixture({
+    authorizations: [cleanAuth()], sources: [cleanSource()],
+    snapshot: async () => { throw new Error('富途 MCP 授权已失效或未授权，请重新进行浏览器授权') },
+  })
+  f.vault.set('AUTH_X', 'futu', { mcpToken: 'secret-token-value' })
+  await assert.rejects(f.service.sync('SRC_1'))
+  const listed = f.service.list()
+  assert.equal(listed.sources[0].needsReauth, true, '来源打上 needsReauth')
+  assert.equal(listed.sources[0].lastStatus, 'error')
+  assert.equal(listed.authorizations[0].requiresReauth, true, '授权也随来源一起进入需重新授权')
+})
+
+test('失败后再成功同步：授权 lastError 被清空、requiresReauth 回到 false', async () => {
+  // 前置：授权上挂着一次失败留下的 lastError（横幅正在显示），来源也标着 needsReauth。
+  const { auth, source } = seededExpired()
+  const f = fixture({ authorizations: [auth], sources: [source] })
+  f.vault.set('AUTH_X', 'futu', { mcpToken: 'secret-token-value' })
+  assert.equal(f.service.list().authorizations[0].requiresReauth, true, '前置：横幅在')
+
+  const synced = await f.service.sync('SRC_1')
+  assert.equal(synced.source.lastStatus, 'ok')
+  assert.equal(synced.source.lastError, null)
+  assert.equal(f.authorizations()[0].lastError, null, '成功同步清掉授权 lastError')
+  const listed = f.service.list().authorizations[0]
+  assert.equal(listed.requiresReauth, false, '横幅随之消失')
+  assert.deepEqual(listed.reauthReasons, [], '不再有任何 reauth 理由')
+  assert.equal(f.sources()[0].needsReauth, false, '来源同步成功后 needsReauth 归位')
+})
+
 // ---- 6d：前端横幅由可测字段驱动（组件存在 / 文案 / 回调） ----
 
 function scan(src, i, onCode) {
@@ -249,6 +324,22 @@ test('6d: the banner is driven by requiresReauth fields, lists every expired bro
 
   // 无过期授权时横幅不渲染。
   assert.equal(ReauthBanner({ t, items: [], onReauth: () => {} }), null, '无过期时不显示横幅')
+})
+
+test('停放时长文案：0 天说「今天起暂停自动同步」，null 说「已暂停自动同步」，N 天照旧', () => {
+  const { ReauthBanner } = loadBannerComponents()
+  const t = { red: '#c00', card: '#fff', sub: '#888', border: '#ddd' }
+  const lineOf = (days) => {
+    const tree = ReauthBanner({ t, items: [{ authId: 'AUTH_X', connector: 'futu', connectorName: '富途', days }], onReauth: () => {} })
+    return textOf(tree)
+  }
+  // 0 天不再输出「数据已停放 0 天」这种自相矛盾的写法。
+  assert.ok(lineOf(0).includes('富途 授权已过期，今天起暂停自动同步，请重新授权'), '0 天文案，实际：' + lineOf(0))
+  assert.doesNotMatch(lineOf(0), /停放 0 天/, '不出现「停放 0 天」')
+  // 天数未知（来源从未成功同步过）时仍是「已暂停自动同步」，不编造天数。
+  assert.ok(lineOf(null).includes('富途 授权已过期，已暂停自动同步，请重新授权'), 'null 文案，实际：' + lineOf(null))
+  // 其余天数保持原样。
+  assert.ok(lineOf(3).includes('富途 授权已过期，数据已停放 3 天，请重新授权'), 'N 天文案，实际：' + lineOf(3))
 })
 
 // ---- 事项：认证失败就在「上次同步失败」行里给「重新授权」，不必回头找顶部横幅 ----

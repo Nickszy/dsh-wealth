@@ -1641,7 +1641,8 @@ window.__ModuleLoader__.load({
     // → 同 id、保留 accounts 与已导入来源绑定，成功后 clearReauthForAuth 自动恢复同步；不改账本、无需重导。
     function ReauthBanner({ t, items = [], onReauth, compact = false }) {
       if (!items.length) return null
-      const daysText = (n) => (n == null ? '已暂停自动同步' : '数据已停放 ' + n + ' 天')
+      // 停放时长文案：0 天说「今天起暂停自动同步」——「数据已停放 0 天」读起来像是自相矛盾。
+      const daysText = (n) => (n == null ? '已暂停自动同步' : n === 0 ? '今天起暂停自动同步' : '数据已停放 ' + n + ' 天')
       return h('div', { role: 'alert', 'aria-label': '授权过期提醒', style: { border: '1px solid ' + t.red + '55', background: t.red + '14', borderRadius: 16, padding: compact ? '10px 14px' : '14px 16px', marginBottom: 16, display: 'grid', gap: 10 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, color: t.red, fontWeight: 750, fontSize: 13.5 } },
           h('span', { style: { width: 22, height: 22, borderRadius: 8, background: t.red + '22', display: 'grid', placeItems: 'center', flex: 'none', fontSize: 13 } }, '!'),
