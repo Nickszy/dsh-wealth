@@ -5,6 +5,27 @@
 ## [Unreleased]
 
 ### Fixed
+- **仪表盘环形图：净值与负债分开显示（旧实现把负债过滤掉，高估总资产）**：旧代码
+  `.filter(a => a.value > 0)` 之后拿过滤后的合计当中心那个大数字，负债分类在环图与图例里直接消失。
+  融资账户「多头 100,000 + 现金 −30,000」时中心写的是 **100,000**，真实净值 **70,000**——高估了全部负债额。
+  现在：① 环图中心 = `summary.totalValueBase`（真实净值，含正负全部持仓），有负债时标注写「净值」、
+  净值为负时数字转红；② 环图分段仍只画正数（`conic-gradient` 只能画 `[0%,100%]` 的正区间），
+  **分段的分母是正数分段之和**，所以环图永远是一整圈——两个数字来源不同是有意的，代码里留了注释说明，
+  别把其中一个改成另一个；③ 图例把负数分类也列出来（红点 + 「负债」徽标 + 负金额、百分比位显示「—」）；
+  ④ 图例下方加一行对账：`资产 100,000 · 负债 -30,000 = 净值 70,000`，让环图与中心能对上账。
+  全正场景与旧行为一致（中心仍是正数合计、标注仍写「总资产」、无「负债」字样）；全负场景不再显示
+  「导入持仓后显示分布」，改为显示净值 + 负债；`totalValueBase` 为 0 时不除零、不出 `NaN%`。
+- **融资/保证金账户放开（负责人：「就是融资账户」）**：口径是「负债就是负现金，净资产自然扣减」，所以
+  三道**政策型**守卫删掉，只留**能力型**的 fail-closed。① `sync.mjs` 的 `mergeSnapshot` 里
+  `sourceTotals.totalLiability > 0 → 整份拒绝` 是死代码（IB Flex 从不设该字段，只有 THS 适配器设），
+  删掉；`sourceTotals` 照旧只留档展示、不参与求和。② `ib-client.mjs` 删掉账户级 `tradingType=MRGN/PMRGN`
+  拒绝，并把 ledger 里 `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 的「必须为 0」降级成
+  **只做数值格式校验**（`signed` 读，因为 `marginbalance` 本身是余额口径、真实报文可为负）；
+  衍生品/商品/债券敞口 `unsupportedLedger` 仍 fail-closed（那是没有映射的资产类别）。
+  ③ `schwab-client.mjs` 删掉 `securitiesAccount.type !== 'CASH'` 拒绝；`totalCash`（保证金账户下通常是
+  含融资的净现金）为负时按真实负数入库。**嘉信 `shortQuantity` 仍 fail-closed**——那是能力缺口不是策略：
+  嘉信把空头放在独立字段，需要 `averageShortPrice` 一类的成本映射，本版没有。④ 同花顺适配器里同主题的
+  两处拦截（`ths-client.mjs`，不在本次改动范围）仍是已知遗留，未动。
 - **负数量一律按真实值入账：负 = 空头，不按资产类别开后门**：负责人两次原话——「那就记成负的呗 是啥就是啥」
   「负的就负的呗 你按照真实情况 存进来 股票是负的 说明是空呀」。上一版只放开了**现金**（其它类别仍拒，
   注释写「股票空头另议」），这次把口径扩到**所有类别**：股票/基金/ETF/债券/加密/其他的负数量都是空头，
@@ -22,9 +43,11 @@
   (b) `schwab-client.mjs` 的 `positionRow()` 删掉 `qty < 0 → fail`，负 `longQuantity` 按负数入库
   （成交行 `mapTransaction()` 里的 `Math.abs(qtyRaw)` **不动**——那是成交数量，方向由买卖表达）；
   (c) `ib-client.mjs` 的 `numeric()` 加 `signed` 参数（默认仍非负），只有持仓数量与 `cashbalance`
-  两个调用点传 `signed: true`，价格/成本/乘数/conid 保持非负；账户级 `tradingType=MRGN` 与 ledger 的
-  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 非 0 仍 fail-closed；嘉信用 `shortQuantity`
-  报空头（成本口径不同）与 `MARGIN` 账户同样仍 fail-closed。
+  两个调用点传 `signed: true`，价格/成本/乘数/conid 保持非负。
+  > 注：本条当时写的「账户级 `tradingType=MRGN` 与 ledger 的 `marginDebit`/`marginbalance`/`borrowed`/
+  > `totalLiability` 非 0 仍 fail-closed、嘉信 `MARGIN` 账户同样仍 fail-closed」**已被取代**——上一条
+  > [Unreleased]「融资/保证金账户放开」把这三道政策型守卫删掉了。嘉信 `shortQuantity` 仍 fail-closed
+  > （能力缺口，未变）。
   **明确不动**（那些是「方向」不是「数量」）：`trade.add` 的 `positive:true`、`history.mjs` 的
   「成交数量不能为负数」、`applyTradeToHolding` 的「卖出数量超过持仓」拦截、`importer.mjs` 与
   富途/长桥 SDK 的成交数量校验、所有价格的非负要求。用卖出成交开空头不在支持范围——空头只能靠
@@ -33,8 +56,9 @@
   SYNC-DESIGN.md:46、README.md（「负数量 = 空头」小节与 IBKR 数据源说明）、HISTORY-DESIGN.md:64、CHANGELOG。
   测试：把上一版断言「股票负数量被拒」的用例反向（schema 六种类别全部接受、store 各类型负数量入库、
   `import.holdings` 负数量入库、IB Flex 空头行、IB Gateway 空头与负现金、嘉信负 `longQuantity`），
-  并保留**回归**断言：`trade.add` 的 `qty: -1` 仍被拒、`price: -1` 仍被拒、保证金账户/`shortQuantity`/
-  保证金负债字段仍 fail-closed。全量 `node --test` 的计数与失败集合见 PR 描述（与本次改动前逐条相同）。
+  并保留**回归**断言：`trade.add` 的 `qty: -1` 仍被拒、`price: -1` 仍被拒、`shortQuantity` 仍 fail-closed
+  （保证金账户与保证金负债字段的断言已由上一条 [Unreleased] 反向，改为「照常读」）。全量 `node --test`
+  的计数与失败集合见 PR 描述。
 - **IBKR Flex 的负现金按真实负数入账（现金合计即净值），不再逐币种排除**：负责人定调「记成负的，是啥就是啥」。
   #26 的做法是「schema 的 `qty` 不接受负数 → 逐币种排除 + 一条 `degraded` 警告」：现金为负的币种被从账本里
   拿掉，`totalValueBase` 少算了融资负债（实测 SEK / USD 两个负币种），现金合计既不等于净值、也不再等于

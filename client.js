@@ -3444,19 +3444,28 @@ window.__ModuleLoader__.load({
       const s = state.summary, cur = s.baseCurrency
       const [group, setGroup] = React.useState('accounts')
       const history = (s.history || []).filter(x => x.baseCurrency === cur && Number.isFinite(x.totalValueBase))
-      const rows = (group === 'accounts'
+      // 分布条目分成两拨：正数 = 资产分段（画进环图），负数 = 负债（融资负债的负现金 / 空头）。
+      // 环图用 conic-gradient，只能画 [0%,100%] 的正区间，负数画不出来——所以：
+      //   · 环图分段的分母 = 正数分段之和（这样环图永远是一整圈）；
+      //   · 中心那个大数字与下面的对账行 = summary.totalValueBase（真实净值，已含正负全部持仓）。
+      // 两个数字来源不同是有意的：净值要含负债，环图只能画资产。别把其中任何一个改成另一个。
+      const all = (group === 'accounts'
         ? (s.accounts || []).map(a => ({ label: state.ledger.accounts.find(x => x.id === a.accountId)?.name || a.accountId, value: a.valueBase }))
         : (s[group] || []).map(a => ({ label: group === 'currencies' ? a.currency : assetLabel(a.assetClass), value: a.valueBase })))
-        .filter(a => a.value > 0)
-        .sort((a, b) => b.value - a.value)
-      const total = rows.reduce((sum, a) => sum + a.value, 0)
+        .filter(a => Number.isFinite(a.value) && a.value !== 0)
+      const rows = all.filter(a => a.value > 0).sort((a, b) => b.value - a.value)
+      const debts = all.filter(a => a.value < 0).sort((a, b) => a.value - b.value)
+      const positiveTotal = rows.reduce((sum, a) => sum + a.value, 0)
+      const debtTotal = debts.reduce((sum, a) => sum + a.value, 0)
+      // 真实净值优先取 summary（持仓合计），拿不到才退回「正数 + 负债」的等价算法。
+      const netWorth = Number.isFinite(s.totalValueBase) ? s.totalValueBase : positiveTotal + debtTotal
       const colors = t.cat || [t.accent, t.terra, t.green]
       let offset = 0
-      const segments = rows.map((a, i) => {
+      const segments = positiveTotal > 0 ? rows.map((a, i) => {
         const from = offset
-        offset += a.value / total * 100
+        offset += a.value / positiveTotal * 100
         return colors[i % colors.length] + ' ' + from.toFixed(2) + '% ' + offset.toFixed(2) + '%'
-      })
+      }) : []
       const vals = history.map(x => x.totalValueBase)
       const lo = Math.min(...vals)
       const hi = Math.max(...vals)
@@ -3511,30 +3520,42 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontSize: 13 } }, history.length ? '第一份快照，已经就位' : '你的资产故事，从这里开始'),
           h('small', { style: { fontSize: 11 } }, '至少两个日期的快照后显示趋势'))
 
-      const legend = rows.length
-        ? h('div', { style: { flex: 1, minWidth: 150 } }, rows.slice(0, 6).map((a, i) => h('div', {
-          key: i, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderTop: i ? '1px solid ' + t.border : 'none' },
-        },
-          h('span', { style: { width: 8, height: 8, borderRadius: 999, background: colors[i % colors.length], flex: 'none' } }),
-          h('span', { style: { flex: 1, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, a.label),
-          h('span', { style: { fontSize: 11.5, fontWeight: 700, fontVariantNumeric: 'tabular-nums' } }, (a.value / total * 100).toFixed(1) + '%'),
-          h('span', { style: { fontSize: 11, color: t.sub, fontVariantNumeric: 'tabular-nums', minWidth: 58, textAlign: 'right' } }, fmtMoney(a.value)))))
+      const legendRow = (a, i, negative) => h('div', {
+        key: (negative ? 'd' : 'a') + i, style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderTop: i ? '1px solid ' + t.border : 'none' },
+      },
+        h('span', { style: { width: 8, height: 8, borderRadius: 999, background: negative ? t.red : colors[i % colors.length], flex: 'none' } }),
+        h('span', { style: { flex: 1, fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' } }, a.label,
+          negative ? h('small', { style: { display: 'inline-block', color: t.red, border: '1px solid ' + t.red, borderRadius: 999, padding: '0 6px', fontSize: 10, marginLeft: 6, lineHeight: '15px' } }, '负债') : null),
+        h('span', { style: { fontSize: 11.5, fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: negative ? t.red : undefined } },
+          negative ? '—' : (positiveTotal > 0 ? (a.value / positiveTotal * 100).toFixed(1) + '%' : '—')),
+        h('span', { style: { fontSize: 11, color: negative ? t.red : t.sub, fontVariantNumeric: 'tabular-nums', minWidth: 58, textAlign: 'right' } }, fmtMoney(a.value)))
+      const legend = rows.length || debts.length
+        ? h('div', null,
+          rows.slice(0, 6).map((a, i) => legendRow(a, i, false)),
+          debts.slice(0, 6).map((a, i) => legendRow(a, i + rows.slice(0, 6).length, true)))
         : h('div', { className: 'wealth-empty', style: { minHeight: 110 } }, '导入持仓后显示分布')
+      // 对账行：正数分段合计 + 负债 = 净值。让人一眼能把环图（只画资产）和中心的净值对上账。
+      // 只在真有负债时才出现——全资产账户里中心本来就等于分段合计，多这一行纯属噪声，观感不该变。
+      const reconciliation = debts.length
+        ? h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8, lineHeight: 1.7, fontVariantNumeric: 'tabular-nums' } },
+          '资产 ' + fmtMoney(positiveTotal, cur) + ' · 负债 ' + fmtMoney(debtTotal, cur) + ' = 净值 ' + fmtMoney(netWorth, cur))
+        : null
 
       const donut = rows.length
         ? h('div', {
-          role: 'img', 'aria-label': '资产占比环形图',
+          role: 'img', 'aria-label': debts.length ? '资产占比环形图（仅资产分段，负债见图例）' : '资产占比环形图',
           style: { width: 132, height: 132, borderRadius: '50%', background: 'conic-gradient(' + segments.join(',') + ')', display: 'grid', placeItems: 'center', flexShrink: 0 },
         },
           h('div', { style: { width: 96, height: 96, borderRadius: '50%', background: t.card, display: 'grid', placeContent: 'center', textAlign: 'center' } },
-            h('strong', { style: { fontSize: 17, fontWeight: 780, fontVariantNumeric: 'tabular-nums' } }, fmtCompact(total)),
-            h('span', { style: { fontSize: 10, color: t.sub, marginTop: 1 } }, '总资产')))
+            h('strong', { style: { fontSize: 17, fontWeight: 780, fontVariantNumeric: 'tabular-nums', color: netWorth < 0 ? t.red : undefined } }, fmtCompact(netWorth)),
+            // 有负债时中心是净值（已扣负债）；全为资产时与旧行为一致，仍写「总资产」。
+            h('span', { style: { fontSize: 10, color: t.sub, marginTop: 1 } }, debts.length ? '净值' : '总资产')))
         : null
 
       const configHeader = h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 } },
         h('div', { style: { flex: 1 } },
           h('div', { style: { fontSize: 15, fontWeight: 750 } }, '资产配置'),
-          h('div', { style: { fontSize: 11.5, color: t.sub, marginTop: 2 } }, rows.length + ' 项 · ' + cur)),
+          h('div', { style: { fontSize: 11.5, color: t.sub, marginTop: 2 } }, (rows.length + debts.length) + ' 项 · ' + cur)),
         h('select', {
           'aria-label': '分布维度', value: group, onChange: e => setGroup(e.target.value),
           style: { ...T.input(t), width: 104, minHeight: 32, padding: '5px 9px', fontSize: 12 },
@@ -3547,8 +3568,8 @@ window.__ModuleLoader__.load({
           h('div', { style: { fontSize: 10.5, color: t.sub, marginTop: 8 } }, '曲线包含出入金、交易与汇率影响，不代表投资收益率。')),
         h('section', { style: card, 'aria-label': '资产配置' },
           configHeader,
-          rows.length
-            ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' } }, donut, legend)
+          rows.length || debts.length
+            ? h('div', { style: { display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' } }, donut, h('div', { style: { flex: 1, minWidth: 150 } }, legend, reconciliation))
             : legend))
     }
 

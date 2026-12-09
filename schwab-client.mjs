@@ -481,7 +481,8 @@ function cashBalanceOf(balances) {
   return { qty: picked, includesMoneyMarket: total !== null }
 }
 
-/** 只读快照：positions + balances → holdings。保证金/空头/衍生品一律 fail-closed。 */
+/** 只读快照：positions + balances → holdings。保证金账户照常读（负债=负现金）；
+ * 用 shortQuantity 报的空头与衍生品仍 fail-closed（缺少对应的字段映射）。 */
 export async function fetchSchwabSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async ({ get, settings, now }) => {
     if (!settings.account) fail('嘉信 brokerAccountId 必须明确选择一个账户')
@@ -491,10 +492,10 @@ export async function fetchSchwabSnapshot(source, secrets = {}, signal, deps = {
     const payload = await get(`/accounts/${encodeURIComponent(hash)}?fields=positions`)
     const account = plain(payload?.securitiesAccount) ? payload.securitiesAccount : null
     if (!account) fail('嘉信账户响应缺少 securitiesAccount')
-    const type = String(account.type ?? '').trim().toUpperCase()
-    if (type && type !== 'CASH') {
-      fail('嘉信保证金账户（MARGIN）不受支持：请改用现金账户，或单独建立一个现金账户来源')
-    }
+    // 保证金账户（type=MARGIN）不再拒：嘉信用 `currentBalances` 报负债，`totalCash` /
+    // `cashBalance` / `cashAvailableForTrading` 三者按 totalCash 优先取值（见 cashBalanceOf），
+    // 保证金账户下 totalCash 通常是「含融资的净现金」，可能为负——负现金按真实负数入库，
+    // `summarize()` 自然扣减净资产。空头仍由 positionRow() 的 shortQuantity 检查挡着（见下）。
     const holdings = [], warnings = [], ids = new Set(), keys = new Set()
     const cashRows = []
     const currency = settings.currency

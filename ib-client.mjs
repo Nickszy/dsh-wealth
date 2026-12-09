@@ -193,9 +193,15 @@ function cashFrom(response, accountId) {
     for (const field of unsupportedLedger) if (row[field] != null) {
       if (numeric(row[field], 'unsupported ledger exposure') !== 0) fail('IB ledger contains unsupported derivative, commodity or bond exposure')
     }
-    for (const field of ['marginDebit', 'marginbalance', 'borrowed', 'totalLiability']) if (row[field] != null && numeric(row[field], 'margin debt') !== 0) fail('IB ledger contains margin debt')
-    // 现金余额可为负（融资负债）；marginDebit / marginbalance 等保证金字段的「必须为 0」
-    // 检查仍在上面保留，真正的保证金负债照样 fail-closed。
+    // 融资负债（marginDebit / marginbalance / borrowed / totalLiability）不再拒：
+    // 保证金账户是正常场景，负债已经体现在 cashbalance 的负号里，再按这些字段拒一次就是
+    // 「支持融资账户」自相矛盾。这里只把它们读成数字做格式校验，不当拒绝条件。
+    // 符号按 signed 读：真实报文里 marginbalance 本身可以是负的（它是余额口径，不是负债的
+    // 绝对值），既然不再据此判断，符号就不该成为格式错误。
+    // 衍生品 / 商品 / 债券敞口（上面的 unsupportedLedger）仍然 fail-closed——那是本插件
+    // 压根没有映射的资产类别，与「有没有负债」是两回事。
+    for (const field of ['marginDebit', 'marginbalance', 'borrowed', 'totalLiability']) if (row[field] != null) numeric(row[field], 'margin debt', true)
+    // 现金余额可为负（融资负债），按真实负数入库。
     holdings.push({ symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: numeric(row.cashbalance, 'ledger cashbalance', true), avgCost: 1, manualPrice: 1, externalId: `cash:${code}` })
   }
   return holdings
@@ -212,7 +218,8 @@ export async function fetchIbSnapshot(source, secrets = {}, signal, deps = {}) {
     const accounts = await accountsFrom(get)
     const account = accounts.find(item => item.id === accountId)
     if (!account) fail('IB selected account was not returned by /portfolio/accounts')
-    if (/MRGN|MARGIN/i.test(account.tradingType ?? '')) fail('IB margin accounts are unsupported; select a cash account')
+    // 保证金账户（tradingType=MRGN/PMRGN）不再拒：融资负债就是现金行的负数量，
+    // 净资产由 summarize() 自然扣减。归档组成不变（仍是 stock/fund/cash 三段全量）。
     const holdings = [], warnings = [], ids = new Set(), keys = new Set()
     let finished = false
     for (let page = 0; page < settings.maxPages; page++) {

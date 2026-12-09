@@ -224,8 +224,10 @@ function reconcileTotals(snapshot) {
 
 /** Apply authoritative positions only to positions owned by this connection. */
 export function mergeSnapshot(db, source, input) {
+  // 带融资负债的保证金账户是正常场景，不再拒绝：负债体现在现金行的负数量上（券商给的
+  // cashbalance / endingCash 为负），`summarize()` 用它自然扣减净资产。来源自己上报的
+  // `sourceTotals.totalLiability` 只留档展示，不参与持仓求和，也不当作拒绝条件。
   const snapshot = normalizeSnapshot(input)
-  if ((snapshot.sourceTotals?.totalLiability || 0) > 0) throw bad('目前自动同步仅支持无融资负债的现货账户')
   const staged = structuredClone(db)
   const account = staged.accounts.find(a=>a.id === source.accountId)
   if (!account) throw bad('绑定账户已删除，请重新选择账户')

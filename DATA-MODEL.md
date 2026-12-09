@@ -220,10 +220,14 @@ IB Flex 读到的负余额**逐币种按负数入库**，整份快照只推**一
 **各连接器的空头口径（数量负号）**：
 - **IB Flex**：`OpenPosition` 的 `position` 为负就是空头，按真实负数入库（不再整份失败）；`position=0` 视为已清仓。
 - **IB Client Portal Gateway**：`/portfolio/{accountId}/positions` 的 `position` 为负同样按负数入库；
-  `cashbalance` 可为负（融资负债）。账户级 `tradingType` 为保证金（`MRGN`）与 ledger 里的
-  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 非 0 仍 fail-closed（那是「杠杆账户」而不是「有持仓」）。
-- **嘉信**：`longQuantity` 为负按负数入库；但嘉信把空头放在独立的 `shortQuantity` 字段（成本口径不同），
-  本版未映射，仍 fail-closed；保证金账户（`type: MARGIN`）同样不放行。
+  `cashbalance` 可为负（融资负债）。**保证金账户（`tradingType` 为 `MRGN`/`PMRGN`）照常读**：融资负债就是
+  `cashbalance` 的负号，净资产由 `summarize()` 自然扣减；ledger 里的
+  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 只做数值格式校验（不参与求和，也不当拒绝条件）。
+  衍生品/商品/债券敞口（`stockoptionmarketvalue`、`futuremarketvalue` 等）仍 fail-closed——那是没有映射的
+  资产类别，与「账户有没有负债」是两回事。
+- **嘉信**：`longQuantity` 为负按负数入库；**保证金账户（`type: MARGIN`）照常读**，`currentBalances.totalCash`
+  在保证金账户下通常是含融资的净现金（可为负），负现金按真实负数入库。但嘉信把空头放在独立的
+  `shortQuantity` 字段（成本口径不同、需要 `averageShortPrice` 一类的映射），本版未映射，仍 fail-closed。
 - **其它连接器**（富途/长桥/老虎/同花顺/复星等）的适配器层负数量拦截不在本次范围，行为不变；
   但即使它们传了负数量，schema 与账本层现在都会接受——拦截发生在适配器自己的口径判断里。
 

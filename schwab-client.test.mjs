@@ -332,7 +332,7 @@ test('a missing market price is a warning, never a fabricated zero', async () =>
   assert.ok(raw.warnings.some(w => String(w.code || w).includes('PRICE_UNAVAILABLE')))
 })
 
-test('a negative quantity is a short and imports as-is; derivatives, shortQuantity, margin and missing balances still fail closed', async () => {
+test('a negative quantity is a short and imports as-is; derivatives, shortQuantity and missing balances still fail closed', async () => {
   // 期权持仓
   const options = fixture({ account: defaultAccount({ positions: [{ longQuantity: 1, instrument: { assetType: 'OPTION', symbol: 'ABC 260116C00100000', instrumentId: 7 } }] }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, options.deps), /不受支持/)
@@ -354,9 +354,6 @@ test('a negative quantity is a short and imports as-is; derivatives, shortQuanti
   // 用 shortQuantity 报空头的行仍未映射（成本口径不同），继续 fail-closed。
   const shorts = fixture({ account: defaultAccount({ positions: [{ shortQuantity: 5, longQuantity: 0, instrument: { assetType: 'EQUITY', symbol: 'SHORT', instrumentId: 9 } }] }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, shorts.deps), /空头/)
-  // 保证金账户
-  const margin = fixture({ account: defaultAccount({ type: 'MARGIN' }) })
-  await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, margin.deps), /保证金账户/)
   // 缺余额
   const noBalances = fixture({ account: defaultAccount({ currentBalances: undefined }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, noBalances.deps), /余额/)
@@ -366,6 +363,24 @@ test('a negative quantity is a short and imports as-is; derivatives, shortQuanti
     { longQuantity: 2, marketValue: 20, instrument: { assetType: 'EQUITY', symbol: 'DUP', instrumentId: 2 } },
   ] }) })
   await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, duplicate.deps), /重复标的/)
+})
+
+// 保证金账户是正常使用场景，不再整条拒掉：嘉信把它报在 currentBalances 里，
+// totalCash 可能是「含融资的净现金」并因此为负——负现金按真实负数入库。
+test('a MARGIN account is read instead of rejected, and negative totalCash is kept as a real liability', async () => {
+  const f = fixture({ account: defaultAccount({
+    type: 'MARGIN',
+    currentBalances: { totalCash: -30000, cashBalance: -30000, cashAvailableForTrading: 0 },
+    positions: [{ longQuantity: 10, averagePrice: 10000, averageLongPrice: 10000, marketValue: 100000, instrument: { assetType: 'EQUITY', symbol: 'BIG', description: 'Big Co', instrumentId: 333 } }],
+  }) })
+  const raw = await fetchSchwabSnapshot(source, secrets, undefined, f.deps)
+  const snapshot = assertSnapshotContract(raw, { complete: true })
+  assert.equal(snapshot.holdings.find(h => h.symbol === 'BIG').qty, 10)
+  assert.equal(snapshot.holdings.find(h => h.assetClass === 'cash').qty, -30000, '融资负债就是负现金')
+  assert.deepEqual(raw.coverage, { stock: 'full', fund: 'full', cash: 'full' })
+  // 空头（shortQuantity）仍是能力缺口而不是策略：保留 fail-closed。
+  const shorts = fixture({ account: defaultAccount({ type: 'MARGIN', positions: [{ shortQuantity: 5, longQuantity: 0, instrument: { assetType: 'EQUITY', symbol: 'SHORT', instrumentId: 9 } }] }) })
+  await assert.rejects(fetchSchwabSnapshot(source, secrets, undefined, shorts.deps), /空头/)
 })
 
 test('money market positions are not double counted against totalCash', async () => {

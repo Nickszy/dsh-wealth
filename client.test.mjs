@@ -260,6 +260,113 @@ test('negative quantities render as real negative rows: cash debt and a stock sh
   assert.ok(textOf(tree).includes('-796'), 'the cash group subtotal keeps the negative sign')
 })
 
+// ---------- 仪表盘环形图：净值与负债分开显示 ----------
+// 负责人的场景：IBKR 融资账户，多头 100,000 + 现金 −30,000。
+// 旧实现 `.filter(a => a.value > 0)` 之后再用过滤后的合计当「总资产」，中心数字显示 100,000（高估 30,000），
+// 而且负债那一分类在环图与图例里完全消失。现在：中心 = summary.totalValueBase（真实净值），
+// 环图分段的分母 = 正数分段之和（conic-gradient 只能画正区间，这样才是一整圈），负债单列在图例里。
+function renderCharts(summary, group = 'assetClasses') {
+  const src = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const h = (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) })
+  // 组件的唯一 useState 就是「按账户 / 按类别 / 按币种」，这里直接把初始值定住。
+  const React = { useState(init) { return [group ?? (typeof init === 'function' ? init() : init), () => {}] } }
+  const T = { btn: () => ({}), input: () => ({}) }
+  const axisMarks = (len) => (len > 0 ? [0, Math.floor((len - 1) / 2), len - 1] : [])
+  const DashboardCharts = new Function('React', 'h', 'T', 'assetLabel', 'fmtMoney', 'fmtCompact', 'axisMarks',
+    `${extractFunction(src, 'assetLabel')}\n${extractFunction(src, 'fmtMoney')}\n${extractFunction(src, 'fmtCompact')}\n${extractFunction(src, 'DashboardCharts')}\nreturn DashboardCharts`)(
+    React, h, T, (cls) => ({ stock: '股票', fund: '基金', etf: 'ETF', cash: '现金', bond: '债券', crypto: '加密资产', other: '其他' })[cls] || cls || '其他',
+    new Function(`${extractFunction(src, 'fmtMoney')}\nreturn fmtMoney`)(),
+    new Function(`${extractFunction(src, 'fmtCompact')}\nreturn fmtCompact`)(),
+    axisMarks,
+  )
+  const state = { summary: { baseCurrency: 'CNY', history: [], accounts: [], assetClasses: [], currencies: [], ...summary }, ledger: { accounts: [{ id: 'a1', name: 'IBKR 融资账户' }] } }
+  return DashboardCharts({ t: theme, state, call: async () => ({ ok: true }), busy: false })
+}
+
+// 「多头 100,000 + 现金 −30,000」：按类别分布。
+const leveragedSummary = (over = {}) => ({
+  baseCurrency: 'CNY',
+  totalValueBase: 70000,
+  assetClasses: [
+    { assetClass: 'stock', valueBase: 100000 },
+    { assetClass: 'cash', valueBase: -30000 },
+  ],
+  accounts: [],
+  currencies: [],
+  history: [],
+  ...over,
+})
+const chartsNodes = (tree, pred) => { const hits = []; walk(tree, (n) => { if (pred(n)) hits.push(n) }); return hits }
+const donutOf = (tree) => chartsNodes(tree, (n) => n.props.role === 'img' && String(n.props['aria-label'] || '').includes('环形图'))[0]
+const donutCenter = (tree) => {
+  const donut = donutOf(tree)
+  return donut ? textOf(donut) : ''
+}
+
+test('donut centre shows the real net worth (assets minus debt), not the filtered positive sum', () => {
+  const tree = renderCharts(leveragedSummary())
+  // 净值 70,000 → fmtCompact 是「7万」；旧实现会把正数分类合计 100,000 写成「10万」。
+  assert.ok(donutCenter(tree).includes('7万'), donutCenter(tree))
+  assert.ok(!donutCenter(tree).includes('10万'), '必须不是过滤后的正数合计')
+  assert.ok(donutCenter(tree).includes('净值'), '有负债时中心标注为净值而不是总资产')
+})
+
+test('legend lists the negative class with its negative amount and a 负债 tag', () => {
+  const tree = renderCharts(leveragedSummary())
+  const text = textOf(tree)
+  assert.ok(text.includes('现金'), '负的现金分类要出现在图例里')
+  assert.ok(text.includes('-30,000'), '金额显示为负数：' + text)
+  assert.ok(text.includes('负债'), '负数分类带「负债」标签')
+  // 对账行：资产 100,000 · 负债 -30,000 = 净值 70,000
+  assert.ok(text.includes('资产 100,000'), text)
+  assert.ok(text.includes('净值 70,000'), text)
+})
+
+test('segment percentages use the positive sum as denominator, so debt never pushes them past 100%', () => {
+  const tree = renderCharts(leveragedSummary())
+  const background = String(donutOf(tree).props.style.background)
+  // 唯一分段：0% → 100%（若误用净值 70,000 当分母会变成 142.86%）。
+  assert.ok(background.includes('0.00% 100.00%'), background)
+  const percents = [...background.matchAll(/([\d.]+)%/g)].map((m) => Number(m[1]))
+  assert.ok(percents.length && percents.every((p) => p <= 100), '每个分段百分比都必须 ≤ 100%：' + background)
+  // 多段 + 大额负债同样不越界。
+  const heavy = renderCharts(leveragedSummary({
+    totalValueBase: 1000,
+    assetClasses: [{ assetClass: 'stock', valueBase: 90000 }, { assetClass: 'bond', valueBase: 11000 }, { assetClass: 'cash', valueBase: -100000 }],
+  }))
+  const bg = String(donutOf(heavy).props.style.background)
+  for (const m of bg.matchAll(/([\d.]+)%/g)) assert.ok(Number(m[1]) <= 100, bg)
+})
+
+test('regression: with only positive classes the centre still equals the segment total and reads 总资产', () => {
+  const tree = renderCharts(leveragedSummary({
+    totalValueBase: 130000,
+    assetClasses: [{ assetClass: 'stock', valueBase: 100000 }, { assetClass: 'cash', valueBase: 30000 }],
+  }))
+  assert.ok(donutCenter(tree).includes('13万'), donutCenter(tree))
+  assert.ok(donutCenter(tree).includes('总资产'), '没有负债时沿用原来的标注')
+  const background = String(donutOf(tree).props.style.background)
+  assert.ok(background.includes('0.00% 76.92%'), background)
+  assert.ok(background.includes('76.92% 100.00%'), background)
+  // 全正场景不加对账行（中心本来就等于分段合计），也不出现任何「负债」字样——观感与旧版一致。
+  assert.ok(!textOf(tree).includes('负债'), '全正场景不引入新文案')
+  assert.ok(!textOf(tree).includes('资产 130,000'), '全正场景不加对账行')
+})
+
+test('all-negative and zero net worth edge cases never print 导入持仓后显示分布 / NaN%', () => {
+  // 极端：只剩融资负债，没有任何正数分段。
+  const onlyDebt = renderCharts({ totalValueBase: -30000, assetClasses: [{ assetClass: 'cash', valueBase: -30000 }] })
+  const debtText = textOf(onlyDebt)
+  assert.ok(debtText.includes('-30,000'), debtText)
+  assert.ok(debtText.includes('负债'), debtText)
+  assert.ok(!debtText.includes('导入持仓后显示分布'), '有负债就不能说没有数据')
+  assert.ok(!debtText.includes('NaN'), debtText)
+  // 净值为 0：不除零、不出 NaN%。
+  const zero = renderCharts({ totalValueBase: 0, assetClasses: [{ assetClass: 'stock', valueBase: 1000 }, { assetClass: 'cash', valueBase: -1000 }] })
+  assert.ok(!textOf(zero).includes('NaN'), textOf(zero))
+  assert.ok(!String(donutOf(zero)?.props?.style?.background || '').includes('NaN'), String(donutOf(zero)?.props?.style?.background))
+})
+
 // 入库核验：待确认标的有独立面板，且绝不与已确认的同代码标的合并成一行。
 const pendingFixture = () => ({
   ledger: {

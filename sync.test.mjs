@@ -373,12 +373,23 @@ test('scheduler respects enabled, zero interval, due time and failed backoff',as
  await f.service.tick();assert.equal(calls,2)
  f.service.saveSource({...f.service.list().sources[0],enabled:false});f.advance(6*60000);await f.service.tick();assert.equal(calls,2)
 })
-test('older upstream timestamps and margin liabilities cannot overwrite stored values',async()=>{
+test('older upstream timestamps cannot overwrite stored values',async()=>{
  let uploadedAt='2026-11-06T20:00:00Z',qty=100
  const f=setup({fetchSnapshot:async()=>snapshot([row('00700',{qty})],{uploadedAt})}),src=f.add();await f.service.sync(src.id)
  const before=f.db();uploadedAt='2026-11-05T20:00:00Z';qty=1
  await assert.rejects(f.service.sync(src.id),/早于/);assert.deepEqual(f.db(),before)
- assert.throws(()=>mergeSnapshot(before,src,snapshot([row()],{sourceTotals:{totalLiability:1}})),/负债/)
+})
+// 带融资负债的保证金账户是正常场景：来源上报的 totalLiability 只留档展示，不能当拒绝条件。
+// 原来这里有一条 `totalLiability > 0 → throw` 的守卫，但 ib-flex 从不设置该字段，实际是死代码；
+// 现在删掉守卫，用这条用例钉住「不拒」。
+test('a snapshot reporting margin liabilities is merged, not rejected',()=>{
+ const db=setup().db(),src={id:'s',accountId:'a'}
+ const withLiability=snapshot([row()],{sourceTotals:{totalLiability:30000,totalAsset:70000}})
+ const merged=mergeSnapshot(db,src,withLiability).ledger
+ assert.equal(merged.holdings.length,1)
+ // 来源总额留档在账户上（只展示，不进持仓求和）。
+ assert.deepEqual(merged.accounts.find(a=>a.id==='a').sourceTotals,{totalLiability:30000,totalAsset:70000})
+ assert.equal(summarize(merged).totalValueBase,row().qty*row().manualPrice*.9,'holdings sum ignores the reported liability')
 })
 test('removing connection keeps data and detaches ownership',async()=>{
  const f=setup(),src=f.add();await f.service.sync(src.id);f.service.removeSource(src.id)

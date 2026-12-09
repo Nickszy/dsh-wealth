@@ -125,9 +125,12 @@
 总资产相应扣减，这是预期口径，不是数据错误。空头跌价时浮动盈亏为正（空头赚钱）。
 
 - **IBKR**：Flex 与 Client Portal Gateway 两条通道的 `position` 为负都按空头入库；期末现金为负按融资负债入库
-  （Flex 快照里会给一条 info 提示点名负的币种 `NEGATIVE_CASH_INCLUDED`）。Gateway 的**保证金账户**（账户级）
-  与 ledger 里的融资负债字段仍 fail-closed。
-- **嘉信**：`longQuantity` 为负按空头入库；用 `shortQuantity` 字段报的空头与 `MARGIN` 账户仍 fail-closed。
+  （Flex 快照里会给一条 info 提示点名负的币种 `NEGATIVE_CASH_INCLUDED`）。**融资/保证金账户照常读**：
+  账户级 `tradingType` 是 `MRGN`/`PMRGN` 不再拒绝，负债就是 `cashbalance` 的负号，ledger 里的
+  `marginDebit`/`marginbalance`/`borrowed`/`totalLiability` 只做数值格式校验。
+- **嘉信**：`longQuantity` 为负按空头入库；**保证金账户（`type: MARGIN`）照常读**，
+  `currentBalances.totalCash` 在保证金账户下通常是含融资的净现金（可为负），负现金按真实负数入库。
+  用 `shortQuantity` 字段报的空头仍 fail-closed（缺 `averageShortPrice` 一类的成本映射，属能力缺口而非策略）。
 - **价格仍须非负**；**成交数量仍须为正**（方向由 `buy`/`sell` 表达）——用卖出成交去开空头不在支持范围，
   空头只能靠手工录入持仓或券商同步带进来。
 
@@ -141,7 +144,7 @@
    - 浏览器提示「证书不受信任」是**预期行为**（官方要求 https，回环地址是唯一例外），选择继续访问即可。
 4. **refresh token 自首次授权起 7 天硬过期，无法续期**。access token 30 分钟自动续期不受影响；满 7 天后同步会显示「嘉信授权已过期…请重新授权」，横幅上的「重新授权」会原地替换凭据——**已导入的账户与持仓原样保留，不需要重新导入**。
 
-插件只调用 `GET /accounts/accountNumbers`、`GET /accounts/{hash}`、`GET /accounts/{hash}/transactions` 三个只读接口，**不含任何下单/交易接口**。持仓与流水按账户结算币种记账（Trader API 不返回逐笔币种），多币种不跨币种加总；期权、期货、空头与保证金账户一律 fail-closed，明确报错而不是返回半截快照。
+插件只调用 `GET /accounts/accountNumbers`、`GET /accounts/{hash}`、`GET /accounts/{hash}/transactions` 三个只读接口，**不含任何下单/交易接口**。持仓与流水按账户结算币种记账（Trader API 不返回逐笔币种），多币种不跨币种加总；期权、期货与用 `shortQuantity` 报的空头一律 fail-closed，明确报错而不是返回半截快照（保证金账户可读，负债体现为负现金）。
 
 连接一次后每天 **21:00** 自动同步（时间可改，也可设为仅手动）。
 历史流水按需回补，行情数据缓存在本机，只增量更新。
