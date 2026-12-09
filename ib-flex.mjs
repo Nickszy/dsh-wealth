@@ -47,6 +47,10 @@ class IbFlexError extends Error {}
 const fail = message => { throw new IbFlexError(message) }
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
+// 真实报文里未填的字段是被省略（缺失）或写成 attr=""，两种都按「没给」处理：
+// `??` 只兜缺失不兜空串，会让 assetCategory="" 挡住兼容别名 assetClass，
+// 拼出「资产类别 不受支持」这种没有名字的报错。
+const given = value => (typeof value === 'string' && value.trim() ? value.trim() : null)
 function numeric(value, field) {
   if (!(typeof value === 'number' || (typeof value === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(value).trim())))) fail(`IB Flex ${field} 缺失或无效`)
   const result = Number(value)
@@ -450,8 +454,8 @@ const COST_UNAVAILABLE_SUMMARY_LOD = 'COST_UNAVAILABLE_SUMMARY_LOD'
 function position(row, account, warnings) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
-  const lod = String(row.levelOfDetail ?? 'SUMMARY').trim().toLowerCase()
-  if (!POSITION_LODS.has(lod)) fail(`IB Flex Positions 章节的 Level of Detail 是 ${row.levelOfDetail}（聚合口径）；只接受 SUMMARY 或 Positions 的逐合约明细，请在 Portal 调整该章节 LoD`)
+  const lod = (given(row.levelOfDetail) ?? 'SUMMARY').toLowerCase()
+  if (!POSITION_LODS.has(lod)) fail(`IB Flex Positions 章节的 Level of Detail 是 ${given(row.levelOfDetail) ?? '缺失'}（聚合口径）；只接受 SUMMARY 或 Positions 的逐合约明细，请在 Portal 调整该章节 LoD`)
   const qty = numeric(row.position, '持仓数量')
   if (qty < 0) fail('IB Flex 持仓数量为负（空头）；空头与杠杆持仓不受支持，未返回任何快照')
   if (qty === 0) return null
@@ -459,7 +463,7 @@ function position(row, account, warnings) {
   if (!Number.isSafeInteger(conid) || conid < 1) fail('IB Flex 持仓 conid 必须是正整数')
   const classes = { STK: 'stock', ETF: 'etf', FUND: 'fund' }
   // 真实字段是 assetCategory（STK/ETF/FUND）；assetClass 是早期夹具写法的兼容别名。
-  const category = row.assetCategory ?? row.assetClass
+  const category = given(row.assetCategory) ?? given(row.assetClass)
   if (!Object.hasOwn(classes, category)) fail(`IB Flex 持仓资产类别 ${category ?? '缺失'} 不受支持；只支持现金账户的股票、ETF 与基金，未返回任何快照`)
   if (row.multiplier != null && numeric(row.multiplier, '持仓 multiplier') !== 1) fail('IB Flex 持仓 multiplier 不为 1，不受支持')
   const symbol = nonempty(row.symbol) ? row.symbol.trim() : `CONID-${conid}`
@@ -503,7 +507,10 @@ function cashRow(row, account) {
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 现金汇总行账户与所选账户不一致')
   const ending = numeric(row.endingCash, '期末现金 endingCash')
   if (ending < 0) return { negative: code }
-  return { holding: { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: ending, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` } }
+  // ending 可能是 -0：`-0 < 0` 为 false，会漏过上面那条排除判断并以 qty=-0 入库。
+  // 数值上等于 0，但 Object.is(-0, 0) 为 false，会让按值比对的对账逻辑别扭——归一化成 +0。
+  const balance = ending === 0 ? 0 : ending
+  return { holding: { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` } }
 }
 export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async (run, settings) => {
@@ -536,21 +543,31 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 现金存在重复币种行；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
     }
-    if (!holdings.length) fail('IB Flex 报表没有返回任何持仓或现金；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产')
-    // 负现金是保证金/融资负债，本次不记成负债：逐币种排除并明确点名，
+    // 同一币种既有正行又有负行时，正行已经入库，再说「该币种已排除」就是假话：
+    // 只报真正被排除掉的币种（有正行就没被排除）。
+    const keptCurrencies = new Set(holdings.filter(h => h.assetClass === 'cash').map(h => h.currency))
+    const excluded = [...new Set(negativeCash)].filter(code => !keptCurrencies.has(code)).sort()
+    // 负现金是保证金/融资负债，本次不记成负债：逐币种排除并明确点名。
     // 文案不要命中 isAuthFailure 的认证措辞（不写凭据/授权类字眼）。
-    if (negativeCash.length) {
-      const codes = [...new Set(negativeCash)].sort()
+    // 这条警告必须排在「空结果」判断之前：整个账户只有一笔负现金时，真实原因是
+    // 这笔钱按约定被排除，而不是 Query ID 配错——不能让空结果文案把方向带偏。
+    if (excluded.length) {
       warnings.push({
         code: 'FLEX_NEGATIVE_CASH_EXCLUDED',
         severity: 'degraded',
-        message: `现金余额为负的币种已排除（${codes.join('、')}）：保证金/融资负债未计入，现金总额不含这些币种`,
+        message: `现金余额为负的币种已排除（${excluded.join('、')}）：保证金/融资负债未计入，现金总额不含这些币种`,
       })
     }
+    if (!holdings.length) fail(`IB Flex 报表没有返回任何持仓或现金${excluded.length ? `（负现金 ${excluded.join('、')} 已按约定排除）` : ''}；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产`)
     // Flex 是日终数据：quoteDate 用报告期末日，并用 info 级警告明示非实时。
     warnings.push({ code: 'FLEX_EOD_DATA', severity: 'info', message: `Flex 报表为日终数据（截至 ${toDate}），非实时` })
     return {
       holdings,
+      // 现金段仍标 full：被排除的币种是「报表明确说是负的」，不是「读不到」。
+      // sync.mjs 的 prunable() 只在 full 段删除已消失持仓，所以上次同步的正余额会被删掉——这正是想要的：
+      // 该币种现在是负数，留着旧的正余额是把一个已知错误的正数继续写在账本里（实测误差 599.5，
+      // 删除后误差 99.5），与 SYNC-DESIGN「不填零」同一取向：宁可不记，也不记错。
+      // （brokers-sdk 在读不到现金时标 partial 不删旧行，那是「未知」，与「已知为负」不同。）
       coverage: { stock: 'full', fund: 'full', cash: 'full' },
       warnings,
       queriedAt: new Date(deps.now?.() ?? Date.now()).toISOString(),
