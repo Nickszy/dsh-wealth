@@ -12,6 +12,8 @@
 import http from 'node:http'
 import https from 'node:https'
 import { infoWarning } from './snapshot-schema.mjs'
+// 市场判定（listingExchange → 标准市场，币种兜底）与 Flex 通道共用同一张映射表。
+import { resolveIbMarket } from './ib-flex.mjs'
 
 const DEFAULT_TIMEOUT = 30000
 const MAX_PAGES = 100
@@ -154,15 +156,23 @@ function position(row, accountId, warnings) {
   if (!Object.hasOwn(classes, row.assetClass)) fail('IB position assetClass is unsupported; only long cash stocks, ETFs and funds are supported')
   if (row.multiplier != null && numeric(row.multiplier, 'position multiplier') !== 1) fail('IB position multiplier is unsupported')
   const symbol = nonempty(row.ticker) ? row.ticker.trim() : `CONID-${conid}`
+  const ccy = currency(row.currency)
+  // Market comes from listingExchange, a documented field of the positions response
+  // ("Returns the primary or listing exchange the contract is hosted on"), through the
+  // same exchange table the Flex adapter uses. The documented sample omits it, so a missing
+  // or unrecognised value falls back to the currency with an info warning; unknown on both
+  // counts fails closed instead of writing an OTHER identity. No per-conid contract lookup
+  // (/iserver/contract/{conid}/info would be one extra request per position).
+  const market = resolveIbMarket({ listingExchange: row.listingExchange, currency: ccy, symbol })
+  if (!market) fail(`IB position ${symbol} market is unknown or unsupported (listingExchange=${nonempty(row.listingExchange) ? row.listingExchange.trim() : 'missing'}, currency=${ccy})`)
+  if (market.warning) warnings.push(market.warning)
   // v2.1: IB normally supplies avgCost; when it is absent the row still imports with null cost.
   const avgCost = row.avgCost == null ? null : numeric(row.avgCost, 'position average cost')
   const manualPrice = row.mktPrice == null ? null : numeric(row.mktPrice, 'position market price')
   if (manualPrice === null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE: IBKR:${conid}; current market price is unavailable`))
   return {
     symbol, name: [row.name, row.contractDesc, symbol].find(nonempty).trim(),
-    // Currency is not geography. Preserve broker identity until a verified
-    // exchange mapping is available, rather than guessing a domestic market.
-    market: 'IBKR', assetClass: classes[row.assetClass], currency: currency(row.currency),
+    market: market.market, assetClass: classes[row.assetClass], currency: ccy,
     qty, avgCost, manualPrice, externalId: `IBKR:${conid}`,
   }
 }

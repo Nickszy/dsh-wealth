@@ -397,6 +397,43 @@ export async function listIbFlexAccounts(source, secrets = {}, signal, deps = {}
   })
 }
 
+// ---- market ----
+// 市场判定：把券商自己的交易所枚举映射成标准市场，与富途 FT_MARKETS、长桥 {1:'US',2:'HK',…}
+// 同一做法。依据是报表行自带的 listingExchange（真实 Flex 报文：SEHK / NASDAQ / NYSE）；
+// 不拿 isin 国别猜（港股常见 KY/CN 前缀），也不再写死 market='IBKR'——它会被 canonicalMarket
+// 归一成 OTHER，港股代码不补五位、公开目录按 OTHER 查不到，持仓整批落「待确认」。
+const LISTING_EXCHANGE_MARKETS = new Map([
+  ['SEHK', 'HK'],
+  ['NYSE', 'US'], ['NASDAQ', 'US'], ['ARCA', 'US'], ['AMEX', 'US'], ['BATS', 'US'], ['IEX', 'US'], ['OTC', 'US'], ['PINK', 'US'],
+  ['SGX', 'SG'],
+  // 沪股通 / 深股通（北向的 A 股，币种 CNH）在 IB 的交易所枚举是 SEHKNTL / SEHKSZSE。
+  ['SSE', 'CN'], ['SZSE', 'CN'], ['SEHKNTL', 'CN'], ['SEHKSZSE', 'CN'],
+])
+const CURRENCY_MARKETS = new Map([['HKD', 'HK'], ['USD', 'US'], ['SGD', 'SG'], ['CNH', 'CN'], ['CNY', 'CN']])
+/** 交易所枚举 → 标准市场（大小写不敏感）；表里没有的交易所返回 null，不猜。 */
+export function marketFromListingExchange(exchange) {
+  return LISTING_EXCHANGE_MARKETS.get(String(exchange ?? '').trim().toUpperCase()) ?? null
+}
+/** 币种 → 市场。只作 listingExchange 缺失/未识别时的兜底（同一币种可以在别的市场交易），
+ *  调用方必须附 MARKET_INFERRED_FROM_CURRENCY 提示；表里没有的币种返回 null。 */
+export function marketFromCurrency(code) {
+  return CURRENCY_MARKETS.get(String(code ?? '').trim().toUpperCase()) ?? null
+}
+/** 持仓/成交行的市场判定，Flex 与 Gateway 共用：交易所能认就按交易所；认不出或缺失才按币种
+ *  兜底并附一条 info 提示（数据齐全，只是市场是推断出来的）。两者都判不出返回 null，
+ *  由调用方决定是整份快照失败还是跳过该行。 */
+export function resolveIbMarket({ listingExchange, currency: code, symbol }) {
+  const listed = marketFromListingExchange(listingExchange)
+  if (listed) return { market: listed, warning: null }
+  const inferred = marketFromCurrency(code)
+  if (!inferred) return null
+  const exchange = String(listingExchange ?? '').trim()
+  return {
+    market: inferred,
+    warning: infoWarning('MARKET_INFERRED_FROM_CURRENCY', `MARKET_INFERRED_FROM_CURRENCY:${symbol}; listingExchange ${exchange ? `${exchange} 未识别` : '缺失'}，按币种 ${code} 判为 ${inferred}`),
+  }
+}
+
 // ---- snapshot ----
 function brokerAccount(config) {
   const raw = typeof config.brokerAccountId === 'string' ? config.brokerAccountId.trim() : ''
@@ -407,6 +444,9 @@ function brokerAccount(config) {
 // markPrice 都在行里）；Positions 是逐持仓明细口径。两个都按逐持仓处理，只有 SymbolSummary
 // 这类聚合度更高的口径才拒绝——那种行会给错数量。
 const POSITION_LODS = new Set(['summary', 'positions'])
+// SUMMARY 口径下成本字段（costBasisPrice / costBasisMoney / openPrice / fifoPnlUnrealized）
+// 带标签但恒为 0（实机报文核实），不是真实的零成本；当 0 采信会让成本基数变 0、盈亏等于全部市值。
+const COST_UNAVAILABLE_SUMMARY_LOD = 'COST_UNAVAILABLE_SUMMARY_LOD'
 function position(row, account, warnings) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
@@ -423,12 +463,26 @@ function position(row, account, warnings) {
   if (!Object.hasOwn(classes, category)) fail(`IB Flex 持仓资产类别 ${category ?? '缺失'} 不受支持；只支持现金账户的股票、ETF 与基金，未返回任何快照`)
   if (row.multiplier != null && numeric(row.multiplier, '持仓 multiplier') !== 1) fail('IB Flex 持仓 multiplier 不为 1，不受支持')
   const symbol = nonempty(row.symbol) ? row.symbol.trim() : `CONID-${conid}`
-  const avgCost = row.costBasisPrice == null || row.costBasisPrice === '' ? null : numeric(row.costBasisPrice, '持仓成本价')
+  const ccy = currency(row.currency)
+  // 市场按 listingExchange 判定，币种只是兜底；两边都判不出就整份失败，与富途
+  // "market is unknown or unsupported" 同口径——宁可不出快照，也不把 OTHER 身份写进账本。
+  const market = resolveIbMarket({ listingExchange: row.listingExchange, currency: ccy, symbol })
+  if (!market) fail(`IB Flex 持仓 ${symbol} 无法判定市场（listingExchange=${text(row.listingExchange) || '缺失'}, currency=${ccy}）`)
+  if (market.warning) warnings.push(market.warning)
+  // SUMMARY 口径的成本恒为 0，整列都不解析（不采信、也不因畸形值报错），一律按「成本未知」处理（null）；
+  // Positions 口径才按数值采信（包括真实的 0）。整份快照只提示一次：这是数据口径提示
+  // （持仓与市值完整，只缺成本），用 info 而不是 degraded。
+  const summaryLod = lod === 'summary'
+  if (summaryLod && !warnings.some(warning => warning && warning.code === COST_UNAVAILABLE_SUMMARY_LOD)) {
+    warnings.push(infoWarning(COST_UNAVAILABLE_SUMMARY_LOD, 'Flex 查询的 Open Positions 级别是 Summary，成本字段恒为 0，已按成本未知处理；在 IBKR Portal 把该章节 Level of Detail 改为 Positions 后重新同步即可补齐成本'))
+  }
+  const avgCost = summaryLod || row.costBasisPrice == null || row.costBasisPrice === '' ? null : numeric(row.costBasisPrice, '持仓成本价')
   const manualPrice = row.markPrice == null || row.markPrice === '' ? null : numeric(row.markPrice, '持仓市价')
   if (manualPrice === null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE: IBKR:${conid}; Flex 报表未提供该合约市价`))
+  // symbol 保持券商原样（港股 678 不在这里补零）：补五位是目录层 normalizeSymbol 的职责。
   return {
     symbol, name: [row.description, row.symbol, symbol].find(nonempty)?.trim() || symbol,
-    market: 'IBKR', assetClass: classes[category], currency: currency(row.currency),
+    market: market.market, assetClass: classes[category], currency: ccy,
     qty, avgCost, manualPrice, externalId: `IBKR:${conid}`,
   }
 }
@@ -530,6 +584,7 @@ function mapTrade(row, warnings, skipped) {
   const kind = side === 'buy' || side === 'b' ? 'buy' : side === 'sell' || side === 's' ? 'sell' : null
   const date = flexDate(row.tradeDate)
   const symbol = text(row.symbol)
+  const tradeId = text(row.tradeID) || text(row.transactionID) || '无编号'
   let qty = null, price = null
   try {
     if (kind) {
@@ -538,13 +593,22 @@ function mapTrade(row, warnings, skipped) {
       price = optionalNumber(row, 'tradePrice')
     }
     if (!kind || !date || !symbol || qty == null || qty <= 0 || price == null || !/^[A-Z]{3}$/.test(String(row.currency ?? '').trim())) {
-      warnings.push(`FLEX_TRADE_SKIPPED: 成交行缺少方向/日期/代码/数量/价格/币种，已跳过（${text(row.tradeID) || text(row.transactionID) || '无编号'}）`)
+      warnings.push(`FLEX_TRADE_SKIPPED: 成交行缺少方向/日期/代码/数量/价格/币种，已跳过（${tradeId}）`)
       return null
     }
+    const ccy = rowCurrency(row)
+    // 成交行与持仓同一口径：listingExchange 优先、币种兜底。判不出市场的行按既有
+    // FLEX_TRADE_SKIPPED 路径跳过并点名原因——流水逐行归档，一行判不出不该拖垮整段回补。
+    const market = resolveIbMarket({ listingExchange: row.listingExchange, currency: ccy, symbol })
+    if (!market) {
+      warnings.push(`FLEX_TRADE_SKIPPED: 成交行 ${symbol} 无法判定市场（listingExchange=${text(row.listingExchange) || '缺失'}, currency=${ccy}），已跳过（${tradeId}）`)
+      return null
+    }
+    if (market.warning) warnings.push(market.warning)
     const proceeds = optionalNumber(row, 'proceeds')
     return {
       date, time: flexTime(row.tradeTime), kind, originalType: text(row.tradeType) || side || null,
-      symbol, name: text(row.description), market: 'IBKR', currency: rowCurrency(row),
+      symbol, name: text(row.description), market: market.market, currency: ccy,
       qty, price, grossAmount: qty * price, cashAmount: proceeds, fee: tradeFee(row),
       externalId: text(row.tradeID) || text(row.transactionID) || null,
       note: text(row.notes) ? `Flex notes: ${text(row.notes)}` : null,

@@ -2,11 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { listIbAccounts, fetchIbSnapshot } from './ib-client.mjs'
-import { assertSnapshotContract, assertNoCrossCurrencySum } from './snapshot-contract.mjs'
+import { assertSnapshotContract, assertNoCrossCurrencySum, assertWarningSeverity } from './snapshot-contract.mjs'
 
 const source = { gatewayUrl: 'https://localhost:5000/v1/api', brokerAccountId: 'U123', trustLocalGateway: true }
 const account = { id: 'U123', accountId: 'U123', accountAlias: 'Cash portfolio', currency: 'USD', tradingType: 'CASH' }
-const stock = (conid = 1, extra = {}) => ({ acctId: 'U123', conid, ticker: `S${conid}`, contractDesc: 'Stock', position: 2, mktPrice: 12, avgCost: 10, assetClass: 'STK', currency: 'USD', ...extra })
+// 夹具代码/账户号均为虚构示例值。listingExchange 是 positions 响应的文档字段（见下方市场用例）。
+const stock = (conid = 1, extra = {}) => ({ acctId: 'U123', conid, ticker: `S${conid}`, contractDesc: 'Stock', position: 2, mktPrice: 12, avgCost: 10, assetClass: 'STK', currency: 'USD', listingExchange: 'NASDAQ', ...extra })
 const ledger = { USD: { acctcode: 'U123', currency: 'USD', cashbalance: 123, netliquidationvalue: 999, buyingPower: 2000 }, BASE: { cashbalance: 9999, currency: 'BASE' } }
 function fixture({ accounts = [account], pages = [[]], cash = ledger, ...overrides } = {}) {
   const calls = []
@@ -87,6 +88,79 @@ test('rejects short, margin-enabled accounts and non-unit multiplier', async () 
 test('ETF and mutual fund classes are supported; zero positions are ignored', async () => {
   const result = await fetchIbSnapshot(source, {}, undefined, fixture({ pages: [[stock(1, { assetClass: 'ETF' }), stock(2, { assetClass: 'FUND' }), stock(3, { position: 0 })]] }).deps)
   assert.deepEqual(result.holdings.map(h => h.assetClass), ['etf', 'fund', 'cash'])
+})
+
+// ---- 市场：按 positions 响应里的 listingExchange 判定，币种只做兜底 ----
+// 出处（2026-12-09 核对官方文档）：
+// https://www.interactivebrokers.com/docs/web-api/v1/endpoints/portfolio/positions
+// GET /portfolio/{accountId}/positions/{pageId} 的 Response Object 列有
+//   listingExchange: String. Returns the primary or listing exchange the contract is hosted on.
+//   countryCode: String. Returns the country code the contract is traded on.
+// 同页的示例响应（SPY / TSLA / META）没有带 listingExchange，所以缺失时必须能按币种兜底。
+// 此前一律写 market:'IBKR'（归一成 OTHER），港股持仓整批落「待确认」。
+test('positions take the market from listingExchange, the exchange beats the currency, and no contract is looked up one by one', async () => {
+  const f = fixture({ pages: [[
+    stock(1, { ticker: '678', currency: 'HKD', listingExchange: 'SEHK' }),
+    stock(2, { ticker: '900', currency: 'CNH', listingExchange: 'SEHK' }), // HK-listed CNH counter: the listing decides, not CN
+    stock(3, { ticker: 'BRK.B', listingExchange: 'NYSE' }),
+    stock(4, { ticker: 'ABC4', listingExchange: 'ARCA', assetClass: 'ETF' }),
+    stock(5, { ticker: '600000', currency: 'CNH', listingExchange: 'SEHKNTL' }), // 沪股通
+    stock(6, { ticker: 'D05', currency: 'SGD', listingExchange: 'sgx' }),
+    // 同一代码在不同市场是两只合约，不再是「代码歧义」。
+    stock(7, { ticker: 'ABC7', currency: 'HKD', listingExchange: 'SEHK' }),
+    stock(8, { ticker: 'ABC7', listingExchange: 'NASDAQ' }),
+  ]] })
+  const raw = await fetchIbSnapshot(source, {}, undefined, f.deps)
+  const stocks = raw.holdings.filter(h => h.assetClass !== 'cash')
+  assert.deepEqual(stocks.map(h => [h.symbol, h.market, h.assetClass, h.currency, h.externalId]), [
+    ['678', 'HK', 'stock', 'HKD', 'IBKR:1'], ['900', 'HK', 'stock', 'CNH', 'IBKR:2'], ['BRK.B', 'US', 'stock', 'USD', 'IBKR:3'],
+    ['ABC4', 'US', 'etf', 'USD', 'IBKR:4'], ['600000', 'CN', 'stock', 'CNH', 'IBKR:5'], ['D05', 'SG', 'stock', 'SGD', 'IBKR:6'],
+    ['ABC7', 'HK', 'stock', 'HKD', 'IBKR:7'], ['ABC7', 'US', 'stock', 'USD', 'IBKR:8'],
+  ])
+  assert.ok(!raw.warnings.some(w => w.code === 'MARKET_INFERRED_FROM_CURRENCY'))
+  // 只读 accounts / positions / ledger；绝不逐 conid 调 /iserver/contract/{conid}/info（N+1）。
+  assert.deepEqual(f.calls.map(c => new URL(c.url).pathname), ['/v1/api/portfolio/accounts', '/v1/api/portfolio/U123/positions/0', '/v1/api/portfolio/U123/ledger'])
+  // 快照里 symbol 保持券商原样，补五位由目录层 normalizeSymbol 完成。
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market]), [
+    ['00678', 'HK'], ['00900', 'HK'], ['BRK.B', 'US'], ['ABC4', 'US'], ['600000', 'CN'], ['D05', 'SG'], ['ABC7', 'HK'], ['ABC7', 'US'],
+  ])
+})
+
+test('a missing or unrecognised listingExchange falls back to the currency with an info warning and the snapshot stays complete', async () => {
+  const f = fixture({ pages: [[
+    stock(1, { ticker: '678', currency: 'HKD', listingExchange: undefined }), // 字段整个不在（文档示例的形状）
+    stock(2, { ticker: 'ABC2', listingExchange: undefined }),
+    stock(3, { ticker: 'D05', currency: 'SGD', listingExchange: '' }), // 空字段
+    stock(4, { ticker: 'ABC4', listingExchange: 'V1612' }), // 表里没有的交易所
+  ]] })
+  const raw = await fetchIbSnapshot(source, {}, undefined, f.deps)
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market]), [['678', 'HK'], ['ABC2', 'US'], ['D05', 'SG'], ['ABC4', 'US']])
+  const inferred = raw.warnings.filter(w => w.code === 'MARKET_INFERRED_FROM_CURRENCY')
+  assert.deepEqual(inferred.map(w => w.message), [
+    'MARKET_INFERRED_FROM_CURRENCY:678; listingExchange 缺失，按币种 HKD 判为 HK',
+    'MARKET_INFERRED_FROM_CURRENCY:ABC2; listingExchange 缺失，按币种 USD 判为 US',
+    'MARKET_INFERRED_FROM_CURRENCY:D05; listingExchange 缺失，按币种 SGD 判为 SG',
+    'MARKET_INFERRED_FROM_CURRENCY:ABC4; listingExchange V1612 未识别，按币种 USD 判为 US',
+  ])
+  const normalized = assertSnapshotContract(raw, { complete: true })
+  assertWarningSeverity(normalized, 'MARKET_INFERRED_FROM_CURRENCY', 'info')
+  // 推断市场只是口径提示：快照完整、没有 degraded 警告，来源不会被打成「部分成功」。
+  assert.equal(normalized.complete, true)
+  assert.ok(normalized.warningDetails.every(w => w.severity === 'info'), JSON.stringify(normalized.warningDetails))
+  assert.equal(normalized.holdings.find(h => h.externalId === 'IBKR:1').symbol, '00678')
+})
+
+test('a position whose market cannot be decided from the exchange or the currency rejects the whole snapshot, naming both', async () => {
+  for (const [extra, pattern] of [
+    [{ ticker: 'BP', currency: 'GBP', listingExchange: 'LSE' }, /IB position BP market is unknown or unsupported \(listingExchange=LSE, currency=GBP\)/],
+    [{ ticker: 'XYZ', currency: 'JPY', listingExchange: undefined }, /IB position XYZ market is unknown or unsupported \(listingExchange=missing, currency=JPY\)/],
+    [{ ticker: 'XYZ', currency: 'CHF', listingExchange: '' }, /listingExchange=missing, currency=CHF/],
+  ]) {
+    const f = fixture({ pages: [[stock(1), stock(2, extra)]] })
+    await assert.rejects(fetchIbSnapshot(source, {}, undefined, f.deps), error => pattern.test(error.message), JSON.stringify(extra))
+    assert.ok(!f.calls.some(c => new URL(c.url).pathname.endsWith('/ledger')), 'fails before the ledger is read')
+  }
 })
 
 test('missing average cost imports the row with null avgCost instead of failing', async () => {

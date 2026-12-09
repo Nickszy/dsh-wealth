@@ -5,6 +5,34 @@
 ## [Unreleased]
 
 ### Fixed
+- **IBKR Flex 的 SUMMARY 口径不再把恒为 0 的成本当真实零成本**：负责人导入后 6 条持仓「成本」全 0、「涨跌幅」空、
+  整体盈亏显示 +100%。实机报文核实：查询的 Open Positions 章节 `levelOfDetail="SUMMARY"`，6 条 `OpenPosition` 的
+  `costBasisPrice` / `costBasisMoney` / `openPrice` / `fifoPnlUnrealized` **带标签但值全是 `0`**（`markPrice` /
+  `positionValue` 正常），而 `position()` 只判「缺失/空串」，于是 0 被当真实成本入库，成本基数 0 → 盈亏等于全部市值。
+  现在按 `levelOfDetail` 区分口径（大小写不敏感）：**SUMMARY 行的 `avgCost` 一律置 null（成本未知）**，不采信报文里的 0；
+  整份快照只推**一条** info 警告 `COST_UNAVAILABLE_SUMMARY_LOD`（「Flex 查询的 Open Positions 级别是 Summary，成本字段
+  恒为 0，已按成本未知处理；在 IBKR Portal 把该章节 Level of Detail 改为 Positions 后重新同步即可补齐成本」）——持仓与
+  市值完整、只缺成本，是口径提示而非降级，来源仍是 ok。`levelOfDetail="Positions"` 保持原样：空串 → null，否则按数值
+  采信（**包括真实的 0**，逐持仓明细口径的 0 是可信的）。要根治成本缺失须在 IBKR Portal 把该 Flex 查询的 Open Positions
+  LoD 从 Summary 改成 Positions。未改账本、调度与其它连接器。
+- **IBKR 持仓/成交按 `listingExchange` 判定市场，不再写死 `market:'IBKR'`**：负责人导入 IBKR Flex 后，港股持仓（HKD）
+  全部落成「待确认 · 券商报的是 OTHER · 公开目录未收录此代码」，美股两条靠手动确认才对。根因是 Flex 持仓、Flex 成交
+  与 Gateway 持仓三处都把 `market` 写成 `'IBKR'`，`canonicalMarket('IBKR')` 归一成 **OTHER**：`normalizeSymbol` 只在
+  `market==='HK'` 时给港股代码补五位（OTHER 分支原样保留），`catalogKey` 落在 OTHER 名下，公开目录按 OTHER 去搜代码
+  自然查不到。真实 Flex 报文的 `OpenPosition` / `Trade` 行本来就带 `listingExchange`（实测 `SEHK` / `NASDAQ` / `NYSE`），
+  现在与富途 `FT_MARKETS`、长桥 `{1:'US',2:'HK',…}` 一样把券商枚举映射成标准市场（`ib-flex.mjs` 新增并导出
+  `marketFromListingExchange` / `marketFromCurrency` / `resolveIbMarket`，大小写不敏感）：`SEHK`→HK；
+  `NYSE`/`NASDAQ`/`ARCA`/`AMEX`/`BATS`/`IEX`/`OTC`/`PINK`→US；`SGX`→SG；`SSE`/`SZSE`/`SEHKNTL`/`SEHKSZSE`→CN
+  （后两个是沪深股通北向的 A 股）。不拿 isin 国别猜（港股常见 KY/CN 前缀）。交易所**缺失或未收录**时按**币种**兜底
+  （HKD→HK、USD→US、SGD→SG、CNH/CNY→CN）并记一条 **info** 提示 `MARKET_INFERRED_FROM_CURRENCY`（点名代码、币种与判定
+  结果；数据齐全，来源仍是 ok，不触发「部分成功」）；交易所与币种**都判不出**时持仓整份快照失败并点名两者（与富途
+  "market is unknown or unsupported" 同口径，宁可不记也不写 OTHER 身份），成交行按既有 `FLEX_TRADE_SKIPPED` 路径跳过并
+  点名原因。Gateway 通道同口径：官方文档 `/portfolio/{accountId}/positions/{pageId}` 的 Response Object 列有
+  `listingExchange`（"Returns the primary or listing exchange the contract is hosted on"），但同页示例响应不带该字段，
+  所以缺失时同样按币种兜底；**不**逐 conid 调 `/iserver/contract/{conid}/info`（N+1）。港股 `symbol` 保持券商原样，
+  补五位仍由目录层 `normalizeSymbol` 完成；`externalId: IBKR:{conid}` 不变。未改 `catalog.mjs` / `model.mjs` / `symbols.mjs`
+  （`canonicalMarket('IBKR')` 仍是 OTHER，历史数据靠别名命中）、账本、调度与其它连接器；Flex 的资金流水/公司行动行
+  （`market: symbol ? 'IBKR' : null`）不在本次范围内。
 - **IBKR Flex 连接器现在能跑通真实 Flex 报文**（此前对真实报文 100% 失败，夹具测试全绿是假象）。
   用负责人 2026-12-08 提供的真实 Flex 凭据实测，逐项修复六处形状差异：① 控制报文
   `FlexStatementResponse` 的属性是**单引号**（`<FlexStatementResponse timestamp='…'>`），严格双引号正则让第一步
