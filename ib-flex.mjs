@@ -18,6 +18,7 @@
 import http from 'node:http'
 import https from 'node:https'
 import { infoWarning } from './snapshot-schema.mjs'
+import { WINDOW_DAYS, MIN_SPLIT_DAYS, MAX_STEP_BACK_DAYS, addDays, daySpan, readDateRange, historyTimeoutMs } from './flex-history-windows.mjs'
 
 const FLEX_BASE_URL = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService'
 const USER_AGENT = 'dsh-wealth-flex/1.0 (Node.js; read-only statements)'
@@ -25,8 +26,14 @@ const MAX_BYTES = 8 * 1024 * 1024
 const DEFAULT_TIMEOUT = 180000
 const DEFAULT_POLL_INTERVAL_MS = 10000
 const DEFAULT_MAX_POLLS = 12
+// 官方单请求上限（flex3.htm：From Date / to Date Override「up to 365 days」）。这是发请求前的
+// 一道硬校验，不是我们切窗的大小——历史回补默认按 180 天切窗（见 flex-history-windows.mjs）：
+// 2026-12-09 实测一年的报表超过 MAX_BYTES（8MiB），183 天的窗口能过。
 const MAX_WINDOW_DAYS = 365
-const DEFAULT_MAX_WINDOWS = 8
+// 1003「Statement is not available」：报表尚不可用。历史读取把结束日退一天重试（有封顶），见 controlFailure。
+const UNAVAILABLE_CODE = '1003'
+// 默认请求预算：730 天 5 窗，加上结束日退让的余量（每次退让重试、对半切开的一次请求都计入预算）。
+const DEFAULT_MAX_WINDOWS = 10
 const MAX_WINDOWS = 64
 // 现金行：真实报表用 CashReport > CashReportCurrency；CurrencySummary 是早期夹具/旧文档
 // 里的写法，保留为别名，两种都收（见 CASH_ROW_TAGS）。
@@ -44,6 +51,10 @@ const RETRYABLE_CODES = new Set(['1001', '1004', '1005', '1006', '1007', '1008',
 // wording drift into these phrases.
 const AUTH_CODES = new Set(['1011', '1012', '1015'])
 class IbFlexError extends Error {}
+// 历史读取按错误类型决定退让方式，所以两类错误单独建类（都仍是 IbFlexError，调用方不用改）：
+// 响应超过 8MiB → 这一窗对半再切；1003 报表尚不可用 → 结束日退一天重试。其它调用照常失败。
+class IbFlexOversizedError extends IbFlexError {}
+class IbFlexUnavailableError extends IbFlexError {}
 const fail = message => { throw new IbFlexError(message) }
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const nonempty = value => typeof value === 'string' && value.trim().length > 0
@@ -111,7 +122,7 @@ function defaultRequest(url, options) {
       let size = 0
       res.on('data', chunk => {
         size += chunk.length
-        if (size > MAX_BYTES) { reject(new IbFlexError('IB Flex 响应超过 8MiB 上限，已整体拒绝（不截断）')); res.destroy(); req.destroy(); return }
+        if (size > MAX_BYTES) { reject(new IbFlexOversizedError('IB Flex 响应超过 8MiB 上限，已整体拒绝（不截断）')); res.destroy(); req.destroy(); return }
         chunks.push(chunk)
       })
       res.on('error', reject)
@@ -323,6 +334,14 @@ function controlFailure(control) {
     // 限流或空结果类文案，避免误判口径污染（见 auth-errors.mjs 头注释）。
     fail(`IB Flex 凭据无效（错误码 ${code}${detail ? '：' + detail : ''}）：Flex Token 可能已过期或在 Portal 重新生成过，请重新粘贴 Flex Token 后重新授权`)
   }
+  // 1003「Statement is not available」：既不归到「核对 Query ID、IP 限制」，也不进可轮询的暂时性错误。
+  // 2026-12-09 实测：结束日 = 当天的区间一律 1003，改成前一天就成功（Flex 是日终报表）；别的项目
+  // 实测区间整段早于开户日、或结束日落在周六也会 1003——所以它也可能是真的区间/配置问题，不能
+  // 当成全局可重试。历史读取收到它会把结束日退一天重试（有封顶）；快照没有日期可退，直接报错。
+  // 文案控制在 200 字内（外层 sync.readHistory 只保留前 200 字），且不能沾上凭据类措辞。
+  if (code === UNAVAILABLE_CODE) {
+    throw new IbFlexUnavailableError(`IB Flex 报表尚不可用（错误码 ${code}${detail ? '：' + detail : ''}）；通常是当天的报表还没生成，也可能是该区间没有报表。历史回补时结束日期请选更早的日期`)
+  }
   if (RETRYABLE_CODES.has(code)) return code
   fail(`IB Flex 请求被拒绝（错误码 ${code}${detail ? '：' + detail : ''}）：请核对 Query ID、IP 限制与 Portal 中的 Flex 查询配置`)
 }
@@ -366,13 +385,10 @@ function dayWindow({ from, to }) {
   if (days > MAX_WINDOW_DAYS) fail('IB Flex 单次请求日期覆盖不能超过 365 天')
   return { from, to, days }
 }
-function addDays(iso, days) {
-  const date = new Date(iso + 'T00:00:00Z')
-  date.setUTCDate(date.getUTCDate() + days)
-  return date.toISOString().slice(0, 10)
-}
-export function splitWindows(from, to, maxDays = MAX_WINDOW_DAYS) {
+/** 把 [from, to] 切成不超过 maxDays 天的窗。默认 WINDOW_DAYS（180），不是官方的 365 天上限。 */
+export function splitWindows(from, to, maxDays = WINDOW_DAYS) {
   if (!isoDate(from) || !isoDate(to) || from > to) fail('IB Flex 历史日期范围无效，请使用 YYYY-MM-DD')
+  if (!Number.isInteger(maxDays) || maxDays < 1 || maxDays > MAX_WINDOW_DAYS) fail(`IB Flex 历史窗口天数必须在 1 到 ${MAX_WINDOW_DAYS} 之间`)
   const windows = []
   let cursor = from
   while (cursor <= to) {
@@ -694,25 +710,38 @@ function mapCorporateAction(row, warnings) {
 function rowKey(row) {
   return row.externalId || JSON.stringify([row.date, row.time, row.kind, row.symbol, row.currency, row.qty, row.price, row.cashAmount])
 }
+/** 历史读取的总超时随请求预算增长，见 flex-history-windows.mjs 的 historyTimeoutMs。 */
+export { historyTimeoutMs }
 export async function fetchIbFlexHistory(source, secrets, range, signal, deps = {}) {
   const from = isoDate(range?.from), to = isoDate(range?.to)
   if (!from || !to || from > to) fail('IB Flex 历史日期范围无效，请使用 YYYY-MM-DD')
   const maxWindows = deps.maxWindows ?? DEFAULT_MAX_WINDOWS
   if (!Number.isInteger(maxWindows) || maxWindows < 1 || maxWindows > MAX_WINDOWS) fail('IB Flex maxWindows 必须在 1 到 64 之间')
-  return operation(source, secrets, signal, deps, async (run, settings) => {
+  // 总超时按计划要发的请求数增长；调用方显式给了 timeoutMs 就用它的。
+  const planned = Math.min(maxWindows, Math.ceil(daySpan(from, to) / WINDOW_DAYS))
+  return operation(source, secrets, signal, { ...deps, timeoutMs: deps.timeoutMs ?? historyTimeoutMs(planned, DEFAULT_TIMEOUT) }, async (run, settings) => {
     const account = brokerAccount(settings.config)
-    const windows = splitWindows(from, to)
     const warnings = [], rows = []
     const seen = new Set()
     const skipped = { orders: 0, cancelled: 0 }
     let corporateNote = false
-    let used = 0
-    for (const window of windows) {
-      if (used >= maxWindows) break
-      const doc = await run(window)
-      used++
-      const statement = doc.statements.find(item => item.attrs.accountId === account)
-      if (!statement) fail(`IB Flex 报表不包含所选账户（窗口 ${window.from} 至 ${window.to}）；请确认 Portal 查询的账户范围与 brokerAccountId 一致`)
+    const statementOf = doc => doc.statements.find(item => item.attrs.accountId === account)
+    // 按日期顺序分窗读取：1003 → 结束日退一天重试（封顶 3 天）；超过 8MiB → 对半切开；
+    // 每次请求（含退让重试、切出来的半窗）都计入 maxWindows 预算。
+    const read = await readDateRange({ from, to }, run, {
+      windowDays: WINDOW_DAYS, minSplitDays: MIN_SPLIT_DAYS, maxStepBackDays: MAX_STEP_BACK_DAYS, maxRequests: maxWindows,
+      isOversized: error => error instanceof IbFlexOversizedError,
+      isUnavailable: error => error instanceof IbFlexUnavailableError,
+      periodEnd: doc => flexDate(statementOf(doc)?.attrs.toDate) || null,
+      onSplit: (from_, to_, middle) => warnings.push(`FLEX_WINDOW_SPLIT: ${from_} 至 ${to_} 的报表超过 8MiB，已对半分开读取（${from_} 至 ${middle}、${addDays(middle, 1)} 至 ${to_}）`),
+      onStepBack: (requested, end) => warnings.push(`FLEX_END_DATE_STEPPED_BACK: ${requested} 的报表尚不可用（错误码 ${UNAVAILABLE_CODE}），这一窗的结束日已退至 ${end}；让出的日期由后续窗口或下次回补补上`),
+    })
+    // 把一份报表里的行并进结果。水位只认连续读完的段：中途出错时，之前读完的段照常保留。
+    let readTo = null
+    for (const part of read.parts) {
+      const statement = statementOf(part.doc)
+      if (!statement) { read.failure = new IbFlexError(`IB Flex 报表不包含所选账户（窗口 ${part.from} 至 ${part.requestedTo}）；请确认 Portal 查询的账户范围与 brokerAccountId 一致`); break }
+      if (part.to < part.requestedTo) warnings.push(`FLEX_PERIOD_END_EARLIER: 请求 ${part.from} 至 ${part.requestedTo}，报表期末是 ${part.to}；按报表期末记为实际读到的结束日`)
       for (const row of statement.rows.Trade) {
         const mapped = mapTrade(row, warnings, skipped)
         if (mapped && !seen.has(rowKey(mapped))) { seen.add(rowKey(mapped)); rows.push(mapped) }
@@ -728,16 +757,28 @@ export async function fetchIbFlexHistory(source, secrets, range, signal, deps = 
           if (!seen.has(rowKey(mapped))) { seen.add(rowKey(mapped)); rows.push(mapped) }
         }
       }
+      readTo = part.to
     }
     if (skipped.orders) warnings.push(`FLEX_TRADE_LOD_SKIPPED: Trades 章节含 ${skipped.orders} 行非逐笔成交数据（Orders/Closed Lots 订单与批次汇总），已跳过；请在 Portal 将 Trades 的 Level of Detail 设为 Executions（逐笔成交，报表里显示为 EXECUTION）`)
     if (skipped.cancelled) warnings.push(`FLEX_TRADE_CANCELLED_SKIPPED: 已跳过 ${skipped.cancelled} 行标记为撤销（Ca）的成交`)
     if (corporateNote) warnings.push('FLEX_CORP_ARCHIVE_ONLY: 公司行动行仅留档，不改动现金与持仓；现金部分以 Cash Transactions 为准')
     rows.sort((a, b) => a.date.localeCompare(b.date) || String(a.time || '').localeCompare(String(b.time || '')))
     if (rows.length > 25000) fail('IB Flex 历史流水超过 25000 条，请按日期拆分回补')
-    const coveredAll = used === windows.length
-    const note = coveredAll
-      ? `已读取 IBKR Flex ${from} 至 ${to} 的成交（Executions）、资金流水与公司行动；Flex 为日终报表，当日业务须等报表生成，可用官方对账单补充。`
-      : `请求预算（${maxWindows} 窗）已用尽：已覆盖 ${windows[0].from} 至 ${windows[used - 1].to}，${windows[used]?.from} 至 ${to} 未读取；请缩小日期范围或分多次回补。`
+    // 一窗都没读到：整次失败，保留原始错误（1003 的原始码与文案、超限、超时……都原样往上传）。
+    // 预算在发出任何请求前就用尽同理——「读到了 0 天」不能当成成功，否则水位会越过整个区间。
+    if (readTo === null) {
+      if (read.failure) throw read.failure
+      fail(`请求预算（${maxWindows} 窗）已用尽：${from} 至 ${to} 未读取`)
+    }
+    const unreadFrom = addDays(readTo, 1)
+    const head = `已读取 IBKR Flex ${from} 至 ${readTo} 的成交（Executions）、资金流水与公司行动`
+    const trailer = 'Flex 为日终报表，当日业务须等报表生成，可用官方对账单补充。'
+    let note
+    if (read.failure) note = `${head}；${unreadFrom} 至 ${to} 未读取：${read.failure.message}。${trailer}`
+    else if (readTo === to) note = `${head}；${trailer}`
+    else if (read.tailGap === 'unavailable') note = `${head}；结束日期 ${to} 的报表尚不可用（错误码 ${UNAVAILABLE_CODE}），已自动退至 ${readTo}，${unreadFrom} 至 ${to} 未读取，下次回补会补上。${trailer}`
+    else if (read.tailGap === 'period') note = `${head}；报表期末是 ${readTo}，早于请求的结束日期 ${to}，${unreadFrom} 至 ${to} 未读取，下次回补会补上。${trailer}`
+    else note = `请求预算（${maxWindows} 窗）已用尽：已覆盖 ${from} 至 ${readTo}，${unreadFrom} 至 ${to} 未读取；自动回补下一轮从这里接着读，手动回补请缩小日期范围或分多次回补。`
     return {
       rows,
       errors: [],
@@ -745,6 +786,10 @@ export async function fetchIbFlexHistory(source, secrets, range, signal, deps = 
       coverage: {
         complete: false,
         note,
+        // 连续读到的最后一天（ISO）：history.mjs 的水位只认它，没报的连接器才沿用请求的结束日。
+        readTo,
+        // 没读到请求终点的原因（中途某段失败）：已读部分照常返回，调用方据此按失败退避。
+        failure: read.failure ? { message: read.failure.message } : null,
         observedFrom: rows.length ? rows[0].date : null,
         observedTo: rows.length ? rows[rows.length - 1].date : null,
       },

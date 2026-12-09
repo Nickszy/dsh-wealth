@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory, parseFlexXml, splitWindows, createFlexRateLimiter, marketFromListingExchange, marketFromCurrency } from './ib-flex.mjs'
+import { listIbFlexAccounts, fetchIbFlexSnapshot, fetchIbFlexHistory, parseFlexXml, splitWindows, createFlexRateLimiter, marketFromListingExchange, marketFromCurrency, historyTimeoutMs } from './ib-flex.mjs'
 import { assertSnapshotContract, assertNoCrossCurrencySum, assertWarningSeverity } from './snapshot-contract.mjs'
 import { isAuthFailure } from './auth-errors.mjs'
 
@@ -811,21 +811,45 @@ test('history dedupes by report ids across overlapping windows and skips order s
   assert.ok(out.warnings.some(w => /FLEX_TRADE_CANCELLED_SKIPPED/.test(w.message || w)))
 })
 
-test('365-day cap: single request window is enforced, longer ranges split into legal windows', () => {
-  assert.deepEqual(splitWindows('2025-01-01', '2025-12-31'), [{ from: '2025-01-01', to: '2025-12-31' }])
-  assert.deepEqual(splitWindows('2025-01-01', '2026-01-31'), [{ from: '2025-01-01', to: '2025-12-31' }, { from: '2026-01-01', to: '2026-01-31' }])
-  for (const window of splitWindows('2000-01-01', '2026-01-31')) {
-    const days = Math.round((Date.parse(window.to + 'T00:00:00Z') - Date.parse(window.from + 'T00:00:00Z')) / 86400000) + 1
-    assert.ok(days <= 365 && days >= 1, window)
+const spanDays = (from, to) => Math.round((Date.parse(to + 'T00:00:00Z') - Date.parse(from + 'T00:00:00Z')) / 86400000) + 1
+/** 夹具里所有 SendRequest 的 (fd, td)，按发出顺序。 */
+const windows = f => f.calls.filter(c => c.url.pathname.endsWith('/SendRequest')).map(c => [c.url.searchParams.get('fd'), c.url.searchParams.get('td')])
+/** 按请求区间给 SendRequest 挑应答：predicate(fd, td) 为真就回 1003，其余沿用夹具默认。请求照常记进 calls。 */
+const unavailableOn = (f, predicate) => {
+  const ok = f.deps.request
+  f.deps.request = async (url, options) => {
+    const params = new URL(url).searchParams
+    const denied = url.includes('/SendRequest') && predicate(params.get('fd'), params.get('td'))
+    if (!denied) return ok(url, options)
+    f.calls.push({ url: new URL(url), options })
+    return failXml('1003', 'Statement is not available.')
   }
-  assert.throws(() => splitWindows('2026-01-01', '2025-01-01'))
-  const direct = fixture()
-  const sendUrls = []
-  return fetchIbFlexHistory(source, secrets, { from: '2025-01-01', to: '2026-01-02' }, undefined, direct.deps).then(out => {
-    for (const call of direct.calls.filter(c => c.url.pathname.endsWith('/SendRequest'))) sendUrls.push([call.url.searchParams.get('fd'), call.url.searchParams.get('td')])
-    assert.deepEqual(sendUrls, [['20250101', '20251231'], ['20260101', '20260102']])
-    assert.equal(out.rows.length, 0)
+}
+
+test('官方 365 天上限保留为硬校验；默认按 180 天切窗，730 天是 5 窗而不是 2 窗', async () => {
+  // 2026-12-09 实测：365 天的报表超过 8MiB（体积来自按天累积的章节，与成交多少无关），183 天的窗口能过。
+  assert.deepEqual(splitWindows('2025-01-01', '2025-06-29'), [{ from: '2025-01-01', to: '2025-06-29' }])
+  assert.deepEqual(splitWindows('2025-01-01', '2025-12-31'), [
+    { from: '2025-01-01', to: '2025-06-29' }, { from: '2025-06-30', to: '2025-12-26' }, { from: '2025-12-27', to: '2025-12-31' }])
+  // history.mjs 首次自动回看的区间：今天往前 730 天。
+  const twoYears = splitWindows('2024-12-09', '2026-12-09')
+  assert.equal(twoYears.length, 5)
+  twoYears.forEach((window, i) => {
+    assert.ok(spanDays(window.from, window.to) <= 180, window)
+    if (i) assert.equal(window.from, new Date(Date.parse(twoYears[i - 1].to + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10), 'windows are contiguous')
   })
+  assert.equal(twoYears[4].to, '2026-12-09')
+  // 官方上限本身仍是合法的显式切法；超过它的入参直接拒绝。
+  assert.deepEqual(splitWindows('2025-01-01', '2026-01-31', 365), [{ from: '2025-01-01', to: '2025-12-31' }, { from: '2026-01-01', to: '2026-01-31' }])
+  assert.throws(() => splitWindows('2025-01-01', '2025-03-01', 366), /365/)
+  assert.throws(() => splitWindows('2025-01-01', '2025-03-01', 0), /窗口/)
+  assert.throws(() => splitWindows('2026-01-01', '2025-01-01'))
+  assert.throws(() => splitWindows('2000-01-01', '2033-01-01'), /日期范围过大/, 'more than 64 windows is still refused up front')
+  const direct = fixture()
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2025-01-01', to: '2026-01-02' }, undefined, direct.deps)
+  assert.deepEqual(windows(direct), [['20250101', '20250629'], ['20250630', '20251226'], ['20251227', '20260102']])
+  assert.equal(out.rows.length, 0)
+  assert.equal(out.coverage.readTo, '2026-01-02')
 })
 
 test('history request budget stops at the watermark and reports the uncovered range honestly', async () => {
@@ -834,12 +858,174 @@ test('history request budget stops at the watermark and reports the uncovered ra
   assert.equal(sendCount(f.calls), 2)
   assert.equal(getCount(f.calls), 2)
   assert.equal(out.coverage.complete, false)
-  // 2024 是闰年：首个 365 天窗口是 2024-01-01..2024-12-30。
+  // 2024 是闰年：前两个 180 天窗口是 2024-01-01..2024-06-28、2024-06-29..2024-12-25。
   assert.match(out.coverage.note, /预算（2 窗）已用尽/)
-  assert.match(out.coverage.note, /已覆盖 2024-01-01 至 2025-12-30/)
-  assert.match(out.coverage.note, /2025-12-31 至 2026-12-31 未读取/)
+  assert.match(out.coverage.note, /已覆盖 2024-01-01 至 2024-12-25/)
+  assert.match(out.coverage.note, /2024-12-26 至 2026-12-31 未读取/)
+  assert.equal(out.coverage.readTo, '2024-12-25')
+  assert.equal(out.coverage.failure, null)
   await assert.rejects(fetchIbFlexHistory(source, secrets, { from: '2026-02-01', to: '2026-01-01' }, undefined, f.deps), /日期范围无效|不能晚于/)
   await assert.rejects(fetchIbFlexHistory(source, secrets, { from: '2026-02-31', to: '2026-03-01' }, undefined, f.deps), /日期范围无效/)
+})
+
+test('结束日的报表尚不可用（1003）：自动退一天重读成功，coverage 如实报出实际读到的结束日', async () => {
+  // 2026-12-09 实测：同一个查询、同一个令牌，td=当天的区间一律 1003，td 改成前一天就成功。
+  const f = fixture({ statement: statementXml({ toDate: '20261209', trades: [tradeRow('T1', { tradeDate: '20261208' })] }) })
+  unavailableOn(f, (fd, td) => td === '20261209')
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2026-11-10', to: '2026-12-09' }, undefined, f.deps)
+  assert.deepEqual(windows(f), [['20261110', '20261209'], ['20261110', '20261208']])
+  assert.deepEqual(out.rows.map(r => r.externalId), ['T1'])
+  assert.equal(out.coverage.readTo, '2026-12-08')
+  assert.equal(out.coverage.failure, null)
+  assert.match(out.coverage.note, /已读取 IBKR Flex 2026-11-10 至 2026-12-08/)
+  assert.match(out.coverage.note, /2026-12-09 的报表尚不可用/)
+  assert.match(out.coverage.note, /退至 2026-12-08/)
+  assert.match(out.coverage.note, /2026-12-09 未读取/)
+  assert.ok(out.warnings.some(w => /FLEX_END_DATE_STEPPED_BACK/.test(w.message || w)), 'the retreat is visible as a warning')
+  // 没退让过、报表期末也不早于请求终点的正常读取：note 就是原来那一句，不出退让/切窗警告。
+  const plain = fixture({ statement: statementXml({ toDate: '20260131' }) })
+  const quiet = await fetchIbFlexHistory(source, secrets, { from: '2026-01-01', to: '2026-01-31' }, undefined, plain.deps)
+  assert.ok(!quiet.warnings.some(w => /FLEX_END_DATE_STEPPED_BACK|FLEX_WINDOW_SPLIT/.test(w.message || w)))
+  assert.match(quiet.coverage.note, /^已读取 IBKR Flex 2026-01-01 至 2026-01-31 的成交/)
+})
+
+test('连续 1003（退满 3 天仍不可用）→ 整次失败：保留原始错误码与文案，指向更早的结束日，不触发重新授权', async () => {
+  const f = fixture({ sendScript: Array.from({ length: 8 }, () => failXml('1003', 'Statement is not available.')) })
+  await assert.rejects(fetchIbFlexHistory(source, secrets, { from: '2026-12-01', to: '2026-12-09' }, undefined, f.deps), error => {
+    assert.match(error.message, /错误码 1003/)
+    assert.match(error.message, /Statement is not available/)
+    assert.match(error.message, /结束日期请选更早/)
+    assert.ok(!isAuthFailure(error.message), '1003 is an availability problem, never a credential failure')
+    assert.ok(!/Query ID|IP 限制|重新授权/.test(error.message))
+    assert.ok(error.message.length <= 200, 'the outer wrapper (sync.readHistory) keeps only the first 200 characters')
+    return true
+  })
+  // 初次 + 最多退 3 天 = 4 次 SendRequest；1003 不轮询，也不会无限退。
+  assert.deepEqual(windows(f).map(w => w[1]), ['20261209', '20261208', '20261207', '20261206'])
+  // 快照没有日期可退：同样的 1003 直接报错，不重试。
+  const snap = fixture({ sendScript: [failXml('1003', 'Statement is not available.')] })
+  await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, snap.deps), error => /错误码 1003/.test(error.message) && /结束日期请选更早/.test(error.message) && !isAuthFailure(error.message))
+  assert.equal(sendCount(snap.calls), 1)
+})
+
+test('中间某窗的结束日报表不可用：退一天读完这一窗，让出的那天由下一窗接着读，不丢日期', async () => {
+  const f = fixture({ statement: statementXml({ toDate: '20261209', trades: [tradeRow('T1', { tradeDate: '20260905' })] }) })
+  unavailableOn(f, (fd, td) => td === '20260905')
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2026-03-10', to: '2026-12-09' }, undefined, f.deps)
+  // 第一窗 2026-03-10..2026-09-05 的结束日退到 09-04；下一窗从 09-05 起读，让出的那天被覆盖。
+  assert.deepEqual(windows(f), [['20260310', '20260905'], ['20260310', '20260904'], ['20260905', '20261209']])
+  assert.equal(out.coverage.readTo, '2026-12-09')
+  assert.equal(out.coverage.failure, null)
+  assert.doesNotMatch(out.coverage.note, /未读取/)
+  assert.deepEqual(out.rows.map(r => r.externalId), ['T1'])
+})
+
+test('读到一半某窗连续 1003：已读部分照常返回，coverage 报出读到的结束日和没读到的原因', async () => {
+  const f = fixture({ statement: statementXml({ toDate: '20261209', trades: [tradeRow('T1', { tradeDate: '20260701' })] }) })
+  unavailableOn(f, fd => fd >= '20261128')
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2026-06-01', to: '2026-12-09' }, undefined, f.deps)
+  // 第一窗 2026-06-01..2026-11-27 读完；第二窗退满 3 天仍是 1003，不把 11-28 之后的日期算成已读。
+  assert.deepEqual(windows(f).map(w => w[1]), ['20261127', '20261209', '20261208', '20261207', '20261206'])
+  assert.deepEqual(out.rows.map(r => r.externalId), ['T1'])
+  assert.equal(out.coverage.readTo, '2026-11-27')
+  assert.match(out.coverage.failure.message, /错误码 1003/)
+  assert.match(out.coverage.note, /已读取 IBKR Flex 2026-06-01 至 2026-11-27/)
+  assert.match(out.coverage.note, /2026-11-28 至 2026-12-09 未读取/)
+  assert.match(out.coverage.note, /错误码 1003/)
+})
+
+test('报表期末早于请求的结束日：按报表期末记实际读到的结束日，不把没覆盖的日期算成已读', async () => {
+  const f = fixture({ statement: statementXml({ toDate: '20261208' }) })
+  const out = await fetchIbFlexHistory(source, secrets, { from: '2026-12-01', to: '2026-12-09' }, undefined, f.deps)
+  assert.equal(sendCount(f.calls), 1, 'a shorter statement period is not retried')
+  assert.equal(out.coverage.readTo, '2026-12-08')
+  assert.equal(out.coverage.failure, null)
+  assert.match(out.coverage.note, /2026-12-08/)
+  assert.match(out.coverage.note, /2026-12-09 未读取/)
+  // 报表期末读不懂或早于请求起点时不拿它改水位（无从判断，按请求区间算）。
+  const odd = fixture({ statement: statementXml({ toDate: '20250101' }) })
+  const out2 = await fetchIbFlexHistory(source, secrets, { from: '2026-12-01', to: '2026-12-09' }, undefined, odd.deps)
+  assert.equal(out2.coverage.readTo, '2026-12-09')
+})
+
+test('某窗报表超过 8MiB：对半分开各读一次，合并结果、不丢日期；切出来的请求同样计入预算', async t => {
+  const http = await import('node:http')
+  const sends = []
+  // mode.failRight：右半 [20260401, 20260629] 一律 1003；mode.big：整窗（>90 天）给超过 8MiB 的报表。
+  const mode = { failRight: false }
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/xml')
+    if (req.url.includes('/SendRequest')) {
+      const params = new URL(req.url, 'http://x').searchParams
+      const fd = params.get('fd'), td = params.get('td')
+      sends.push([fd, td])
+      if (mode.failRight && fd === '20260401') { res.end(failXml('1003', 'Statement is not available.')); return }
+      res.end(spanDays(fd.slice(0, 4) + '-' + fd.slice(4, 6) + '-' + fd.slice(6), td.slice(0, 4) + '-' + td.slice(4, 6) + '-' + td.slice(6)) > 90 ? successXml('big') : successXml(fd + '-' + td))
+      return
+    }
+    const reference = new URL(req.url, 'http://x').searchParams.get('q')
+    if (reference === 'big') {
+      res.write('<FlexQueryResponse format="3"><FlexStatements count="1"><FlexStatement accountId="U999" fromDate="20260101" toDate="20260629" period="x"><OpenPositions>')
+      const chunk = '<OpenPosition accountId="U999" currency="USD" assetCategory="STK" position="1" conid="1" symbol="ABC" description="' + 'x'.repeat(1024) + '" levelOfDetail="SUMMARY"/>'
+      for (let i = 0; i < 9000; i++) res.write(chunk) // > 8MiB
+      res.end('</OpenPositions></FlexStatement></FlexStatements></FlexQueryResponse>')
+      return
+    }
+    const [fd, td] = reference.split('-')
+    res.end(statementXml({ toDate: td, trades: [tradeRow(td === '20260629' ? 'RIGHT' : 'LEFT', { tradeDate: fd })] }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const deps = { flexBaseUrl: `http://127.0.0.1:${server.address().port}`, pollIntervalMs: 0, rateLimiter: { throttle: async () => {} }, timeoutMs: 20000 }
+  const range = { from: '2026-01-01', to: '2026-06-29' } // 整 180 天
+  const split = await fetchIbFlexHistory(source, secrets, range, undefined, deps)
+  assert.deepEqual(sends, [['20260101', '20260629'], ['20260101', '20260331'], ['20260401', '20260629']])
+  assert.deepEqual(split.rows.map(r => r.externalId), ['LEFT', 'RIGHT'])
+  assert.equal(split.coverage.readTo, '2026-06-29')
+  assert.equal(split.coverage.failure, null)
+  assert.ok(split.warnings.some(w => /FLEX_WINDOW_SPLIT.*对半/.test(w.message || w)), 'the split is visible as a warning')
+  // 预算 2：整窗超限算一次、左半一次，预算用尽，右半没读——note 如实说。
+  sends.length = 0
+  const budgeted = await fetchIbFlexHistory(source, secrets, range, undefined, { ...deps, maxWindows: 2 })
+  assert.deepEqual(sends, [['20260101', '20260629'], ['20260101', '20260331']])
+  assert.deepEqual(budgeted.rows.map(r => r.externalId), ['LEFT'])
+  assert.equal(budgeted.coverage.readTo, '2026-03-31')
+  assert.equal(budgeted.coverage.failure, null)
+  assert.match(budgeted.coverage.note, /预算（2 窗）已用尽：已覆盖 2026-01-01 至 2026-03-31，2026-04-01 至 2026-06-29 未读取/)
+  // 左半读完、右半失败：左半的行保留，水位停在左半，失败原因照报。
+  sends.length = 0; mode.failRight = true
+  const broken = await fetchIbFlexHistory(source, secrets, range, undefined, deps)
+  assert.deepEqual(sends.map(w => w[0]), ['20260101', '20260101', '20260401', '20260401', '20260401', '20260401'])
+  assert.deepEqual(broken.rows.map(r => r.externalId), ['LEFT'])
+  assert.equal(broken.coverage.readTo, '2026-03-31')
+  assert.match(broken.coverage.failure.message, /错误码 1003/)
+  assert.match(broken.coverage.note, /2026-04-01 至 2026-06-29 未读取/)
+})
+
+test('短于 7 天的窗口超过 8MiB 就不再切，按「响应超过 8MiB」如实失败', async t => {
+  const http = await import('node:http')
+  let sends = 0
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/xml')
+    if (req.url.includes('/SendRequest')) { sends++; res.end(successXml('big')); return }
+    res.write('<FlexQueryResponse format="3"><FlexStatements count="1"><FlexStatement accountId="U999" fromDate="20260101" toDate="20260107" period="x"><OpenPositions>')
+    const chunk = '<OpenPosition accountId="U999" currency="USD" assetCategory="STK" position="1" conid="1" symbol="ABC" description="' + 'x'.repeat(1024) + '" levelOfDetail="SUMMARY"/>'
+    for (let i = 0; i < 9000; i++) res.write(chunk)
+    res.end('</OpenPositions></FlexStatement></FlexStatements></FlexQueryResponse>')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const deps = { flexBaseUrl: `http://127.0.0.1:${server.address().port}`, pollIntervalMs: 0, rateLimiter: { throttle: async () => {} }, timeoutMs: 20000 }
+  await assert.rejects(fetchIbFlexHistory(source, secrets, { from: '2026-01-01', to: '2026-01-07' }, undefined, deps), /超过 8MiB/)
+  assert.equal(sends, 1)
+})
+
+test('历史读取的总超时随请求预算增长并有封顶（封顶低于外层 600 秒的中止时限）', () => {
+  // 实测一窗约 13–16 秒：固定 180 秒只够 5 窗里最顺的情况，一次退让或对半切就会撞上「请求超时」。
+  assert.equal(historyTimeoutMs(1, 180000), 180000)
+  assert.equal(historyTimeoutMs(5, 180000), 420000)
+  assert.equal(historyTimeoutMs(10, 180000), 570000)
+  assert.equal(historyTimeoutMs(64, 180000), 570000)
 })
 
 test('history fails when the selected account is not in the report or the config is invalid', async () => {
