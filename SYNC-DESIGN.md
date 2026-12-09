@@ -43,7 +43,7 @@ flowchart LR
 
 ## 限制与权衡
 
-- 资金与持仓的负数、融资、衍生品以及部分多通道场景当前会拒绝，优先避免组合总额失真。IB 当前限现金现货账户；Longport 多通道现金不能唯一归属时拒绝。
+- 股票 / 基金的负数量（空头、杠杆）、衍生品以及部分多通道场景当前会拒绝，优先避免组合总额失真。**IB Flex 通道的现金例外**：保证金 / 融资负债按**真实负数**入账，现金合计就是净值（含融资负债），总资产相应下降是预期口径而不是错误数据——快照层与账本层都只为 `assetClass: cash` 放行负数量。IB Client Portal Gateway 通道仍限现金现货账户、`cashbalance` 为负照旧拒绝（两条通道口径不同，见 DATA-MODEL.md）；Longport 多通道现金不能唯一归属时拒绝。
 - 长桥提供两种原生接入：官方 MCP（transport `mcp`，授权码兑换 Bearer Token，MCP 地址可自定义，默认官方端点；凭据存 `mcpToken`）与 OpenAPI SDK（transport `native`，App Key/Secret/AccessToken）。来源身份包含通道与（MCP 时）自定义端点；同一长桥账户可用不同接入方式并存。MCP 快照合并 stock_positions/fund_positions/account_balance 并用 quote 批量补现价（失败按成本估值并告警）；SDK 股票持仓接口不含现价，本版不额外订阅行情。0.5.0 的历史回补单独读取同花顺资金流水、富途/长桥官方成交（SDK 与 MCP 路径均支持，MCP 另含资金流水）或账单文件，预览确认后归档，不通过快照路径回放持仓。IB 当前使用文件回补；具体边界、去重与证据见 HISTORY-DESIGN.md。
 - 富途同样支持两种接入：官方 MCP（transport `mcp`，浏览器 OAuth 2.1 动态注册 + PKCE + 本地回环回调，凭据存 `mcpToken`/`refreshToken`/`clientId`，MCP 地址可自定义，默认 mcp.futunn.com）与本机 OpenD（transport `native`）。来源身份按 `brokerAccountId`（MCP 为 `acc_id`）区分；`currency` 在 MCP 下为可选，仅用于无标的资金流水的币种归属。MCP 快照合并 account_positions（含现价）与按币种的 account_funds（余额）；多币种资产总额不做汇率折算、只告警省略合计。历史回补 MCP 读取 account_fills_history（按市场分页）+ account_cash_logs（资金流水），无符号时按资金币种或多市场推断并告警。
 - 两个 JSON 文件各自原子写，非跨文件数据库事务。极端崩溃可能让状态落后于已保存持仓，下轮全量读取修复。密钥与配置需一起备份并按用户权限保护。

@@ -225,6 +225,28 @@ test('merged rows flag mixed currencies and holdings without a price', () => {
   assert.ok(text.includes('苹果 AAPL.US'), 'display code is used in the table')
 })
 
+test('negative cash rows render the real negative quantity and market value, never flipped to positive', () => {
+  const { Holdings } = makeHoldings()
+  const state = {
+    ledger: {
+      baseCurrency: 'CNY',
+      fx: { CNY: 1, USD: 8 },
+      accounts: [{ id: 'a1', name: 'IBKR' }],
+      instruments: [{ id: 'c1', symbol: 'USD.CASH', name: 'USD cash', market: 'CASH', assetClass: 'cash', currency: 'USD' }],
+      holdings: [{ id: 'h1', accountId: 'a1', instrumentId: 'c1', qty: -99.5, avgCost: 1, currency: 'USD', manualPrice: null, sourcePrice: 1 }],
+    },
+  }
+  const tree = Holdings({ t: theme, state, call: async () => ({ ok: true }), busy: false })
+  const rows = []
+  walk(tree, (node) => { if (node.type === 'tr' && textOf(node).includes('USD cash')) rows.push(textOf(node)) })
+  assert.equal(rows.length, 1)
+  // 数量与市值都带负号：现金负债就是负的，界面不取绝对值、不当 0。
+  assert.ok(rows[0].includes('-99.5'), rows[0])
+  assert.ok(rows[0].includes('-796'), rows[0])
+  // 分组小计同样是负数。
+  assert.ok(textOf(tree).includes('-796'), 'the cash group subtotal keeps the negative sign')
+})
+
 // 入库核验：待确认标的有独立面板，且绝不与已确认的同代码标的合并成一行。
 const pendingFixture = () => ({
   ledger: {

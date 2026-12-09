@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createSyncService,mergeSnapshot,snapshotContentHash,sourceStore} from './sync.mjs'
 import {fetchLongbridgeSnapshot} from './brokers-sdk.mjs'
-import {applyOp} from './store.mjs'
+import {applyOp,summarize} from './store.mjs'
 const row=(symbol='00700',extra={})=>({symbol,name:'测试标的',market:'HK',assetClass:'stock',currency:'HKD',qty:100,avgCost:300,manualPrice:400,...extra})
 const snapshot=(holdings=[row()],extra={})=>({holdings,complete:true,warnings:[],queriedAt:'2026-11-07T00:00:00Z',uploadedAt:null,quoteDate:null,...extra})
 function setup(extra={}) {
@@ -289,6 +289,23 @@ test('core reconciliation warns on mismatching totals and cash, skips matching a
  r=mergeSnapshot(db,src,snapshot([row(),cash],{sourceTotals:{cash:500}}))
  assert.deepEqual(warningsOf(r),[])
 })
+// 端到端：快照里的负现金（融资负债）要穿过 normalizeSnapshot → holding.upsert → summarize
+// 三层的现金放行，账本里就是负数，且把旧的正余额就地覆盖（不是「跳过不写」）。
+test('negative cash in a snapshot is merged as a real liability, overwrites the old positive row and lowers the total',()=>{
+ const f=setup(),db=f.db(),src={id:'s',accountId:'a'}
+ const cash=q=>({symbol:'CASH:USD',name:'USD cash',market:'CASH',assetClass:'cash',currency:'USD',qty:q,avgCost:1,manualPrice:1})
+ let merged=mergeSnapshot(db,src,snapshot([row(),cash(100)])).ledger
+ assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,100)
+ const positive=summarize(merged).totalValueBase
+ merged=mergeSnapshot(merged,src,snapshot([row(),cash(-99.5)])).ledger
+ assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,-99.5,'the negative balance replaces the stale positive row')
+ assert.equal(summarize(merged).totalValueBase, positive - 199.5*7, 'total value drops by the liability (1 USD = 7 CNY in this fixture)')
+ // 再同步一次同一份负数快照：不重复建行、不报错。
+ merged=mergeSnapshot(merged,src,snapshot([row(),cash(-99.5)])).ledger
+ assert.equal(merged.holdings.filter(h=>h.currency==='USD').length,1)
+ assert.equal(merged.holdings.find(h=>h.currency==='USD').qty,-99.5)
+})
+
 test('invalid snapshot and unmanaged conflicts leave original ledger intact',()=>{
  const src={id:'s',accountId:'a'},db=setup().db()
  applyOp(db,'holding.upsert',{...row(),accountId:'a'})

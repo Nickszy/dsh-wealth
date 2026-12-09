@@ -91,6 +91,68 @@ test('holding and price validation rejects invalid, negative, blank, nonfinite a
   assert.equal(db.holdings[0].manualPrice, null)
 })
 
+// 现金行是「余额」，允许负数量（保证金/融资负债按真实负数入账）；股票/基金等的负数量
+// 仍是空头/杠杆，继续拒绝。类别以解析出的标的为准：payload 自称 cash 不能给股票开后门。
+test('holding.upsert allows negative quantities only for cash, judged by the resolved instrument', () => {
+  const db = fixture()
+  const cash = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'CASH:USD', market: 'CASH', assetClass: 'cash', currency: 'USD', qty: -99.5, avgCost: 1, manualPrice: 1 }).holding
+  assert.equal(cash.qty, -99.5)
+  assert.equal(db.instruments.find((i) => i.id === cash.instrumentId).assetClass, 'cash')
+  // 已归档的现金标的继续接受负数（再次同步时按余额覆盖）。
+  assert.equal(applyOp(db, 'holding.upsert', { holding: { id: cash.id, accountId: 'a', instrumentId: cash.instrumentId, qty: '-1234.56' } }).holding.qty, -1234.56)
+  // 股票负数量仍然拒绝，文案保持原样；账本不被写入。
+  const stock = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'TEST', market: 'US', qty: 10, avgCost: 2 }).holding
+  assert.throws(() => applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'TEST', market: 'US', qty: -1 }), (e) => e.code === 'bad-request' && /qty 必须是有限非负数/.test(e.message))
+  assert.equal(stock.qty, 10)
+  assert.throws(() => applyOp(db, 'holding.upsert', { holding: { id: stock.id, accountId: 'a', instrumentId: stock.instrumentId, qty: -1 } }), (e) => e.code === 'bad-request' && /qty 必须是有限非负数/.test(e.message))
+  // payload 自称 cash 但解析到已存在的股票标的：按标的类别拒绝，不被 payload 骗过去。
+  assert.throws(() => applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'TEST', market: 'US', assetClass: 'cash', qty: -1 }), (e) => e.code === 'bad-request' && /qty 必须是有限非负数/.test(e.message))
+  // import.holdings 走同一条 holding.upsert：批量导入的现金负数同样入库。
+  const imported = applyOp(db, 'import.holdings', { rows: [{ accountId: 'a', symbol: 'CASH:HKD', market: 'CASH', assetClass: 'cash', currency: 'HKD', qty: -5, avgCost: 1, manualPrice: 1 }] })
+  assert.equal(imported.holdings[0].qty, -5)
+  // 旧账本里未归一的大写类别（assetClass: 'CASH'）按现金处理，别让旧数据把负现金拒之门外。
+  const legacy = { id: 'INS_LEGACY_CASH', symbol: 'CASH:EUR', name: 'EUR cash', market: 'CASH', assetClass: 'CASH', currency: 'EUR', createdAt: '2026-01-01T00:00:00Z' }
+  db.instruments.push(legacy)
+  assert.equal(applyOp(db, 'holding.upsert', { accountId: 'a', instrumentId: legacy.id, qty: -7.5 }).holding.qty, -7.5)
+  // 交易数量不是余额：trade.add 对现金标的同样要求正数（本次不动交易路径）。
+  assert.throws(() => applyOp(db, 'trade.add', { accountId: 'a', symbol: 'CASH:HKD', market: 'CASH', assetClass: 'cash', currency: 'HKD', side: 'sell', qty: -5, price: 1, date: '2026-11-06' }), (e) => e.code === 'bad-request')
+})
+
+test('summary values negative cash at qty × price and never calls it an invalid valuation', () => {
+  const db = fixture()
+  const before = summarize(db)
+  assert.equal(before.totalValueBase, 0)
+  // 一条 99.5 美元的现金负债（1 USD = 8 CNY）→ 总资产下降 796，成本同比为负、盈亏仍为 0。
+  const cash = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'CASH:USD', market: 'CASH', assetClass: 'cash', currency: 'USD', qty: -99.5, avgCost: 1, manualPrice: 1 }).holding
+  const summary = summarize(db)
+  assert.equal(summary.totalValueBase, -796)
+  assert.equal(summary.totalCostBase, -796)
+  assert.equal(summary.totalPnlBase, 0)
+  assert.equal(summary.excludedCount, 0)
+  assert.ok(!summary.warnings.some((w) => w.code === 'invalid-valuation'), JSON.stringify(summary.warnings))
+  assert.equal(summary.holdingsWithoutCost, before.holdingsWithoutCost)
+  const cashClass = summary.assetClasses.find((c) => c.assetClass === 'cash')
+  assert.equal(cashClass.valueBase, -796)
+  assert.equal(summary.currencies.find((c) => c.currency === 'USD').valueBase, -796)
+  assert.equal(summary.accounts.find((a) => a.accountId === 'a').valueBase, -796)
+  // 现金不能触发「按成本估算现价」提示（它有真实单价 1），也没有「成本未知」。
+  assert.ok(!summary.warnings.some((w) => w.code === 'cost-estimate-price' && w.holdingId === cash.id))
+  // 与股票混排：现金负债冲减总资产，股票照常计。
+  applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'TEST', market: 'US', qty: 10, avgCost: 2, manualPrice: 3 })
+  const mixed = summarize(db)
+  assert.equal(mixed.totalValueBase, -796 + 240)
+  assert.equal(mixed.excludedCount, 0)
+  // 旧账本里未归一的大写类别（assetClass: 'CASH'）同样按现金估值，不被当成 invalid-valuation。
+  db.instruments.push({ id: 'INS_LEGACY_CASH', symbol: 'CASH:EUR', name: 'EUR cash', market: 'CASH', assetClass: 'CASH', currency: 'EUR', createdAt: '2026-01-01T00:00:00Z' })
+  db.holdings.push({ id: 'POS_LEGACY', accountId: 'a', instrumentId: 'INS_LEGACY_CASH', qty: -2, avgCost: 1, currency: 'EUR', manualPrice: 1 })
+  assert.equal(summarize(db).totalValueBase, -796 + 240 - 20)
+  db.holdings = db.holdings.filter((h) => h.id !== 'POS_LEGACY')
+  // 非现金的负数量（历史/脏数据）仍是 invalid-valuation，现金的负数不再被排除。
+  db.holdings.push({ id: 'POS_BAD', accountId: 'a', instrumentId: cash.instrumentId, qty: Number.NaN, avgCost: 1, currency: 'USD', manualPrice: 1 })
+  const broken = summarize(db)
+  assert.deepEqual(broken.excludedHoldings.map((h) => [h.holdingId, h.reason]), [['POS_BAD', 'invalid-valuation']])
+})
+
 test('trade validates side, positive quantity, price, fee and date before recording', () => {
   for (const extra of [{ side: 'SELL' }, { side: null }, { qty: 0 }, { qty: -1 }, { qty: '' }, { qty: Infinity }, { price: -1 }, { price: true }, { fee: -1 }, { date: '2026-02-30' }]) {
     const db = fixture()

@@ -497,20 +497,20 @@ function isBaseSummaryRow(row) {
   const lod = String(row.levelOfDetail ?? '').trim().toLowerCase()
   return BASE_SUMMARY_CURRENCIES.has(code) || lod === BASE_SUMMARY_LOD
 }
-/** 现金汇总行 → { holding } 或 { negative: 币种 }。
- * 负现金（保证金账户的融资负债）不能作为持仓行入库（schema 的 qty 不接受负数），
- * 所以逐币种排除，由调用方汇总成一条 degraded 警告。 */
+/** 现金汇总行 → 现金持仓行（qty 即期末余额，可为负）。
+ * 保证金账户的负现金是融资负债，按真实负数入账：现金合计就是净值（含融资负债），
+ * 总资产相应下降是预期口径。快照层只对 assetClass='cash' 放行负数（store.mjs
+ * holding.upsert 与 snapshot-schema.mjs 同口径），股票空头另议。 */
 function cashRow(row, account) {
   if (!plain(row)) fail('IB Flex 现金汇总行格式无效')
   const code = currency(String(row.currency ?? '').trim())
   // 多账户查询下汇总行必须带账户号且一致，避免把别的账户现金记进本账户。
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 现金汇总行账户与所选账户不一致')
   const ending = numeric(row.endingCash, '期末现金 endingCash')
-  if (ending < 0) return { negative: code }
-  // ending 可能是 -0：`-0 < 0` 为 false，会漏过上面那条排除判断并以 qty=-0 入库。
-  // 数值上等于 0，但 Object.is(-0, 0) 为 false，会让按值比对的对账逻辑别扭——归一化成 +0。
+  // ending 可能是 -0：数值上等于 0，但 Object.is(-0, 0) 为 false，会让按值比对的对账逻辑别扭
+  // ——归一化成 +0（schema 层的 quantity() 是第二道闸，两处都归一化）。
   const balance = ending === 0 ? 0 : ending
-  return { holding: { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` } }
+  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` }
 }
 export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async (run, settings) => {
@@ -537,37 +537,27 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     const cashRows = CASH_ROW_TAGS.map(tag => statement.rows[tag]).find(rows => rows.length) ?? []
     for (const row of cashRows) {
       if (isBaseSummaryRow(row)) continue // 折算汇总行不是真币种，跳过
-      const { holding, negative } = cashRow(row, account)
-      if (negative) { negativeCash.push(negative); continue }
+      const holding = cashRow(row, account)
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 现金存在重复币种行；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
+      if (holding.qty < 0) negativeCash.push(holding.currency)
     }
-    // 同一币种既有正行又有负行时，正行已经入库，再说「该币种已排除」就是假话：
-    // 只报真正被排除掉的币种（有正行就没被排除）。
-    const keptCurrencies = new Set(holdings.filter(h => h.assetClass === 'cash').map(h => h.currency))
-    const excluded = [...new Set(negativeCash)].filter(code => !keptCurrencies.has(code)).sort()
-    // 负现金是保证金/融资负债，本次不记成负债：逐币种排除并明确点名。
-    // 文案不要命中 isAuthFailure 的认证措辞（不写凭据/授权类字眼）。
-    // 这条警告必须排在「空结果」判断之前：整个账户只有一笔负现金时，真实原因是
-    // 这笔钱按约定被排除，而不是 Query ID 配错——不能让空结果文案把方向带偏。
-    if (excluded.length) {
-      warnings.push({
-        code: 'FLEX_NEGATIVE_CASH_EXCLUDED',
-        severity: 'degraded',
-        message: `现金余额为负的币种已排除（${excluded.join('、')}）：保证金/融资负债未计入，现金总额不含这些币种`,
-      })
+    // 负现金是保证金/融资负债，按真实负数入账（现金合计即净值），逐币种点名是哪几个。
+    // 数据是完整的（负数也是真实读到的），所以是 info 而不是 degraded；文案不要命中
+    // isAuthFailure 的认证措辞（不写凭据/授权类字眼）。
+    if (negativeCash.length) {
+      warnings.push(infoWarning('NEGATIVE_CASH_INCLUDED', `现金余额为负的币种已按负债计入（${[...new Set(negativeCash)].sort().join('、')}）：现金合计为净值（含融资负债），总资产相应下降`))
     }
-    if (!holdings.length) fail(`IB Flex 报表没有返回任何持仓或现金${excluded.length ? `（负现金 ${excluded.join('、')} 已按约定排除）` : ''}；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产`)
+    if (!holdings.length) fail('IB Flex 报表没有返回任何持仓或现金；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产')
     // Flex 是日终数据：quoteDate 用报告期末日，并用 info 级警告明示非实时。
     warnings.push({ code: 'FLEX_EOD_DATA', severity: 'info', message: `Flex 报表为日终数据（截至 ${toDate}），非实时` })
     return {
       holdings,
-      // 现金段仍标 full：被排除的币种是「报表明确说是负的」，不是「读不到」。
-      // sync.mjs 的 prunable() 只在 full 段删除已消失持仓，所以上次同步的正余额会被删掉——这正是想要的：
-      // 该币种现在是负数，留着旧的正余额是把一个已知错误的正数继续写在账本里（实测误差 599.5，
-      // 删除后误差 99.5），与 SYNC-DESIGN「不填零」同一取向：宁可不记，也不记错。
-      // （brokers-sdk 在读不到现金时标 partial 不删旧行，那是「未知」，与「已知为负」不同。）
+      // 现金段保持 full：每个币种行的期末余额都读到了（负数也是真实读到的，按负债入账），
+      // 不是「读不到」。sync.mjs 的 prunable() 只在 full 段删除已消失持仓；改标 partial
+      // 会把已消失的正余额旧行留在账本里，与「不填零」同一取向冲突。
+      // （brokers-sdk 在读不到现金时标 partial 不删旧行，那是「未知」，与这里「已知」不同。）
       coverage: { stock: 'full', fund: 'full', cash: 'full' },
       warnings,
       queriedAt: new Date(deps.now?.() ?? Date.now()).toISOString(),

@@ -5,7 +5,44 @@
 ## [Unreleased]
 
 ### Fixed
+- **IBKR Flex 的负现金按真实负数入账（现金合计即净值），不再逐币种排除**：负责人定调「记成负的，是啥就是啥」。
+  #26 的做法是「schema 的 `qty` 不接受负数 → 逐币种排除 + 一条 `degraded` 警告」：现金为负的币种被从账本里
+  拿掉，`totalValueBase` 少算了融资负债（实测 SEK / USD 两个负币种），现金合计既不等于净值、也不再等于
+  Portal 里的期末余额——数字是「故意记错」的。现在三层同时只为 **`assetClass: 'cash'`** 的行放行负数量，
+  其余类别（股票 / 基金 / ETF / 债券 / 加密 / 其他）的负数量仍拒绝（空头与杠杆另议）：
+  ① `snapshot-schema.mjs` 新增 `quantity()`（持仓行与成交行共用），现金行允许负（只要求有限数）、
+  其余仍是 `qty must be finite and nonnegative`，并把 `-0` 归一化成 `+0`；② `store.mjs` 的 `holding.upsert`
+  改成**先 `resolveInstrument` 再校验 qty**，现金类走 `signed:true`（类别以解析出的标的为准，payload 自称
+  `assetClass: 'cash'` 骗不到已存在的股票标的；类别比较大小写不敏感，旧账本里未归一的大写 `CASH` 仍按现金），
+  负数非现金仍是 `qty 必须是有限非负数`；`summarize()` 里
+  现金行的 qty 也改成只要求有限数——`valueBase = qty × price × rate` 自然为负，`totalValueBase` /
+  `assetClasses[cash]` / `currencies[币种]` 相应下降，**总资产变少是预期效果、不是 bug**，也不产生
+  `invalid-valuation` 排除、不影响 `holdingsWithoutCost`；③ `ib-flex.mjs` 删掉 `cashRow()` 的负余额排除与
+  `FLEX_NEGATIVE_CASH_EXCLUDED` 整套，负余额直接产出负数现金持仓，整份快照只推**一条 `info`** 警告
+  `NEGATIVE_CASH_INCLUDED`（「现金余额为负的币种已按负债计入（SEK、USD）：现金合计为净值（含融资负债），
+  总资产相应下降」），`coverage.cash` 保持 `full`（负数也是真实读到的），同一币种两行现金仍是
+  `重复币种行` 整份拒绝（明细口径每币种只有一行，相加或挑一行都是猜）。**交易数量不是余额**：
+  `trade.add` / `historyEvent.add` 的 `positive:true` 与 `importer.mjs` 的文件导入都不动。
+  `ib-client.mjs`（Gateway）也不动——它的 ledger `cashbalance` 为负仍按「不得为负」拒绝，那是另一条通道
+  （只支持现金现货账户），差异写进 DATA-MODEL.md / SYNC-DESIGN.md / README.md。
+  改动仅限 `snapshot-schema.mjs` / `store.mjs` / `ib-flex.mjs` + 三份文档 + 测试（`client.js` **未改**：
+  现金行的 `qtyText` 与 `fmtMoney(市值)` 本来就不取绝对值，负数照原样显示——新增一条前端用例把这一点钉住）；
+  未动账本历史数据、调度与其它连接器。
+  新增 5 条用例（schema：现金负数通过、六种类别仍拒绝、`-0`→`+0`；store：现金负数入库、股票仍拒绝、
+  payload 类别骗不过已有标的；store：汇总按 `qty × rate` 下降且无 `invalid-valuation`；sync：端到端负现金
+  覆盖旧正余额；前端：负现金行不取绝对值），并把 2 条既有的负现金用例改写为「按负数入账」口径
+  （真实报文形状 10 条持仓全在、两条为负、恰好一条 info、`coverage.cash='full'`、无排除码）。
+  变异验证（逐个改回旧逻辑，对应用例必须失败，均为实跑结果）：schema 去掉现金放行 → 4 条失败
+  （connectors 1 + ib-flex 3）；schema 去掉 `-0` 归一化 → 1 条失败；store `holding.upsert` 去掉现金放行 →
+  3 条失败（store 2 + sync 1）；`summarize()` 恢复全类别非负 → 2 条失败（store 1 + sync 1）；
+  ib-flex 恢复「负现金排除 + degraded」→ 3 条失败（含两条验收用例）；store 改用 payload 的 `assetClass` 判类 →
+  1 条失败；store 现金判断改成大小写敏感（旧账本里的大写 `CASH` 就不算现金）→ 2 条失败；
+  前端把现金数量取绝对值 → 1 条失败。全量 `node --test`：902 条、18 条失败；失败集合与 main 基线
+  （897 条、18 条失败）逐条相同（都是既有的预览服务 / 授权路由 / 登录流程类用例，与本次改动无关）。
 - **IBKR Flex 的几处边界：负现金文案不再自相矛盾、空串字段不再拼出无名报错、`-0` 现金归一化成 `+0`**：
+  > 注：本条的 ① ② 描述的是**已经被取代**的行为——上一条 [Unreleased]「负现金按真实负数入账」删掉了
+  > `FLEX_NEGATIVE_CASH_EXCLUDED` 整套（负余额不再排除，也就没有「已排除」文案可自相矛盾，负现金账户
+  > 也不会再落「空结果」报错）。③ ④（空串字段、`-0` 归一化）仍然有效。
   #21 合并后代码评审复现出 4 处边界缺陷，现在补齐。① **同一币种既有负行又有正行**：正行已入库，
   `FLEX_NEGATIVE_CASH_EXCLUDED` 却把这个币种也写进「已排除」，文案与快照互相矛盾——现在只点名**真正被排除**
   的币种（有正行即未排除）。② **整个账户只有一笔负现金、没有任何持仓**：先命中的是「没有返回任何持仓或现金」，
@@ -77,8 +114,9 @@
   只有 `SymbolSummary` 这类聚合度更高的口径才拒绝；⑤ 现金章节标签是 **`CashReport > CashReportCurrency`**
   （`CurrencySummary` 保留为别名），此前找错标签导致现金行 **0 条**、快照静默只剩持仓；⑥ 现金首行是
   `currency="BASE_SUMMARY" levelOfDetail="BaseCurrency"` 的**折算汇总**，不是真币种，现在跳过不记账、不告警。
-  **负现金（保证金账户融资负债）不再整轮失败**：schema 的 `qty` 不接受负数，故逐币种排除并在快照里给一条
-  `degraded` 警告 `FLEX_NEGATIVE_CASH_EXCLUDED`，文案点名是哪几个币种、说明「保证金/融资负债未计入，
+  **负现金（保证金账户融资负债）不再整轮失败**（后续版本已改为按真实负数入账，见 [Unreleased] 第一条）：
+  当时 schema 的 `qty` 不接受负数，故逐币种排除并在快照里给一条 `degraded` 警告
+  `FLEX_NEGATIVE_CASH_EXCLUDED`，文案点名是哪几个币种、说明「保证金/融资负债未计入，
   现金总额不含这些币种」，其余正现金币种与全部持仓照常出快照；该文案刻意不含「凭据/授权」类措辞，
   不会被 `isAuthFailure` 误判成需要重新授权。顺带修好历史回补的成交 LoD：真实值是 **`EXECUTION`**（单数、大写），
   此前只认 `Executions` 把所有成交当「非逐笔」跳过。测试夹具已改为**真实报文形状**并新增验收用例，
@@ -159,7 +197,7 @@
   遇 DTD/CDATA/未知实体/标签不配对一律拒绝；响应沿用 8MiB 上限不截断。
   **快照**：OpenPositions（LoD=Positions）+ Cash Report 期末现金 → 股票/ETF/基金 + CASH:XXX
   多币种现金（口径对齐 Gateway 通道、跨币种不加总），quoteDate 用报告期末日并标注
-  「日终数据、非实时」；期权/期货/债券/空头/负现金（杠杆）fail-closed。
+  「日终数据、非实时」；期权/期货/债券/空头 fail-closed（负现金当时也 fail-closed，后续版本已改为按真实负数入账，见 [Unreleased] 第一条）。
   **历史**：Trades=Executions 成交（订单/批次汇总与撤销行跳过并告警）+ Cash Transactions
   （出入金/分红/利息/费税，未知类型 other+告警）+ Corporate Actions（拆股/送股等留档不改账），
   externalId 用 tradeID/transactionID 跨窗口去重；单请求窗口 ≤365 天，更长范围分段拆窗、

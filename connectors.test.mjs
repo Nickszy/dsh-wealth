@@ -30,6 +30,37 @@ test('normalizer rejects missing required values, shorts, duplicates and invalid
     const raw = canonical(); mutate(raw); assert.throws(() => normalizeSnapshot(raw))
   }
 })
+test('only cash rows may carry a negative quantity: financing debt is a real negative balance', () => {
+  const cashRow = (extra = {}) => ({
+    symbol: 'CASH:USD', name: 'USD cash', market: 'CASH', assetClass: 'cash', currency: 'USD', qty: -99.5, avgCost: 1, manualPrice: 1, ...extra,
+  })
+  const cash = { ...canonical(), holdings: [cashRow()] }
+  const normalized = normalizeSnapshot(cash)
+  assert.equal(normalized.holdings[0].qty, -99.5, 'negative cash must survive normalization unchanged')
+  // 字符串写法同样接受（各适配器会用字符串传数）。
+  assert.equal(normalizeSnapshot({ ...cash, holdings: [cashRow({ qty: '-1234.56' })] }).holdings[0].qty, -1234.56)
+  // 类别大小写不敏感：identity() 已把 assetClass 归一成小写。
+  assert.equal(normalizeSnapshot({ ...cash, holdings: [cashRow({ assetClass: 'CASH' })] }).holdings[0].qty, -99.5)
+  // 其它类别仍是空头/杠杆，整份拒绝（股票/基金/ETF/债券/加密/其他一个都不放行）。
+  for (const assetClass of ['stock', 'fund', 'etf', 'bond', 'crypto', 'other']) {
+    const raw = { ...canonical(), holdings: [cashRow({ assetClass, symbol: 'SHORT', market: 'US' })] }
+    assert.throws(() => normalizeSnapshot(raw), /qty must be finite and nonnegative/, assetClass)
+  }
+  // 现金行也只是放宽符号：非有限值仍然拒绝。
+  for (const qty of ['abc', '', ' ', Infinity, NaN, true, [], null]) {
+    assert.throws(() => normalizeSnapshot({ ...cash, holdings: [cashRow({ qty })] }), undefined, String(qty))
+  }
+  // -0 归一化成 +0（现金与非现金都一样），Object.is 不再区分。
+  for (const assetClass of ['cash', 'stock']) {
+    const row = normalizeSnapshot({ ...canonical(), holdings: [cashRow({ assetClass, symbol: 'Z', market: 'US', qty: assetClass === 'cash' ? -0 : '-0' })] }).holdings[0]
+    assert.equal(row.qty, 0, assetClass)
+    assert.ok(!Object.is(row.qty, -0), `${assetClass} qty must be +0, not -0`)
+  }
+  // 成交行同一规则：现金类允许负数量，其它类别拒绝（不另立口径）。
+  const trade = { symbol: 'CASH:USD', name: 'USD cash', market: 'CASH', assetClass: 'cash', currency: 'USD', qty: -5, price: 1, date: '2026-11-06', side: 'sell' }
+  assert.equal(normalizeSnapshot({ ...canonical(), trades: [trade] }).trades[0].qty, -5)
+  assert.throws(() => normalizeSnapshot({ ...canonical(), trades: [{ ...trade, assetClass: 'stock', symbol: 'AAPL', market: 'US' }] }), /qty must be finite and nonnegative/)
+})
 test('optional trades validate identity, numbers, dates and external IDs, strip unrelated fields', () => {
   const raw = canonical(); raw.trades = [{ ...raw.holdings[0], side: 'buy', price: '11', date: '2026-11-06', fee: '1', secret: 'remove' }]
   const result = normalizeSnapshot(raw)

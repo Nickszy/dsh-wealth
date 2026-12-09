@@ -258,25 +258,33 @@ test('acceptance: a report in the real Flex shape goes end to end (snapshot, acc
     return fn(undefined, { pollIntervalMs: 0, maxPolls: 2, sleep: async () => {}, rateLimiter: { throttle: async () => {} }, request: async () => (n++ === 0 ? control : realShaped) })
   }
   const raw = await run((_s, deps) => fetchIbFlexSnapshot(source, secrets, undefined, deps))
-  // 6 → 2 个持仓 + 2 个正现金币种（HKD/SGD）；SEK/USD 负现金逐条排除，BASE_SUMMARY 不生成现金行。
+  // 6 → 2 个持仓 + 4 个现金币种：HKD/SGD 为正，SEK/USD 是融资负债、按真实负数入账；BASE_SUMMARY 不生成现金行。
   // 这份夹具的 listingExchange 是脱敏占位值（V1362 / V1612），不在交易所表里 → 按币种兜底判市场。
-  assert.deepEqual(raw.holdings.map(h => [h.symbol, h.market, h.assetClass, h.currency]), [
-    ['AAA1354', 'HK', 'stock', 'HKD'], ['AAA1604', 'US', 'stock', 'USD'],
-    ['CASH:HKD', 'CASH', 'cash', 'HKD'], ['CASH:SGD', 'CASH', 'cash', 'SGD'],
+  assert.deepEqual(raw.holdings.map(h => [h.symbol, h.market, h.assetClass, h.currency, h.qty]), [
+    ['AAA1354', 'HK', 'stock', 'HKD', 1234.56], ['AAA1604', 'US', 'stock', 'USD', 1234.56],
+    ['CASH:HKD', 'CASH', 'cash', 'HKD', 1234.56], ['CASH:SEK', 'CASH', 'cash', 'SEK', -1234.56],
+    ['CASH:SGD', 'CASH', 'cash', 'SGD', 1234.56], ['CASH:USD', 'CASH', 'cash', 'USD', -1234.56],
   ])
   assert.equal(raw.quoteDate, '2026-12-07')
-  const negative = raw.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED')
-  assert.equal(negative.severity, 'degraded')
-  assert.match(negative.message, /SEK/)
-  assert.match(negative.message, /USD/)
-  assert.ok(!isAuthFailure(negative.message))
+  // 负数也是真实读到的期末余额：现金段保持 full，不是 partial。
+  assert.deepEqual(raw.coverage, { stock: 'full', fund: 'full', cash: 'full' })
+  const negative = raw.warnings.filter(w => w.code === 'NEGATIVE_CASH_INCLUDED')
+  assert.equal(negative.length, 1, 'one info warning for all negative currencies, not one per currency')
+  assert.equal(negative[0].severity, 'info')
+  assert.match(negative[0].message, /SEK/)
+  assert.match(negative[0].message, /USD/)
+  assert.match(negative[0].message, /净值/)
+  assert.ok(!isAuthFailure(negative[0].message))
+  assert.ok(!raw.warnings.some(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED'), 'negative cash is recorded as a liability, never excluded')
   // 全量跑一遍共享契约：真实形状也必须能过 schema 归一化。
   const normalized = assertSnapshotContract(raw, { complete: true })
   assert.equal(normalized.quoteDate, '2026-12-07')
-  assertWarningSeverity(normalized, 'FLEX_NEGATIVE_CASH_EXCLUDED', 'degraded')
+  assertWarningSeverity(normalized, 'NEGATIVE_CASH_INCLUDED', 'info')
   assertWarningSeverity(normalized, 'FLEX_EOD_DATA', 'info')
   assertWarningSeverity(normalized, 'MARKET_INFERRED_FROM_CURRENCY', 'info')
   assert.deepEqual(normalized.holdings.filter(h => h.assetClass !== 'cash').map(h => [h.symbol, h.market]), [['AAA1354', 'HK'], ['AAA1604', 'US']])
+  // 负现金原样穿过 schema（归一化不翻正、不丢行）。
+  assert.deepEqual(normalized.holdings.filter(h => h.assetClass === 'cash').map(h => [h.currency, h.qty]), [['HKD', 1234.56], ['SEK', -1234.56], ['SGD', 1234.56], ['USD', -1234.56]])
   // 这两条持仓是 SUMMARY 口径：报文里的 costBasisPrice 不管写什么都不能当成本采信。
   assertWarningSeverity(normalized, 'COST_UNAVAILABLE_SUMMARY_LOD', 'info')
   assert.equal(raw.warnings.filter(w => w.code === 'COST_UNAVAILABLE_SUMMARY_LOD').length, 1)
@@ -493,7 +501,9 @@ test('cash rows come from CashReportCurrency; the BASE_SUMMARY/BaseCurrency roll
   await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, only.deps), /没有返回任何持仓或现金/)
 })
 
-test('negative cash (margin financing) is dropped per currency with a degraded warning naming them, never an auth failure', async () => {
+// 负现金（保证金账户的融资负债）按真实负数入账：现金合计就是净值（含融资负债），
+// 总资产相应下降是预期口径。只有现金行允许负数，股票空头仍在 position() 里整份失败（见 fail-closed 用例）。
+test('negative cash (margin financing) is recorded as a real negative balance with one info warning naming the currencies', async () => {
   const f = fixture({
     statement: statementXml({
       positions: [openPosition(111)],
@@ -501,37 +511,54 @@ test('negative cash (margin financing) is dropped per currency with a degraded w
     }),
   })
   const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
-  // 正现金币种和全部持仓照常出快照；负现金币种逐条排除。
-  assert.deepEqual(raw.holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.qty]), [['CASH:HKD', 500]])
+  // 全部币种都在，负的两个按负数入账（-0 除外，另有专门用例）。
+  assert.deepEqual(raw.holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.qty]), [
+    ['CASH:HKD', 500], ['CASH:SEK', -1234.56], ['CASH:USD', -99.5],
+  ])
   assert.deepEqual(raw.holdings.filter(h => h.assetClass !== 'cash').map(h => h.externalId), ['IBKR:111'])
-  const warning = raw.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED')
-  assert.ok(warning, 'excluding negative cash must be reported')
-  assert.equal(warning.severity, 'degraded')
-  assert.match(warning.message, /SEK/)
-  assert.match(warning.message, /USD/)
-  assert.match(warning.message, /保证金|融资/)
-  assert.match(warning.message, /现金总额不含这些币种/)
-  assert.ok(!isAuthFailure(warning.message), '排除负现金的警告不得被当成凭据失效')
-  const normalized = assertSnapshotContract(raw, { complete: true, warning: /保证金/ })
-  assertWarningSeverity(normalized, 'FLEX_NEGATIVE_CASH_EXCLUDED', 'degraded')
-  assert.equal(normalized.holdings.filter(h => h.assetClass === 'cash').length, 1)
+  // 恰好一条 info 警告（不是每币种一条、也不是 degraded）：数据齐全，只是口径提示。
+  const warnings = raw.warnings.filter(w => w.code === 'NEGATIVE_CASH_INCLUDED')
+  assert.equal(warnings.length, 1, JSON.stringify(raw.warnings))
+  assert.equal(warnings[0].severity, 'info')
+  assert.equal(warnings[0].message, '现金余额为负的币种已按负债计入（SEK、USD）：现金合计为净值（含融资负债），总资产相应下降')
+  assert.ok(!isAuthFailure(warnings[0].message), '负现金的口径提示不得被当成凭据失效')
+  assert.deepEqual(raw.coverage, { stock: 'full', fund: 'full', cash: 'full' })
+  // 归一化后必须是真实负数：不能被 schema 翻正、也不能丢行。
+  const normalized = assertSnapshotContract(raw, { complete: true, warning: /净值/ })
+  assertWarningSeverity(normalized, 'NEGATIVE_CASH_INCLUDED', 'info')
+  assert.equal(normalized.holdings.filter(h => h.assetClass === 'cash').length, 3)
+  assert.deepEqual(normalized.holdings.filter(h => h.assetClass === 'cash' && h.qty < 0).map(h => [h.currency, h.qty]), [['SEK', -1234.56], ['USD', -99.5]])
+  // 正负混排的完整账户（6 股 + 4 现金，两条为负）：10 条全在、恰好一条警告、现金段 full。
+  const full = fixture({
+    statement: statementXml({
+      positions: [111, 222, 333, 444, 555, 666].map(conid => openPosition(conid)),
+      cash: [baseSummaryRow(), cashCurrencyRow('HKD', '1234.56'), cashCurrencyRow('SEK', '-1234.56'), cashCurrencyRow('SGD', '1234.56'), cashCurrencyRow('USD', '-1234.56')],
+    }),
+  })
+  const rawFull = await fetchIbFlexSnapshot(source, secrets, undefined, full.deps)
+  assert.equal(rawFull.holdings.length, 10)
+  assert.equal(rawFull.holdings.filter(h => h.assetClass !== 'cash').length, 6)
+  assert.deepEqual(rawFull.holdings.filter(h => h.assetClass === 'cash').map(h => [h.currency, h.qty]), [
+    ['HKD', 1234.56], ['SEK', -1234.56], ['SGD', 1234.56], ['USD', -1234.56],
+  ])
+  assert.equal(rawFull.warnings.filter(w => w.code === 'NEGATIVE_CASH_INCLUDED').length, 1)
+  assert.equal(rawFull.coverage.cash, 'full')
+  // 排除整套已删除：任何警告里都不再出现「已排除」的负现金码。
+  assert.ok(!rawFull.warnings.some(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED'))
+  assert.equal(assertSnapshotContract(rawFull, { complete: true }).holdings.length, 10)
 })
 
-test('negative-cash edge cases: a currency that is also positive is not called excluded, and an all-negative account explains itself', async () => {
-  // 同一币种既有负行又有正行：正行已经入库，警告就不能再说「该币种已排除」（否则文案与快照互相矛盾）。
-  const mixed = fixture({ statement: statementXml({ positions: [openPosition(111)], cash: [baseSummaryRow(), cashCurrencyRow('USD', '-40'), cashCurrencyRow('EUR', '-5'), cashCurrencyRow('USD', '100')] }) })
-  const rawMixed = await fetchIbFlexSnapshot(source, secrets, undefined, mixed.deps)
-  assert.deepEqual(rawMixed.holdings.filter(h => h.assetClass === 'cash').map(h => [h.symbol, h.qty]), [['CASH:USD', 100]])
-  const mixedWarning = rawMixed.warnings.find(w => w.code === 'FLEX_NEGATIVE_CASH_EXCLUDED')
-  assert.match(mixedWarning.message, /EUR/, '真正被排除的币种必须点名')
-  assert.doesNotMatch(mixedWarning.message, /USD/, 'USD 有正行已入库，不得声称已排除')
-
-  // 只有一笔负现金、没有任何持仓：报错要点出真实原因（按约定排除），不能只让用户去查 Query ID。
+test('negative-cash edge cases: an all-negative account still produces a snapshot, and a currency with two rows is still refused', async () => {
+  // 只有一笔负现金、没有任何持仓：现在也是一份完整快照（负余额按负债入账），不是「空结果」。
   const onlyNegative = fixture({ statement: statementXml({ positions: [], cash: [baseSummaryRow(), cashCurrencyRow('USD', '-5')] }) })
-  await assert.rejects(
-    fetchIbFlexSnapshot(source, secrets, undefined, onlyNegative.deps),
-    error => /负现金 USD 已按约定排除/.test(error.message) && !isAuthFailure(error.message),
-  )
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, onlyNegative.deps)
+  assert.deepEqual(raw.holdings.map(h => [h.symbol, h.qty]), [['CASH:USD', -5]])
+  assert.equal(raw.warnings.filter(w => w.code === 'NEGATIVE_CASH_INCLUDED').length, 1)
+  assertWarningSeverity(assertSnapshotContract(raw, { complete: true }), 'NEGATIVE_CASH_INCLUDED', 'info')
+  // 同一币种两行（-40 与 100）仍是重复币种行：明细口径的现金章节每个币种只有一行，
+  // 出现两行多半是报表口径不对，不能相加，也不猜哪一行对——整份拒绝（与正现金同一规则）。
+  const mixed = fixture({ statement: statementXml({ positions: [openPosition(111)], cash: [baseSummaryRow(), cashCurrencyRow('USD', '-40'), cashCurrencyRow('EUR', '-5'), cashCurrencyRow('USD', '100')] }) })
+  await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, mixed.deps), /重复币种行/)
 })
 
 test('field edge cases: empty-string attributes fall back and parse cleanly; -0 cash is normalized', async () => {
@@ -549,6 +576,11 @@ test('field edge cases: empty-string attributes fall back and parse cleanly; -0 
   const zeroRow = rawZero.holdings.find(h => h.assetClass === 'cash')
   assert.equal(zeroRow.qty, 0)
   assert.ok(!Object.is(zeroRow.qty, -0), 'qty must be +0, not -0')
+  // -0 不算负现金：不推 NEGATIVE_CASH_INCLUDED（文案点名「现金余额为负」不能把 0 算进去）。
+  assert.ok(!rawZero.warnings.some(w => w.code === 'NEGATIVE_CASH_INCLUDED'))
+  // 归一化（schema 的第二道 -0 归一化）之后仍是 +0。
+  const normalizedZero = assertSnapshotContract(rawZero, { complete: true }).holdings.find(h => h.assetClass === 'cash')
+  assert.ok(!Object.is(normalizedZero.qty, -0), 'normalized qty must be +0, not -0')
 })
 
 test('generation in progress is polled with the injected clock, then succeeds', async () => {
