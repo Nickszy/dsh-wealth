@@ -14,12 +14,14 @@
   ② **连接器补齐**：IB Flex 按 `fxRateToBase` + `BASE_SUMMARY` 现金在基础货币折算出毛/净值；老虎负现金
   改为负现金行 + `NEGATIVE_CASH_INCLUDED` info 警告（删除旧 `TIGER_MARGIN_CASH`「未计入」口径），净值/毛值
   取券商 `net_liquidation`/`gross_position_value` 段合计；富途 MCP、富途原生 SDK、长桥 MCP、长桥原生、
-  复星的负现金改 signed 读取并出负现金行（富途原生 `debtCash`、长桥原生 `marginCall` 不再整单拒绝，
-  只做格式校验，负数以逐币种现金行原额入账避免双计）；IB Gateway 与嘉信补标准字段（BASE 行净值 /
+  复星的负现金改 signed 读取并出负现金行（富途原生 `debtCash`、长桥原生 `marginCall` 不再因有负债
+  整单拒绝，只做格式校验，负数以逐币种现金行原额入账避免双计；但富途 `debtCash≠0` 却没有任何
+  负现金行映射时仍 fail-closed 拒整份快照，避免正现金覆盖旧负债行）；IB Gateway 与嘉信补标准字段（BASE 行净值 /
   `liquidationValue`）。③ **汇总拆分**：`summarize()` 与 MCP `accountsBrief`/`metrics` 新增
   `grossValueBase`（持仓总市值）、`cashValueBase`（现金合计含负值）、`marginDebtBase` /
   `marginDebtByCurrencyBase`（融资负债，基准币折算）与 `netValueBase`（= 既有 `valueBase`），恒等式
-  `净值 = 毛市值 + 现金合计`；`sync.mjs` 对账新增 `netLiquidation`/`grossValue` 两项（单币种才对）。④
+  `净值 = 毛市值 + 现金合计`；`sync.mjs` 对账新增 `netLiquidation`/`grossValue` 两项（单币种且标量
+  币种与持仓币种一致才对）。④
   同花顺适配器的无负债守卫维持 fail-closed（非融资券商连接器，未动）。测试：新增 `neg-cash-net.test.mjs`
   覆盖负 USD + 负 SEK 多币种混合端到端（快照→落盘→汇总→MCP 输出数值恒等），连接器各自补负现金用例。
   未对真实账户跑同步——真实重跑合并后由负责人决定（字段规范见 `DATA-MODEL.md` §3 与 PR 描述）。

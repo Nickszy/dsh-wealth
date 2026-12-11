@@ -178,10 +178,10 @@ export async function fetchFutuSnapshot(source, secrets, signal, deps = {}) {
     }
     const negativeCurrencies = holdings.filter((h) => h.assetClass === 'cash' && h.qty < 0).map((h) => h.currency)
     if (negativeCurrencies.length) warnings.push(marginCashWarning(negativeCurrencies))
-    // debtCash 非零却没有任何负现金行：汇总与逐币种明细对不上，负债可能未摊入明细。
-    // 不合成现金行（会双计或猜币种）、也不据此改扣净值，但必须显性提示人工核对，
-    // 避免融资负债被静默漏记；netLiquidation 仍采用券商 totalAssets（见下方）。
-    if (debtCash && !negativeCurrencies.length) warnings.push({ code: 'FUTU_DEBT_CASH_UNMAPPED', severity: 'degraded', message: `Futu debtCash=${debtCash} 非零，但逐币种现金余额没有负行：融资负债未摊入现金行（不重复扣减，netLiquidation 采用券商 totalAssets），请人工核对该账户的负债口径` })
+    // debtCash 非零却没有任何负现金行：汇总与逐币种明细对不上，负债没有摊入任何现金行。
+    // 与 shortMv 同理 fail-closed：放行会让按持仓求和系统性高估净值，且 cash 段完整时
+    // mergeSnapshot 会以正现金覆盖旧负债行——整份快照拒绝，旧账原样不动。
+    if (debtCash && !negativeCurrencies.length) fail('Futu debtCash is nonzero but no negative cash row maps the margin liability')
     const out = snapshot(holdings, warnings, undefined, deps, coverage)
     if (fundsResponse) {
       const totalAssets = numeric(funds.totalAssets, 'Futu totalAssets', true)

@@ -216,7 +216,7 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 | `marginDebtByCurrency` | 各币种融资负债原额，形如 `{"USD": -158.23, "SEK": -1234.56}`（键为币种、值为该币种负现金行原额） | 逐币种原额 | 负值（≤0） |
 | `cash`（既有） | 单币种现金合计（负合计即该币种净融资负债） | 快照单币种 | 可负 |
 
-口径规则：① `netLiquidation = grossValue + Σ各币种现金（含负值，折算到同一计价币种后）`；
+口径规则：① 账本派生（单币种自洽）口径下 `netLiquidation = grossValue + Σ各币种现金（含负值，折算到同一计价币种后）`（券商上报值不必然满足，见⑤）；
 ② 多币种且没有券商折算总额时**不写**标量 `grossValue`/`netLiquidation`（绝不跨币种裸加），
 但 `marginDebtByCurrency` 逐币种照写，跨币种净值由账本 `summarize()` 按汇率折算；
 ③ 标量策略由 `snapshot-schema.mjs` 的 `marginTotals()` 统一派生，各连接器共用同一公式；
@@ -246,7 +246,7 @@ cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花
 IB Gateway（`cashbalance` + BASE 行净值）、老虎（`cash_balance` 段合计，`net_liquidation` /
 `gross_position_value` 取券商段值）、富途 MCP 与原生 SDK（逐币种 `cash`；原生 `debtCash`/
 `shortMv` 中 `debtCash` 一般只做格式校验——逐币种现金行已含负债，再合成一行会双计；但
-`debtCash≠0` 却没有任何负现金行时记 `FUTU_DEBT_CASH_UNMAPPED` warning 提示人工核对，不静默漏记）、长桥 MCP 与原生
+`debtCash≠0` 却没有任何负现金行时与 `shortMv` 同理 fail-closed 拒整份快照——放行会以正现金覆盖旧负债行、系统性高估净值）、长桥 MCP 与原生
 （`cash_infos` 逐币种求和、原生 `marginCall` 只做格式校验）、复星（单币种现金余额）、嘉信
 （`totalCash` 净现金 + `liquidationValue`）；同花顺的无负债守卫维持 fail-closed（见下方连接器清单）。
 

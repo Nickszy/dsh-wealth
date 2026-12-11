@@ -99,16 +99,13 @@ test('Futu native: margin debt shows as negative native cash with standard total
   assert.ok(out.warnings.some(w => (w.code || w) === 'NEGATIVE_CASH_INCLUDED'))
   assertSnapshotContract(out)
 })
-test('Futu native: debtCash without any negative cash row warns instead of silently dropping the liability', async () => {
+test('Futu native: debtCash without any negative cash row rejects the snapshot (old debt rows stay untouched)', async () => {
   const f = futuFixture()
   f.data.GetFunds.funds.debtCash = 158.23
   // cashInfoList 保持默认全正（400 HKD + 100 USD）：汇总的负债无处摊入逐币种明细。
-  const out = await fetchFutuSnapshot(futuSource, {}, undefined, f.deps)
-  assert.ok(out.holdings.filter(h => h.assetClass === 'cash').every(h => h.qty > 0), '不合成猜测币种的负现金行（避免双计）')
-  assert.ok(out.warnings.some(w => (w.code || w) === 'FUTU_DEBT_CASH_UNMAPPED'), JSON.stringify(out.warnings))
-  assert.equal(out.sourceTotals.marginDebtByCurrency, undefined)
-  assert.equal(out.sourceTotals.netLiquidation, 3500, 'netLiquidation 仍采用券商 totalAssets')
-  assertSnapshotContract(out)
+  // 与 shortMv 同理 fail-closed：整份快照拒绝，mergeSnapshot 不会被调用，
+  // 账本里既有的负现金（负债）行不可能被正现金覆盖或清掉。
+  await assert.rejects(fetchFutuSnapshot(futuSource, {}, undefined, f.deps), /debtCash/)
 })
 test('Futu missing cash details on multi-market account prevents pruning', async () => {
   const f = futuFixture(); f.data.GetAccList.accList[0].trdMarketAuthList = [1, 2]; delete f.data.GetFunds.funds.cashInfoList
