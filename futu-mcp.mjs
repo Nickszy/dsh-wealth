@@ -7,7 +7,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { cashSignOf, isFlowKind, marketCurrency } from './model.mjs'
 import { withFutu } from './brokers-sdk.mjs'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 
 const DEFAULT_ENDPOINT = 'https://mcp.futunn.com'
 const PROTOCOL_VERSION = '2025-11-25'
@@ -343,16 +343,19 @@ async function fetchCash(mcp, accId, currencies, warnings) {
     const rows = Array.isArray(funds) ? funds : [funds]
     for (const row of rows) {
       if (!row || typeof row !== 'object') { warnings.push('FUTU_MCP_FUNDS_ROW_INVALID:' + c); failed = true; continue }
-      const cash = money(row.cash, 'account_funds.cash') ?? 0
-      const available = money(row.available_funds, 'account_funds.available_funds')
-      const frozen = money(row.frozen_cash, 'account_funds.frozen_cash') ?? 0
+      // 现金可为负（融资负债）：按 signed 读、按真实负数出一个现金行（与老虎/IB 同口径）。
+      const cash = money(row.cash, 'account_funds.cash', { signed: true }) ?? 0
+      const available = money(row.available_funds, 'account_funds.available_funds', { signed: true })
+      const frozen = money(row.frozen_cash, 'account_funds.frozen_cash', { signed: true }) ?? 0
       // Prefer the explicit `cash` figure; fall back to available+frozen when absent.
       const total = cash || ((available ?? 0) + frozen)
-      if (total > 0) list.push({ symbol: `CASH:${c}`, name: `${c} 现金`, market: 'CASH', assetClass: 'cash', currency: c, qty: total, avgCost: 1, manualPrice: 1, externalId: `CASH:${c}` })
-      const assets = money(row.total_assets, 'account_funds.total_assets')
+      if (total !== 0) list.push({ symbol: `CASH:${c}`, name: `${c} 现金`, market: 'CASH', assetClass: 'cash', currency: c, qty: total, avgCost: 1, manualPrice: 1, externalId: `CASH:${c}` })
+      const assets = money(row.total_assets, 'account_funds.total_assets', { signed: true })
       if (assets != null) totals.assets.push({ currency: c, assets })
     }
   }
+  const negativeCurrencies = list.filter((row) => row.qty < 0).map((row) => row.currency)
+  if (negativeCurrencies.length) warnings.push(marginCashWarning(negativeCurrencies))
   return { list, totals, failed }
 }
 
@@ -379,6 +382,12 @@ export async function fetchFutuMcpSnapshot(source, secrets, signal, deps = {}) {
     else if (totals.assets.length > 1) warnings.push(infoWarning('FUTU_MCP_MIXED_CURRENCY_TOTALS', 'FUTU_MCP_MIXED_CURRENCY_TOTALS:多币种资产总额不做汇率折算，已省略合计'))
     const cashSum = cashList.length === 1 ? cashList[0].qty : null
     if (cashSum != null) sourceTotals.cash = cashSum
+    // 标准字段：netLiquidation 与既有 netAssets 同源（单币种 total_assets，带计价币种）；
+    // grossValue 单币种时由持仓派生；marginDebtByCurrency 逐币种记负现金原额。
+    Object.assign(sourceTotals, marginTotals(all, {
+      netLiquidation: totals.assets.length === 1 ? totals.assets[0].assets : null,
+      currency: totals.assets.length === 1 ? totals.assets[0].currency : null,
+    }))
     const priced = all.filter(h => h.market !== 'CASH' && h.manualPrice != null).length
     const securityCount = all.filter(h => h.market !== 'CASH').length
     // 没现价只影响估值口径（按成本暂估），持仓行完整入库：info，不把来源打成 partial。

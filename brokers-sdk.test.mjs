@@ -81,11 +81,23 @@ test('Futu missing or explicitly invalid cost imports the row with null avgCost'
     assert.equal(f.calls.at(-1)[0], 'close')
   }
 })
-test('Futu rejects shorts, liabilities, unknown currencies and duplicate cash', async () => {
-  for (const mutate of [f => { f.data.GetPositionList.positionList[0].positionSide = 1 }, f => { f.data.GetFunds.funds.debtCash = 1 }, f => { f.data.GetPositionList.positionList[0].currency = 99 }, f => { f.data.GetFunds.funds.cashInfoList.push({ currency: 1, cash: 1 }) }]) {
+test('Futu rejects shorts, unknown currencies and duplicate cash (debtCash alone no longer rejects)', async () => {
+  for (const mutate of [f => { f.data.GetPositionList.positionList[0].positionSide = 1 }, f => { f.data.GetPositionList.positionList[0].currency = 99 }, f => { f.data.GetFunds.funds.cashInfoList.push({ currency: 1, cash: 1 }) }]) {
     const f = futuFixture(); mutate(f)
     await assert.rejects(fetchFutuSnapshot(futuSource, {}, undefined, f.deps))
   }
+})
+test('Futu native: margin debt shows as negative native cash with standard totals', async () => {
+  const f = futuFixture()
+  f.data.GetFunds.funds.debtCash = 158.23
+  f.data.GetFunds.funds.cashInfoList = [{ currency: 1, cash: 400 }, { currency: 2, cash: -158.23 }]
+  const out = await fetchFutuSnapshot(futuSource, {}, undefined, f.deps)
+  assert.deepEqual(out.holdings.filter(h => h.assetClass === 'cash').map(h => [h.currency, h.qty]), [['HKD', 400], ['USD', -158.23]])
+  assert.deepEqual(out.sourceTotals.marginDebtByCurrency, { USD: -158.23 })
+  assert.equal(out.sourceTotals.netLiquidation, 3500)
+  assert.equal(out.sourceTotals.currency, 'HKD')
+  assert.ok(out.warnings.some(w => (w.code || w) === 'NEGATIVE_CASH_INCLUDED'))
+  assertSnapshotContract(out)
 })
 test('Futu missing cash details on multi-market account prevents pruning', async () => {
   const f = futuFixture(); f.data.GetAccList.accList[0].trdMarketAuthList = [1, 2]; delete f.data.GetFunds.funds.cashInfoList
@@ -163,11 +175,23 @@ test('Longbridge duplicate reporting currency balances do not duplicate native c
   assert.equal(out.holdings.filter(h => h.assetClass === 'cash').length, 2)
 })
 test('Longbridge malformed and unsupported fields reject entire snapshot', async () => {
-  for (const mutate of [f => { f.data.stockPositions.channels[0].positions[0].quantity = D('-1') }, f => { f.data.stockPositions.channels[0].positions[0].market = 0 }, f => { f.data.stockPositions.channels[0].positions[0].currency = '' }, f => { f.data.fundPositions.channels[0].positions[0].holdingUnits = D('NaN') }, f => { f.data.accountBalance[0].marginCall = D('1') }, f => { f.data.accountBalance[0].cashInfos[0].availableCash = D('-1') }]) {
+  for (const mutate of [f => { f.data.stockPositions.channels[0].positions[0].quantity = D('-1') }, f => { f.data.stockPositions.channels[0].positions[0].market = 0 }, f => { f.data.stockPositions.channels[0].positions[0].currency = '' }, f => { f.data.fundPositions.channels[0].positions[0].holdingUnits = D('NaN') }]) {
     const f = longbridgeFixture(); mutate(f)
     await assert.rejects(fetchLongbridgeSnapshot({ brokerAccountId: 'cash' }, lbSecrets, undefined, f.deps))
     assert.equal(f.calls.at(-1), 'close')
   }
+})
+test('Longbridge native: margin account reads negative native cash instead of rejecting', async () => {
+  const f = longbridgeFixture()
+  f.data.accountBalance[0].marginCall = D('1')
+  f.data.accountBalance[0].cashInfos[0].availableCash = D('-30') // -30 + 20 frozen - 10 settling = -20 HKD
+  const out = await fetchLongbridgeSnapshot({ brokerAccountId: 'cash' }, lbSecrets, undefined, f.deps)
+  assert.deepEqual(out.holdings.filter(h => h.assetClass === 'cash').map(h => [h.currency, h.qty]), [['HKD', -20], ['USD', 43]])
+  assert.deepEqual(out.sourceTotals.marginDebtByCurrency, { HKD: -20 })
+  assert.equal(out.sourceTotals.netLiquidation, 999999)
+  assert.equal(out.sourceTotals.currency, 'HKD')
+  assert.ok(out.warnings.some(w => (w.code || w) === 'NEGATIVE_CASH_INCLUDED'))
+  assertSnapshotContract(out)
 })
 test('Longbridge missing cash is partial and does not fabricate cash', async () => {
   const f = longbridgeFixture(); f.data.accountBalance[0].cashInfos = []

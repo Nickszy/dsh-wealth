@@ -561,6 +561,31 @@ test('negative-cash edge cases: an all-negative account still produces a snapsho
   await assert.rejects(fetchIbFlexSnapshot(source, secrets, undefined, mixed.deps), /重复币种行/)
 })
 
+test('standard sourceTotals: base-currency net liquidation, gross holdings value and per-currency margin debt', async () => {
+  // 多币种（HKD 持仓 + USD/SEK 负现金）下总额必须先按 fxRateToBase 折到基础货币（USD）：
+  // 毛市值 = 100 × 400 HKD × 0.14 = 5600 USD；净值 = 毛市值 + BASE_SUMMARY 折算现金 4400。
+  const f = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [openPosition(111, { currency: 'HKD', position: '100', markPrice: '400', costBasisPrice: '350', fxRateToBase: '0.14', listingExchange: 'SEHK', symbol: '00700' })],
+      cash: [baseSummaryRow('4400'), cashCurrencyRow('HKD', '500'), cashCurrencyRow('SEK', '-1234.56'), cashCurrencyRow('USD', '-99.5')],
+    }),
+  })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  const snapshot = assertSnapshotContract(raw, { complete: true })
+  assert.equal(snapshot.sourceTotals.grossValue, 5600)
+  assert.equal(snapshot.sourceTotals.netLiquidation, 10000)
+  assert.equal(snapshot.sourceTotals.currency, 'USD')
+  assert.deepEqual(snapshot.sourceTotals.marginDebtByCurrency, { SEK: -1234.56, USD: -99.5 })
+  assert.equal(snapshot.sourceTotals.cash, undefined, '多币种现金不裸加成一个 cash 合计')
+  // 恒等式锚点：毛市值 + 折算总现金 = 净清算值（折算总现金即 BASE_SUMMARY 的 4400）。
+  assert.equal(snapshot.sourceTotals.netLiquidation - snapshot.sourceTotals.grossValue, 4400)
+  // 逐币种负额与现金行原额一致（下游按币种对账不用再从报文里猜）。
+  for (const [ccy, amount] of Object.entries(snapshot.sourceTotals.marginDebtByCurrency)) {
+    assert.equal(snapshot.holdings.find(h => h.assetClass === 'cash' && h.currency === ccy).qty, amount, ccy)
+  }
+})
+
 test('field edge cases: empty-string attributes fall back and parse cleanly; -0 cash is normalized', async () => {
   // 真实报文里未填的字段会写成 attr=""。assetCategory="" 必须回落到兼容别名，而不是报「资产类别 不受支持」。
   const alias = fixture({ statement: statementXml({ positions: [openPosition(111, { assetCategory: '', assetClass: 'ETF' })] }) })

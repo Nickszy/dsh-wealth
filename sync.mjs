@@ -219,7 +219,16 @@ function reconcileTotals(snapshot) {
     return price == null ? NaN : total + h.qty * price
   }, 0)
   if (!Number.isFinite(sum)) return
-  for (const key of ['totalAsset','netAssets']) if (typeof totals[key] === 'number' && Math.abs(totals[key] - sum) > reconcileTolerance(totals[key])) warn(key)
+  for (const key of ['totalAsset','netAssets','netLiquidation']) if (typeof totals[key] === 'number' && Math.abs(totals[key] - sum) > reconcileTolerance(totals[key])) warn(key)
+  // grossValue 是非现金持仓总市值（不含任何现金行）：与上面的净值口径分开对账，
+  // 这样融资负债存在时也不会把「毛市值 vs 净值」的口径差误报成不一致。
+  if (typeof totals.grossValue === 'number') {
+    const grossSum = snapshot.holdings.filter(h=>h.assetClass !== 'cash').reduce((total, h) => {
+      const price = h.manualPrice ?? h.avgCost
+      return price == null ? NaN : total + h.qty * price
+    }, 0)
+    if (Number.isFinite(grossSum) && Math.abs(totals.grossValue - grossSum) > reconcileTolerance(totals.grossValue)) warn('grossValue')
+  }
 }
 
 /** Apply authoritative positions only to positions owned by this connection. */

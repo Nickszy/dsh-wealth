@@ -5,6 +5,24 @@
 ## [Unreleased]
 
 ### Fixed
+- **融资负债按净资产口径端到端落盘（事项 90 续派）：负现金不再被连接器丢弃，汇总显性区分毛市值与净值**：
+  负责人原话「记成负的，是啥就是啥」；此前 IBKR Flex 已按负数入账但无标准汇总字段，老虎/富途/长桥等
+  连接器仍把负现金过滤在现金行之外（持仓合计高于券商净资产）。这次：① **schema 放开总额键负号**——
+  `sourceTotals.cash/netLiquidation/netAssets/totalAsset/grossValue` 允许真实负数，并新增标准字段
+  `netLiquidation`（净清算值）、`grossValue`（非现金持仓总市值）、`currency`（上述标量的计价币种）、
+  `marginDebtByCurrency`（各币种融资负债原额、负值），多币种绝不裸加总额（无券商折算值时只写逐币种负债）。
+  ② **连接器补齐**：IB Flex 按 `fxRateToBase` + `BASE_SUMMARY` 现金在基础货币折算出毛/净值；老虎负现金
+  改为负现金行 + `NEGATIVE_CASH_INCLUDED` info 警告（删除旧 `TIGER_MARGIN_CASH`「未计入」口径），净值/毛值
+  取券商 `net_liquidation`/`gross_position_value` 段合计；富途 MCP、富途原生 SDK、长桥 MCP、长桥原生、
+  复星的负现金改 signed 读取并出负现金行（富途原生 `debtCash`、长桥原生 `marginCall` 不再整单拒绝，
+  只做格式校验，负数以逐币种现金行原额入账避免双计）；IB Gateway 与嘉信补标准字段（BASE 行净值 /
+  `liquidationValue`）。③ **汇总拆分**：`summarize()` 与 MCP `accountsBrief`/`metrics` 新增
+  `grossValueBase`（持仓总市值）、`cashValueBase`（现金合计含负值）、`marginDebtBase` /
+  `marginDebtByCurrencyBase`（融资负债，基准币折算）与 `netValueBase`（= 既有 `valueBase`），恒等式
+  `净值 = 毛市值 + 现金合计`；`sync.mjs` 对账新增 `netLiquidation`/`grossValue` 两项（单币种才对）。④
+  同花顺适配器的无负债守卫维持 fail-closed（非融资券商连接器，未动）。测试：新增 `neg-cash-net.test.mjs`
+  覆盖负 USD + 负 SEK 多币种混合端到端（快照→落盘→汇总→MCP 输出数值恒等），连接器各自补负现金用例。
+  未对真实账户跑同步——真实重跑合并后由负责人决定（字段规范见 `DATA-MODEL.md` §3 与 PR 描述）。
 - **IBKR Flex 自动历史回补：一年的报表超 8MiB、结束日填今天被拒、失败不记账、水位越过没读到的日期**
   （2026-12-09 对真实账户的只读实测，未再连真实券商验证）：
   ① **默认按 180 天切窗，不再按官方上限 365 天**：实测一年的报表超过 8MiB——哪怕这一年 0 笔成交，

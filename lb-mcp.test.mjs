@@ -123,6 +123,23 @@ test('snapshot maps stocks, funds and cash with quote prices and channel filter'
   assert.deepEqual(snapshot.coverage, { stock: 'full', fund: 'full', cash: 'full' })
 })
 
+test('snapshot records negative cash (margin debt) as a real negative cash row with standard totals', async () => {
+  const deps = snapshotDeps({
+    account_balance: () => [{ currency: 'HKD', total_cash: '-499.75', net_assets: '2500.25', cash_infos: [{ currency: 'HKD', available_cash: '-500', frozen_cash: '0.25', settling_cash: '0' }] }],
+  })
+  const raw = await fetchLongbridgeMcpSnapshot({ transport: 'mcp', brokerAccountId: 'main' }, SECRET, undefined, deps)
+  const snapshot = assertSnapshotContract(raw, { complete: true })
+  const cash = snapshot.holdings.find(h => h.assetClass === 'cash')
+  assert.equal(cash.qty, -499.75, '融资负债按真实负数入账，不再被 >0 过滤丢弃')
+  assert.equal(snapshot.sourceTotals.cash, -499.75)
+  assert.equal(snapshot.sourceTotals.netAssets, 2500.25)
+  assert.equal(snapshot.sourceTotals.netLiquidation, 2500.25)
+  assert.equal(snapshot.sourceTotals.currency, 'HKD')
+  assert.deepEqual(snapshot.sourceTotals.marginDebtByCurrency, { HKD: -499.75 })
+  const warning = snapshot.warningDetails.find(w => w.code === 'NEGATIVE_CASH_INCLUDED')
+  assert.ok(warning && warning.severity === 'info' && warning.message.includes('HKD'), JSON.stringify(snapshot.warningDetails))
+})
+
 test('snapshot tolerates missing quotes with a warning but keeps complete coverage', async () => {
   const deps = snapshotDeps({ quote: () => { throw new Error('quote denied') } })
   const raw = await fetchLongbridgeMcpSnapshot({ transport: 'mcp', brokerAccountId: 'main' }, SECRET, undefined, deps)

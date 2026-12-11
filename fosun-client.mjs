@@ -10,7 +10,7 @@ import {
 } from 'node:crypto'
 
 import { cashSignOf, isFlowKind } from './model.mjs'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 
 const fail = (message) => { throw new Error(message) }
 const text = (value) => {
@@ -375,8 +375,10 @@ export async function fetchFosunSnapshot(source, secrets, signal, deps = {}) {
 
   const cash = findNumberFields(summary, CASH_FIELDS)
   const currency = (text(pick(summary || {}, CURRENCY_FIELDS)) || 'HKD').toUpperCase()
-  if (cash !== null && cash > 0) {
+  if (cash !== null && cash !== 0) {
+    // 负现金是融资负债，按真实负数入账（与老虎/IB 同口径）。
     holdings.push({ symbol: 'CASH:' + currency, name: currency + ' cash', market: 'CASH', assetClass: 'cash', currency, qty: cash, avgCost: 1, manualPrice: 1, externalId: 'CASH:' + currency })
+    if (cash < 0) warnings.push(marginCashWarning([currency]))
   } else if (cash === null) {
     warnings.push('FOSUN_CASH_UNAVAILABLE 未读到现金余额')
     coverage.cash = 'failed'
@@ -389,6 +391,9 @@ export async function fetchFosunSnapshot(source, secrets, signal, deps = {}) {
   if (cash !== null) sourceTotals.cash = cash
   const profit = findNumberFields(summary, PROFIT_FIELDS)
   if (profit !== null) sourceTotals.holdingProfit = profit
+  // 标准字段：netLiquidation 与 totalAsset 同源（来源总额字段本身可含 net_liquidation）；
+  // grossValue 单币种时由持仓派生；负现金时同步写 marginDebtByCurrency。
+  Object.assign(sourceTotals, marginTotals(holdings, { netLiquidation: total, currency }))
   const priced = holdings.filter((h) => h.market !== 'CASH').every((h) => h.manualPrice != null)
   if (!priced) warnings.push(infoWarning('PRICE_UNAVAILABLE', '部分证券缺少现价，按成本暂估'))
 

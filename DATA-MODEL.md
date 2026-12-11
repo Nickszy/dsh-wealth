@@ -203,19 +203,47 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 `snapshot-schema.mjs` 的 `infoWarning(code, message)` 构造 `info` 级警告。
 
 `sourceTotals`（来源官方总额，**只展示不参与持仓求和**，避免双计）：
-`cash | totalValue | totalAsset | totalCost | totalLiability | investedPct | holdingProfit | dayProfit`。
+`cash | totalValue | totalAsset | totalCost | totalLiability | investedPct | holdingProfit | dayProfit | netLiquidation | grossValue | currency | marginDebtByCurrency`。
 长桥 `net_assets/total_cash`、同花顺 `total_asset/total_cost` 都落在这里。
+
+**标准净值字段（事项 90 续派，给下游 `sync-family-excel.py` / `daily-report.mjs` 的规范口径）**：
+
+| 字段 | 含义 | 计价 | 符号 |
+|---|---|---|---|
+| `netLiquidation` | 净清算值（Net Liquidation）：扣债后净资产。券商上报了折算总额就用上报值；单币种时派生 `grossValue + Σ现金` | `currency` 字段所指币种 | 可负 |
+| `grossValue` | 持仓总市值：仅非现金持仓 `Σ qty×(manualPrice ?? avgCost)`（券商已在 reporting 币种折算时用券商值，如 IB Flex 按 `fxRateToBase` 折到基础货币） | 同上 | 可负（空头占优时） |
+| `currency` | 上面两个标量总额的计价币种（三字母，只在标量总额存在时写） | — | — |
+| `marginDebtByCurrency` | 各币种融资负债原额，形如 `{"USD": -158.23, "SEK": -1234.56}`（键为币种、值为该币种负现金行原额） | 逐币种原额 | 负值（≤0） |
+| `cash`（既有） | 单币种现金合计（负合计即该币种净融资负债） | 快照单币种 | 可负 |
+
+口径规则：① `netLiquidation = grossValue + Σ各币种现金（含负值，折算到同一计价币种后）`；
+② 多币种且没有券商折算总额时**不写**标量 `grossValue`/`netLiquidation`（绝不跨币种裸加），
+但 `marginDebtByCurrency` 逐币种照写，跨币种净值由账本 `summarize()` 按汇率折算；
+③ 标量策略由 `snapshot-schema.mjs` 的 `marginTotals()` 统一派生，各连接器共用同一公式。
+
+**汇总层同口径拆分（基准币种折算后，`summarize()` 与 MCP 同名）**：
+`grossValueBase`（持仓总市值）+ `cashValueBase`（现金合计，含负值）= `netValueBase`
+（与既有 `valueBase`/`totalValueBase` 同值，兼容保留）；`marginDebtBase` 是负现金行合计（≤0），
+逐币种为 `marginDebtByCurrencyBase`（基准币折算）/ MCP `accountsBrief.marginDebtByCurrency`
+（各币种原额）；顶层对应 `totalGrossValueBase` / `totalCashBase` / `totalMarginDebtBase` /
+`totalNetValueBase`。账户聚合与 MCP 简报还透传 `sourceTotals` 原件。
 
 现金也是持仓行（market CASH），`qty=现金金额`、`avgCost=1`；现金明细来自长桥
 cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花顺 stock_position
 的可用字段；来源不含现金明细时省略该行并把快照标 `complete:false`。
 
-`qty` 为负的现金行（融资负债）来自 IB Flex 的期末现金、IB Gateway 的 `cashbalance` 与用户手工录入。
-IB Flex 读到的负余额**逐币种按负数入库**，整份快照只推**一条** `info` 警告
-`NEGATIVE_CASH_INCLUDED`（点名哪几个币种、说明「现金合计为净值（含融资负债），总资产相应下降」）；
-数据是完整的（负数也是真实读到的），`coverage.cash` 保持 `full`，来源不会被标成「部分成功」。
-同一币种出现两行现金（例如一正一负）仍是 `重复币种行`，整份拒绝：明细口径的现金章节每币种只有一行，
-出现两行多半是报表 LoD 配错，相加或挑一行都是猜。
+`qty` 为负的现金行（融资负债）来自各融资券商连接器的逐币种现金余额与用户手工录入。
+读到的负余额**逐币种按负数入库**，整份快照只推**一条** `info` 警告
+`NEGATIVE_CASH_INCLUDED`（`snapshot-schema.mjs` 的 `marginCashWarning()` 统一构造，点名哪几个币种、
+说明「现金合计为净值（含融资负债），总资产相应下降」）；数据是完整的（负数也是真实读到的），
+`coverage.cash` 保持 `full`，来源不会被标成「部分成功」。同一币种出现两行现金（例如一正一负）在
+明细口径的现金章节仍按适配器规则拒绝/去重（每币种一行，出现两行多半是口径配错，不能相加或挑一行猜）。
+连接器现状：IB Flex（期末现金逐币种原额 + 基础货币折算的 `netLiquidation`/`grossValue`）、
+IB Gateway（`cashbalance` + BASE 行净值）、老虎（`cash_balance` 段合计，`net_liquidation` /
+`gross_position_value` 取券商段值）、富途 MCP 与原生 SDK（逐币种 `cash`；原生 `debtCash`/
+`shortMv` 中 `debtCash` 只做格式校验——逐币种现金行已含负债，再合成一行会双计）、长桥 MCP 与原生
+（`cash_infos` 逐币种求和、原生 `marginCall` 只做格式校验）、复星（单币种现金余额）、嘉信
+（`totalCash` 净现金 + `liquidationValue`）；同花顺的无负债守卫维持 fail-closed（见下方连接器清单）。
 
 **各连接器的空头口径（数量负号）**：
 - **IB Flex**：`OpenPosition` 的 `position` 为负就是空头，按真实负数入库（不再整份失败）；`position=0` 视为已清仓。
@@ -231,8 +259,12 @@ IB Flex 读到的负余额**逐币种按负数入库**，整份快照只推**一
 - **嘉信**：`longQuantity` 为负按负数入库；**保证金账户（`type: MARGIN`）照常读**，`currentBalances.totalCash`
   在保证金账户下通常是含融资的净现金（可为负），负现金按真实负数入库。但嘉信把空头放在独立的
   `shortQuantity` 字段（成本口径不同、需要 `averageShortPrice` 一类的映射），本版未映射，仍 fail-closed。
-- **其它连接器**（富途/长桥/老虎/同花顺/复星等）的适配器层负数量拦截不在本次范围，行为不变；
-  但即使它们传了负数量，schema 与账本层现在都会接受——拦截发生在适配器自己的口径判断里。
+- **其它融资连接器**（富途 MCP/原生、长桥 MCP/原生、老虎、复星）自事项 90 续派起与 IB 同一口径：
+  逐币种现金按 signed 读取、负数原额出负现金行并写标准 `sourceTotals`（见 §3 标准字段表）；
+  持仓数量为负（空头行）仍按各适配器既有口径处理（富途/长桥的 `positionSide`/空头字段拦截维持不变，
+  本次放开的是**现金余额**的负号，不是证券空头映射）。**同花顺**（`ths-client.mjs`）维持现状：
+  `totalLiability ≠ 0` 仍整份拒绝——它是普通账本/基金聚合口径而非融资券商通道，
+  其现金字段没有逐币种融资负债的映射，强行放开会把不可对账的报表当净值入库；要支持需单独设计。
 
 ## 4. Flow 流水（历史事实）
 
