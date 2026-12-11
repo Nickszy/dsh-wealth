@@ -133,6 +133,9 @@ const round2 = (n) => Number(n.toFixed(2))
  *   否则在单币种快照内派生 grossValue + Σ现金（负现金即融资负债，一并冲减）。
  * - currency：上面两个标量总额的计价币种；多币种又没有券商折算总额时不写标量，
  *   绝不跨币种裸加（跨币种净值由账本 summarize() 按汇率折算）。
+ * - 币种一致性：派生标量只在不冲突时产生——调用方声明的 `currency` 若与持仓单币种
+ *   不一致（券商折算总额的币种 ≠ 持仓原币种），不派生另一标量、也不把派生值贴上
+ *   券商币种标签；两个标量只有同币种时才可并存，net 派生要求 gross 本身就是单币种原额。
  * - marginDebtByCurrency：各币种负现金按币种原额记账（负值），多币种下也成立。
  * 调用方把返回值合并进 snapshot.sourceTotals（与既有 totalAsset/netAssets/cash 并存）。
  */
@@ -147,7 +150,10 @@ export function marginTotals(holdings, { netLiquidation = null, grossValue = nul
   const currencies = new Set(rows.map((h) => h?.currency).filter(Boolean))
   const single = currencies.size === 1 ? [...currencies][0] : null
   let gross = grossValue
-  if (gross == null && single) {
+  // 调用方传入的 grossValue 按其声明的 `currency` 计价（调用方契约）；派生 gross 只在
+  // 币种不冲突时产生（未声明币种，或声明币种与持仓单币种一致）。
+  let grossCurrency = grossValue != null ? currency : null
+  if (gross == null && single && (currency == null || currency === single)) {
     let sum = 0, computable = true
     for (const h of rows) {
       if (String(h?.assetClass ?? '').toLowerCase() === 'cash') continue
@@ -155,10 +161,12 @@ export function marginTotals(holdings, { netLiquidation = null, grossValue = nul
       if (price == null || !Number.isFinite(price)) { computable = false; break }
       sum += h.qty * price
     }
-    if (computable) gross = sum
+    if (computable) { gross = sum; grossCurrency = single }
   }
+  // net 派生 = gross + Σ现金：只在 gross 本身就是单币种原额时成立，
+  // 券商折算的 gross（另一币种）加上单币种现金是混币种加法，绝不做。
   let net = netLiquidation
-  if (net == null && gross != null && single) {
+  if (net == null && gross != null && single && grossCurrency === single) {
     net = gross + rows.filter((h) => String(h?.assetClass ?? '').toLowerCase() === 'cash').reduce((sum, h) => sum + h.qty, 0)
   }
   const out = {}

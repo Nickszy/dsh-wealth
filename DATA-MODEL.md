@@ -219,7 +219,11 @@ mcpEndpoint。同一来源账户可以对应多个模型账户的情况被 finge
 口径规则：① `netLiquidation = grossValue + Σ各币种现金（含负值，折算到同一计价币种后）`；
 ② 多币种且没有券商折算总额时**不写**标量 `grossValue`/`netLiquidation`（绝不跨币种裸加），
 但 `marginDebtByCurrency` 逐币种照写，跨币种净值由账本 `summarize()` 按汇率折算；
-③ 标量策略由 `snapshot-schema.mjs` 的 `marginTotals()` 统一派生，各连接器共用同一公式。
+③ 标量策略由 `snapshot-schema.mjs` 的 `marginTotals()` 统一派生，各连接器共用同一公式；
+④ 两个标量只有同计价币种时才可并存：券商折算币种（`currency`）与持仓单币种不一致时，
+派生值一律不写、绝不贴错币种标签（`currency` 还与持仓币种不一致时，sync 对账亦跳过标量比较）；
+⑤ 券商上报的 `netLiquidation` 与按账本持仓＋现金算出的净值可以不同——定价时点与汇率口径不同是常态，
+`sourceTotals` 是来源留档，账本净值以 `summarize()` 为准；单币种同币种时差异过大只记 `TOTAL_MISMATCH` info 提示。
 
 **汇总层同口径拆分（基准币种折算后，`summarize()` 与 MCP 同名）**：
 `grossValueBase`（持仓总市值）+ `cashValueBase`（现金合计，含负值）= `netValueBase`
@@ -241,7 +245,8 @@ cash_infos（available+frozen+settling，withdraw 为子集不叠加）与同花
 连接器现状：IB Flex（期末现金逐币种原额 + 基础货币折算的 `netLiquidation`/`grossValue`）、
 IB Gateway（`cashbalance` + BASE 行净值）、老虎（`cash_balance` 段合计，`net_liquidation` /
 `gross_position_value` 取券商段值）、富途 MCP 与原生 SDK（逐币种 `cash`；原生 `debtCash`/
-`shortMv` 中 `debtCash` 只做格式校验——逐币种现金行已含负债，再合成一行会双计）、长桥 MCP 与原生
+`shortMv` 中 `debtCash` 一般只做格式校验——逐币种现金行已含负债，再合成一行会双计；但
+`debtCash≠0` 却没有任何负现金行时记 `FUTU_DEBT_CASH_UNMAPPED` warning 提示人工核对，不静默漏记）、长桥 MCP 与原生
 （`cash_infos` 逐币种求和、原生 `marginCall` 只做格式校验）、复星（单币种现金余额）、嘉信
 （`totalCash` 净现金 + `liquidationValue`）；同花顺的无负债守卫维持 fail-closed（见下方连接器清单）。
 

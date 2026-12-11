@@ -124,3 +124,35 @@ test('single-currency identity: marginTotals derives gross + cash (incl. debt) =
   assert.equal(multi.currency, undefined)
   assert.deepEqual(multi.marginDebtByCurrency, { SEK: -1234.56 })
 })
+
+test('broker-currency scalars are never mixed with native single-currency derivations', () => {
+  // 券商以 USD 上报净清算值、持仓全是 HKD：派生毛市值是 HKD 原额，不能贴 USD 标签并存。
+  const totals = marginTotals(
+    [stock('00700', 'HK', 'HKD', 100, 300, 400), cashRow('HKD', -100)],
+    { netLiquidation: 5000, currency: 'USD' },
+  )
+  assert.equal(totals.netLiquidation, 5000)
+  assert.equal(totals.currency, 'USD')
+  assert.equal(totals.grossValue, undefined, 'HKD 派生毛市值不得标成 USD')
+  assert.deepEqual(totals.marginDebtByCurrency, { HKD: -100 })
+  // 反向：调用方传入 USD 折算毛市值时，单币种 HKD 持仓不得据此派生混币种净值。
+  const grossOnly = marginTotals(
+    [stock('00700', 'HK', 'HKD', 100, 300, 400), cashRow('HKD', -100)],
+    { grossValue: 28000, currency: 'USD' },
+  )
+  assert.equal(grossOnly.grossValue, 28000)
+  assert.equal(grossOnly.currency, 'USD')
+  assert.equal(grossOnly.netLiquidation, undefined, 'USD 毛市值 + HKD 现金不可派生净值')
+})
+
+test('reconcile skips scalar totals denominated in a different currency than the holdings', () => {
+  // 持仓全 HKD、sourceTotals 标量是 USD 口径：原生数值必然对不上，但那是币种口径差，
+  // 不是数据不一致——不得误报 TOTAL_MISMATCH。
+  const result = mergeSnapshot(ledger(), { id: 's', accountId: 'a' }, {
+    holdings: [stock('00700', 'HK', 'HKD', 100, 300, 400), cashRow('HKD', -100)],
+    complete: true, warnings: [], queriedAt: '2026-12-11T00:00:00Z', uploadedAt: null, quoteDate: null,
+    sourceTotals: { netLiquidation: 5000, grossValue: 28000, currency: 'USD', marginDebtByCurrency: { HKD: -100 } },
+  })
+  const codes = result.snapshot.warningDetails.map(w => w.code)
+  assert.ok(!codes.some(c => c.startsWith('TOTAL_MISMATCH')), JSON.stringify(result.snapshot.warningDetails))
+})
