@@ -156,3 +156,19 @@ test('reconcile skips scalar totals denominated in a different currency than the
   const codes = result.snapshot.warningDetails.map(w => w.code)
   assert.ok(!codes.some(c => c.startsWith('TOTAL_MISMATCH')), JSON.stringify(result.snapshot.warningDetails))
 })
+
+test('a partial-cash snapshot never deletes an existing margin-debt row at the sync entry point', () => {
+  const seeded = mergeSnapshot(ledger(), { id: 's', accountId: 'a' }, multiCurrencySnapshot()).ledger
+  // 第二次同步只有股票段、cash 段为 partial：按合并语义只有 full 段的消失持仓可删，
+  // 既有负现金（融资负债）行必须原样保留，不被覆盖或清掉。
+  const result = mergeSnapshot(seeded, { id: 's', accountId: 'a' }, {
+    holdings: [stock('00700', 'HK', 'HKD', 100, 300, 400)],
+    coverage: { stock: 'full', cash: 'partial' },
+    complete: false, warnings: [], queriedAt: '2026-12-12T00:00:00Z', uploadedAt: null, quoteDate: null,
+  })
+  const instrumentById = new Map(result.ledger.instruments.map(i => [i.id, i]))
+  const cashQty = Object.fromEntries(
+    result.ledger.holdings.filter(h => instrumentById.get(h.instrumentId)?.assetClass === 'cash').map(h => [h.currency, h.qty]),
+  )
+  assert.deepEqual(cashQty, { USD: -158.23, SEK: -1234.56, HKD: 500 }, '旧负债行原样保留，未被删除')
+})
