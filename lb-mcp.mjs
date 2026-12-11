@@ -8,7 +8,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { cashSignOf, isFlowKind, canonicalMarket, marketCurrency } from './model.mjs'
 import { withLongbridge } from './brokers-sdk.mjs'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 // Execution-row validation shared with the native Futu history lives in futu-mcp.mjs.
 // Importing the adapter (never the dispatcher) keeps the graph one-way:
 // history-provider -> registry -> adapters.
@@ -31,14 +31,15 @@ function numeric(value, field, { signed = false, positive = false } = {}) {
   if (positive && !(n > 0)) fail(`${field} must be positive`)
   return n
 }
-function money(value, field) {
+function money(value, field, opts) {
   // Longbridge MCP balances arrive as decimal strings; keep them exact.
+  // 现金类字段可为负（融资负债）时调用方传 { signed: true }。
   if (value == null || value === '') return null
   if (typeof value === 'object') {
     if (typeof value.toString === 'function') value = value.toString()
     else fail(`${field} is invalid`)
   }
-  return numeric(value, field)
+  return numeric(value, field, opts)
 }
 function currency(value, field = 'currency') {
   const c = text(value, field).toUpperCase()
@@ -344,12 +345,13 @@ function cashHoldings(balance, warnings) {
     const infos = Array.isArray(row?.cash_infos) ? row.cash_infos : []
     for (const info of infos) {
       const c = currency(info?.currency || row?.currency, 'account_balance.cash_infos.currency')
-      const available = money(info?.available_cash, 'available_cash')
+      const available = money(info?.available_cash, 'available_cash', { signed: true })
       if (available == null) { warnings.push('LB_MCP_MISSING_CASH:' + c); skipped = true; continue }
-      const frozen = money(info?.frozen_cash, 'frozen_cash') ?? 0
-      const settling = money(info?.settling_cash, 'settling_cash') ?? 0
+      const frozen = money(info?.frozen_cash, 'frozen_cash', { signed: true }) ?? 0
+      const settling = money(info?.settling_cash, 'settling_cash', { signed: true }) ?? 0
       const total = available + frozen + settling
-      if (!(total > 0)) continue
+      // 负合计是融资负债，按真实负数出一个现金行；恰好 0 才不出行。
+      if (total === 0) continue
       list.push({ symbol: `CASH:${c}`, name: `${c} cash`, market: 'CASH', assetClass: 'cash', currency: c, qty: total, avgCost: 1, manualPrice: 1, externalId: `CASH:${c}` })
     }
     if (!infos.length && money(row?.total_cash, 'account_balance.total_cash') != null) {
@@ -411,6 +413,8 @@ export async function fetchLongbridgeMcpSnapshot(source, secrets, signal, deps =
     if (stockResult.skipped) degrade('stock', 'partial')
     if (fundResult.skipped) degrade('fund', 'partial')
     if (cashResult.skipped) degrade('cash', 'partial')
+    const negativeCashCurrencies = cashResult.list.filter((h) => h.qty < 0).map((h) => h.currency)
+    if (negativeCashCurrencies.length) warnings.push(marginCashWarning(negativeCashCurrencies))
     const holdings = [...stockResult.list, ...fundResult.list, ...cashResult.list]
     // 空结果 ≠ 授权失效（同 tiger/futu）：给出可执行的下一步，措辞不含「授权」。
     if (!holdings.length) fail('长桥 MCP 没有返回任何持仓或现金。请确认当前账户内有资产；若资产在别的账户，请在来源配置里改选后再同步')
@@ -433,14 +437,21 @@ export async function fetchLongbridgeMcpSnapshot(source, secrets, signal, deps =
     const singleBalance = balanceRows.length > 0 && balanceCurrencies.size === 1 && !balanceCurrencies.has(null)
     const singleCash = cashResult.list.length > 0 && cashCurrencies.size === 1
     const sourceTotals = {}
+    let brokerNetAssets = null
     if (singleBalance) {
-      const netAssets = balanceRows.reduce((acc, row) => acc + (money(row?.net_assets, 'account_balance.net_assets') ?? 0), 0)
-      if (netAssets) sourceTotals.netAssets = netAssets
+      brokerNetAssets = balanceRows.reduce((acc, row) => acc + (money(row?.net_assets, 'account_balance.net_assets', { signed: true }) ?? 0), 0)
+      if (brokerNetAssets) sourceTotals.netAssets = brokerNetAssets
     }
     if (singleBalance && singleCash) {
-      const totalCash = balanceRows.reduce((acc, row) => acc + (money(row?.total_cash, 'account_balance.total_cash') ?? 0), 0)
+      const totalCash = balanceRows.reduce((acc, row) => acc + (money(row?.total_cash, 'account_balance.total_cash', { signed: true }) ?? 0), 0)
       if (totalCash) sourceTotals.cash = totalCash
     }
+    // 标准字段：netLiquidation 与 netAssets 同源（单 balance 币种时）；grossValue
+    // 单币种持仓时派生；marginDebtByCurrency 逐币种记负现金原额。
+    Object.assign(sourceTotals, marginTotals(filtered, {
+      netLiquidation: singleBalance ? brokerNetAssets : null,
+      currency: singleBalance ? [...balanceCurrencies][0] : null,
+    }))
     if ((!singleBalance && balanceRows.length > 1) || cashCurrencies.size > 1) {
       warnings.push(infoWarning('LB_MCP_MIXED_CURRENCY_TOTALS', 'LB_MCP_MIXED_CURRENCY_TOTALS:多币种资产总额不做汇率折算，已省略合计'))
     }

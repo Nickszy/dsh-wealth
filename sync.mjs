@@ -210,7 +210,7 @@ function reconcileTotals(snapshot) {
   }
   // 现金只有一个持仓行时才可对：现金行的 qty 就是金额。
   const cashRows = snapshot.holdings.filter(h=>h.assetClass === 'cash')
-  if (typeof totals.cash === 'number' && cashRows.length === 1 && Math.abs(totals.cash - cashRows[0].qty) > reconcileTolerance(totals.cash)) warn('cash')
+  if (typeof totals.cash === 'number' && cashRows.length === 1 && (!totals.currency || totals.currency === cashRows[0].currency) && Math.abs(totals.cash - cashRows[0].qty) > reconcileTolerance(totals.cash)) warn('cash')
   // 总资产只在快照为单币种时可对：非现金行 qty×(manualPrice??avgCost)，现金行按 qty 累加。
   if (new Set(snapshot.holdings.map(h=>h.currency)).size !== 1) return
   const sum = snapshot.holdings.reduce((total, h) => {
@@ -219,7 +219,19 @@ function reconcileTotals(snapshot) {
     return price == null ? NaN : total + h.qty * price
   }, 0)
   if (!Number.isFinite(sum)) return
-  for (const key of ['totalAsset','netAssets']) if (typeof totals[key] === 'number' && Math.abs(totals[key] - sum) > reconcileTolerance(totals[key])) warn(key)
+  // sourceTotals.currency 声明的计价币种与持仓单币种不一致时不可原生对账（券商折算值
+  // 不是持仓原币种金额），跳过标量键比较，避免把币种口径差误报成 TOTAL_MISMATCH。
+  if (typeof totals.currency === 'string' && totals.currency !== snapshot.holdings[0].currency) return
+  for (const key of ['totalAsset','netAssets','netLiquidation']) if (typeof totals[key] === 'number' && Math.abs(totals[key] - sum) > reconcileTolerance(totals[key])) warn(key)
+  // grossValue 是非现金持仓总市值（不含任何现金行）：与上面的净值口径分开对账，
+  // 这样融资负债存在时也不会把「毛市值 vs 净值」的口径差误报成不一致。
+  if (typeof totals.grossValue === 'number') {
+    const grossSum = snapshot.holdings.filter(h=>h.assetClass !== 'cash').reduce((total, h) => {
+      const price = h.manualPrice ?? h.avgCost
+      return price == null ? NaN : total + h.qty * price
+    }, 0)
+    if (Number.isFinite(grossSum) && Math.abs(totals.grossValue - grossSum) > reconcileTolerance(totals.grossValue)) warn('grossValue')
+  }
 }
 
 /** Apply authoritative positions only to positions owned by this connection. */

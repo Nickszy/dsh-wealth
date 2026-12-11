@@ -17,7 +17,7 @@
 // no native compilation.
 import http from 'node:http'
 import https from 'node:https'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 import { WINDOW_DAYS, MIN_SPLIT_DAYS, MAX_STEP_BACK_DAYS, addDays, daySpan, readDateRange, historyTimeoutMs } from './flex-history-windows.mjs'
 
 const FLEX_BASE_URL = 'https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService'
@@ -552,32 +552,63 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     const toDate = flexDate(statement.attrs.toDate)
     if (!toDate) fail('IB Flex 报表缺少有效的期末日期（toDate）')
     const holdings = [], warnings = [], ids = new Set(), keys = new Set()
+    // 标准 sourceTotals 的基础货币口径：持仓总市值按行内 fxRateToBase 折到基础货币，
+    // 现金用 BASE_SUMMARY 折算行（券商已算好的总现金，含各币种正负额折算）。任一
+    // 必要折算缺失就只写 marginDebtByCurrency（逐币种原额），不写标量总额、不猜汇率。
+    const fxRateOf = (row) => {
+      const raw = row?.fxRateToBase
+      if (raw == null || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim())) return null
+      const n = Number(raw)
+      return Number.isFinite(n) && n > 0 ? n : null
+    }
+    let grossInBase = 0, grossComputable = true
     for (const row of statement.rows.OpenPosition) {
       const holding = position(row, account, warnings)
       if (!holding) continue
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 持仓存在重复合约或代码歧义；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
+      const fx = fxRateOf(row), price = holding.manualPrice ?? holding.avgCost
+      if (fx === null || price == null) grossComputable = false
+      else grossInBase += holding.qty * price * fx
     }
     const negativeCash = []
+    let baseSummaryCash = null, cashInBase = 0, cashFxComplete = true
     // 两种现金标签都收：真实报表只有 CashReportCurrency。真的两种同时出现时以真实标签为准，
     // 不要把同一批币种算两遍、更不要因为「重复币种行」整轮失败。
     const cashRows = CASH_ROW_TAGS.map(tag => statement.rows[tag]).find(rows => rows.length) ?? []
     for (const row of cashRows) {
-      if (isBaseSummaryRow(row)) continue // 折算汇总行不是真币种，跳过
+      if (isBaseSummaryRow(row)) {
+        // 折算汇总行不入账，但它的 endingCash 是基础货币口径的总现金（含负币种折算），
+        // 正是 netLiquidation 派生需要的现金项。读不到就退逐币种 fxRateToBase 折算。
+        const raw = row?.endingCash
+        if (raw != null && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim()) && Number.isFinite(Number(raw))) baseSummaryCash = Number(raw)
+        continue // 折算汇总行不是真币种，跳过
+      }
       const holding = cashRow(row, account)
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 现金存在重复币种行；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
       if (holding.qty < 0) negativeCash.push(holding.currency)
+      const fx = fxRateOf(row)
+      if (fx === null) cashFxComplete = false
+      else cashInBase += holding.qty * fx
     }
     // 负现金是保证金/融资负债，按真实负数入账（现金合计即净值），逐币种点名是哪几个。
     // 数据是完整的（负数也是真实读到的），所以是 info 而不是 degraded；文案不要命中
     // isAuthFailure 的认证措辞（不写凭据/授权类字眼）。
-    if (negativeCash.length) {
-      warnings.push(infoWarning('NEGATIVE_CASH_INCLUDED', `现金余额为负的币种已按负债计入（${[...new Set(negativeCash)].sort().join('、')}）：现金合计为净值（含融资负债），总资产相应下降`))
-    }
+    if (negativeCash.length) warnings.push(marginCashWarning(negativeCash))
     if (!holdings.length) fail('IB Flex 报表没有返回任何持仓或现金；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产')
+    // 基础货币：优先 AccountInformation 的 reporting currency，其次来源配置里显式填的币种。
+    const information = statement.rows.AccountInformation.find(row => /^[A-Z]{3}$/.test(String(row.currency ?? '').trim()))
+    const configured = typeof settings.config?.currency === 'string' && /^[A-Z]{3}$/.test(settings.config.currency.trim().toUpperCase()) ? settings.config.currency.trim().toUpperCase() : null
+    const baseCurrency = information ? String(information.currency).trim().toUpperCase() : configured
+    const baseCash = baseSummaryCash ?? (cashFxComplete ? cashInBase : null)
+    const standardTotals = marginTotals(holdings, {
+      grossValue: grossComputable && baseCurrency && baseCash !== null ? grossInBase : null,
+      netLiquidation: grossComputable && baseCurrency && baseCash !== null ? grossInBase + baseCash : null,
+      currency: baseCurrency,
+    })
     // Flex 是日终数据：quoteDate 用报告期末日，并用 info 级警告明示非实时。
     warnings.push({ code: 'FLEX_EOD_DATA', severity: 'info', message: `Flex 报表为日终数据（截至 ${toDate}），非实时` })
     return {
@@ -591,6 +622,7 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
       queriedAt: new Date(deps.now?.() ?? Date.now()).toISOString(),
       uploadedAt: null,
       quoteDate: toDate,
+      ...(Object.keys(standardTotals).length ? { sourceTotals: standardTotals } : {}),
     }
   })
 }

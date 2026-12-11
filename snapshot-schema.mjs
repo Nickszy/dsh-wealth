@@ -108,9 +108,75 @@ function identity(row, field) {
   if (row.externalId !== undefined) result.externalId = text(row.externalId, `${field}.externalId`)
   return result
 }
-const TOTAL_KEYS = ['cash', 'totalValue', 'totalAsset', 'netAssets', 'totalCost', 'totalLiability', 'investedPct', 'holdingProfit', 'dayProfit', 'transferIn', 'transferOut', 'assetProfit', 'assetBonus', 'assetStart', 'assetEnd']
+const TOTAL_KEYS = ['cash', 'totalValue', 'totalAsset', 'netAssets', 'totalCost', 'totalLiability', 'investedPct', 'holdingProfit', 'dayProfit', 'transferIn', 'transferOut', 'assetProfit', 'assetBonus', 'assetStart', 'assetEnd', 'netLiquidation', 'grossValue']
+// 允许为负的总额键：现金合计（单币种时）与净资产类总额在融资账户下都是真实负数
+// （净清算值可以为负），是啥就是啥；持仓总市值 grossValue 在空头占优时同样可以为负。
+const SIGNED_TOTAL_KEYS = new Set(['holdingProfit', 'dayProfit', 'assetProfit', 'cash', 'netLiquidation', 'netAssets', 'totalAsset', 'grossValue'])
 // 转账统计的区间说明来自来源接口本身，按文本保留（不是金额字段）。
-const TOTAL_TEXT_KEYS = ['transferFrom', 'transferTo']
+const TOTAL_TEXT_KEYS = ['transferFrom', 'transferTo', 'currency']
+
+/** 负现金（融资负债）已按真实负数计入现金行的统一口径提示（info 级，数据齐全）。
+ * message 刻意避开凭据/授权类措辞，避免被上层误判成认证失败（见 auth-errors.mjs）。 */
+export function marginCashWarning(currencies) {
+  const list = [...new Set(currencies)].sort().join('、')
+  return infoWarning('NEGATIVE_CASH_INCLUDED', `现金余额为负的币种已按负债计入（${list}）：现金合计为净值（含融资负债），总资产相应下降`)
+}
+
+const round2 = (n) => Number(n.toFixed(2))
+
+/**
+ * 标准 sourceTotals 片段：netLiquidation / grossValue / currency / marginDebtByCurrency。
+ * 口径（全仓统一，给下游 family 表 / 日报直接消费）：
+ * - grossValue：非现金持仓总市值 Σ qty×(manualPrice ?? avgCost)；券商已在 reporting
+ *   币种折算好时由调用方经 `grossValue` 传入（如 IB Flex 按 fxRateToBase 折算到基础货币）。
+ * - netLiquidation：扣债后净资产。券商上报了折算总额就用上报值（Tiger/Futu/长桥等），
+ *   否则在单币种快照内派生 grossValue + Σ现金（负现金即融资负债，一并冲减）。
+ * - currency：上面两个标量总额的计价币种；多币种又没有券商折算总额时不写标量，
+ *   绝不跨币种裸加（跨币种净值由账本 summarize() 按汇率折算）。
+ * - 币种一致性：派生标量只在不冲突时产生——调用方声明的 `currency` 若与持仓单币种
+ *   不一致（券商折算总额的币种 ≠ 持仓原币种），不派生另一标量、也不把派生值贴上
+ *   券商币种标签；两个标量只有同币种时才可并存，net 派生要求 gross 本身就是单币种原额。
+ * - marginDebtByCurrency：各币种负现金按币种原额记账（负值），多币种下也成立。
+ * 调用方把返回值合并进 snapshot.sourceTotals（与既有 totalAsset/netAssets/cash 并存）。
+ */
+export function marginTotals(holdings, { netLiquidation = null, grossValue = null, currency = null } = {}) {
+  const rows = Array.isArray(holdings) ? holdings : []
+  const marginDebtByCurrency = {}
+  for (const h of rows) {
+    if (String(h?.assetClass ?? '').toLowerCase() === 'cash' && typeof h.qty === 'number' && h.qty < 0) {
+      marginDebtByCurrency[h.currency] = (marginDebtByCurrency[h.currency] || 0) + h.qty
+    }
+  }
+  const currencies = new Set(rows.map((h) => h?.currency).filter(Boolean))
+  const single = currencies.size === 1 ? [...currencies][0] : null
+  let gross = grossValue
+  // 调用方传入的 grossValue 按其声明的 `currency` 计价（调用方契约）；派生 gross 只在
+  // 币种不冲突时产生（未声明币种，或声明币种与持仓单币种一致）。
+  let grossCurrency = grossValue != null ? currency : null
+  if (gross == null && single && (currency == null || currency === single)) {
+    let sum = 0, computable = true
+    for (const h of rows) {
+      if (String(h?.assetClass ?? '').toLowerCase() === 'cash') continue
+      const price = h.manualPrice ?? h.avgCost
+      if (price == null || !Number.isFinite(price)) { computable = false; break }
+      sum += h.qty * price
+    }
+    if (computable) { gross = sum; grossCurrency = single }
+  }
+  // net 派生 = gross + Σ现金：只在 gross 本身就是单币种原额时成立，
+  // 券商折算的 gross（另一币种）加上单币种现金是混币种加法，绝不做。
+  let net = netLiquidation
+  if (net == null && gross != null && single && grossCurrency === single) {
+    net = gross + rows.filter((h) => String(h?.assetClass ?? '').toLowerCase() === 'cash').reduce((sum, h) => sum + h.qty, 0)
+  }
+  const out = {}
+  if (gross != null && Number.isFinite(gross)) out.grossValue = round2(gross)
+  if (net != null && Number.isFinite(net)) out.netLiquidation = round2(net)
+  const ccy = currency ?? single
+  if ((out.grossValue !== undefined || out.netLiquidation !== undefined) && ccy) out.currency = ccy
+  if (Object.keys(marginDebtByCurrency).length) out.marginDebtByCurrency = marginDebtByCurrency
+  return out
+}
 
 /** Validate the whole snapshot before returning a detached, allowlisted value. */
 export function normalizeSnapshot(snapshot) {
@@ -163,10 +229,31 @@ export function normalizeSnapshot(snapshot) {
     const totals = object(input.sourceTotals, 'snapshot.sourceTotals')
     result.sourceTotals = {}
     for (const key of TOTAL_KEYS) if (totals[key] !== undefined) {
-      result.sourceTotals[key] = totals[key] === null ? null : number(totals[key], `sourceTotals.${key}`, ['holdingProfit', 'dayProfit', 'assetProfit'].includes(key))
+      result.sourceTotals[key] = totals[key] === null ? null : number(totals[key], `sourceTotals.${key}`, SIGNED_TOTAL_KEYS.has(key))
     }
     for (const key of TOTAL_TEXT_KEYS) if (totals[key] !== undefined) {
-      result.sourceTotals[key] = totals[key] === null ? null : text(totals[key], `sourceTotals.${key}`)
+      if (key === 'currency') {
+        if (totals[key] === null) result.sourceTotals[key] = null
+        else {
+          const ccy = text(totals[key], `sourceTotals.${key}`).toUpperCase()
+          if (!/^[A-Z]{3}$/.test(ccy)) fail(`sourceTotals.${key} must be a three-letter currency`)
+          result.sourceTotals[key] = ccy
+        }
+      } else {
+        result.sourceTotals[key] = totals[key] === null ? null : text(totals[key], `sourceTotals.${key}`)
+      }
+    }
+    // 各币种融资负债：键是币种、值是该币种负现金的原额（负值）。多币种下逐币种记账，
+    // 不跨币种加总——这是下游区分「持仓总市值」与「扣债后净资产」的权威拆分之一。
+    if (totals.marginDebtByCurrency !== undefined) {
+      const debts = object(totals.marginDebtByCurrency, 'sourceTotals.marginDebtByCurrency')
+      result.sourceTotals.marginDebtByCurrency = {}
+      for (const [ccy, value] of Object.entries(debts)) {
+        if (!/^[A-Z]{3}$/.test(ccy)) fail(`sourceTotals.marginDebtByCurrency.${ccy} must be a three-letter currency`)
+        const n = number(value, `sourceTotals.marginDebtByCurrency.${ccy}`, true)
+        if (n > 0) fail(`sourceTotals.marginDebtByCurrency.${ccy} must be negative or zero`)
+        result.sourceTotals.marginDebtByCurrency[ccy] = n === 0 ? 0 : n
+      }
     }
   }
   return result

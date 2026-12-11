@@ -76,6 +76,35 @@ test('normalizer keeps broker-reported net assets (futu/longbridge MCP report ne
   raw.sourceTotals = { netAssets: '12345.6', cash: 10 }
   assert.deepEqual(normalizeSnapshot(raw).sourceTotals, { cash: 10, netAssets: 12345.6 })
 })
+test('normalizer keeps standard net-liquidation fields: signed cash/net totals and per-currency margin debt', () => {
+  const raw = canonical()
+  // 融资账户：单币种现金合计为负、净清算值为负都不能被非负校验拒（是啥就是啥）。
+  raw.sourceTotals = { cash: '-158.23', netLiquidation: '-42.5', grossValue: 38020, currency: 'hkd', marginDebtByCurrency: { USD: '-158.23', SEK: -1234.56 }, secret: 'remove' }
+  const result = normalizeSnapshot(raw)
+  assert.deepEqual(result.sourceTotals, {
+    cash: -158.23, netLiquidation: -42.5, grossValue: 38020, currency: 'HKD',
+    marginDebtByCurrency: { USD: -158.23, SEK: -1234.56 },
+  })
+  // 融资负债映射只收负值（或零）：正值是把资产误报成负债，直接拒绝而不是翻正。
+  for (const bad of [
+    { marginDebtByCurrency: { USD: 5 } },
+    { marginDebtByCurrency: { US: -5 } },
+    { marginDebtByCurrency: { USD: 'abc' } },
+    { marginDebtByCurrency: { USD: null } },
+    { marginDebtByCurrency: null },
+    { marginDebtByCurrency: [] },
+    { currency: 'US' },
+    { currency: 12 },
+    { netLiquidation: 'abc' },
+    { grossValue: '' },
+  ]) {
+    const copy = canonical(); copy.sourceTotals = bad
+    assert.throws(() => normalizeSnapshot(copy), undefined, JSON.stringify(bad))
+  }
+  // -0 归一成 +0，与 qty 同一规矩。
+  const zero = canonical(); zero.sourceTotals = { marginDebtByCurrency: { USD: '-0' } }
+  assert.ok(!Object.is(normalizeSnapshot(zero).sourceTotals.marginDebtByCurrency.USD, -0))
+})
 test('unknown holding cost survives as null, distinct from a real zero cost', () => {
   const raw = canonical(); raw.holdings[0].avgCost = null
   const result = normalizeSnapshot(raw)

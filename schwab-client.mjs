@@ -27,7 +27,7 @@
 import http from 'node:http'
 import https from 'node:https'
 import { createHash } from 'node:crypto'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 
 export const SCHWAB_AUTHORIZE_URL = 'https://api.schwabapi.com/v1/oauth/authorize'
 export const SCHWAB_TOKEN_URL = ['https://api.schwabapi.com', 'v1', 'oauth', 'token'].join('/')
@@ -524,6 +524,9 @@ export async function fetchSchwabSnapshot(source, secrets = {}, signal, deps = {
       warnings.push({ code: 'SCHWAB_MONEY_MARKET_IN_CASH', severity: 'info', message: `货币基金（合计 ${moneyMarket.toFixed(2)}）已计入现金余额 totalCash，不再单列为持仓` })
     }
     holdings.push({ symbol: `CASH:${currency}`, name: `${currency} cash`, market: 'CASH', assetClass: 'cash', currency, qty: cash.qty, avgCost: 1, manualPrice: 1, externalId: `cash:${currency}` })
+    if (cash.qty < 0) warnings.push(marginCashWarning([currency]))
+    const liquidationValue = optionalNumber(account.currentBalances?.liquidationValue, '清算价值 liquidationValue')
+    const standardTotals = marginTotals(holdings, { netLiquidation: liquidationValue, currency })
     const deadline = refreshTokenDeadline(secrets)
     if (deadline !== null && deadline - now <= REFRESH_WARNING_LEAD_MS && deadline > now) {
       // 到期前提示：refresh token 7 天不可续期，提前重新授权才不中断自动同步。
@@ -538,6 +541,7 @@ export async function fetchSchwabSnapshot(source, secrets = {}, signal, deps = {
       uploadedAt: null,
       // 实时快照口径：没有报表期末日。
       quoteDate: null,
+      ...(Object.keys(standardTotals).length ? { sourceTotals: standardTotals } : {}),
     }
   })
 }

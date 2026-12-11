@@ -128,20 +128,34 @@ function buildAccountsBrief(db) {
     const cur = h.currency || ins?.currency || base
     const rate = typeof fx[cur] === 'number' && Number.isFinite(fx[cur]) ? fx[cur] : null
     const price = valuationPrice(h)
-    const agg = valueByAccount.get(h.accountId) || { valueBase: 0, costBase: 0, pnlBase: 0, holdings: 0 }
+    const agg = valueByAccount.get(h.accountId) || { valueBase: 0, costBase: 0, pnlBase: 0, grossValueBase: 0, cashValueBase: 0, marginDebtBase: 0, marginDebtByCurrency: {}, holdings: 0 }
     if (price != null && rate != null) {
       const v = h.qty * price * rate
       agg.valueBase += v; agg.holdings++
+      // 与 summarize() 同口径拆分：毛市值只含非现金行，负现金（融资负债）单列 marginDebt，
+      // marginDebtByCurrency 是各币种负现金的原额（qty 本身即金额，单价为 1）。
+      const isCash = String(ins?.assetClass ?? '').toLowerCase() === 'cash'
+      if (isCash) {
+        agg.cashValueBase += v
+        if (h.qty < 0) {
+          agg.marginDebtBase += v
+          agg.marginDebtByCurrency[cur] = (agg.marginDebtByCurrency[cur] || 0) + h.qty
+        }
+      } else agg.grossValueBase += v
       if (h.avgCost != null) { const c = h.qty * h.avgCost * rate; agg.costBase += c; agg.pnlBase += v - c }
     }
     valueByAccount.set(h.accountId, agg)
   }
   return (db.accounts || []).map((a) => {
-    const agg = valueByAccount.get(a.id) || { valueBase: 0, costBase: 0, pnlBase: 0, holdings: 0 }
+    const agg = valueByAccount.get(a.id) || { valueBase: 0, costBase: 0, pnlBase: 0, grossValueBase: 0, cashValueBase: 0, marginDebtBase: 0, marginDebtByCurrency: {}, holdings: 0 }
     return {
       id: a.id, name: a.name, type: a.type || null, currency: a.currency || base,
       includeInAggregate: a.includeInAggregate !== false, archived: !!a.archived,
-      holdings: agg.holdings, valueBase: round2(agg.valueBase), costBase: round2(agg.costBase), pnlBase: round2(agg.pnlBase),
+      holdings: agg.holdings, valueBase: round2(agg.valueBase), netValueBase: round2(agg.valueBase),
+      grossValueBase: round2(agg.grossValueBase), cashValueBase: round2(agg.cashValueBase), marginDebtBase: round2(agg.marginDebtBase),
+      marginDebtByCurrency: Object.fromEntries(Object.entries(agg.marginDebtByCurrency).map(([k, v]) => [k, round2(v)])),
+      sourceTotals: a.sourceTotals || null,
+      costBase: round2(agg.costBase), pnlBase: round2(agg.pnlBase),
     }
   })
 }
@@ -170,7 +184,10 @@ function buildMetrics(db, summary, accountsBrief) {
   const share = (arr) => (arr || []).map((x) => ({ key: x.assetClass ?? x.accountId ?? x.name, label: x.accountId ? (accountsBrief.find((a) => a.id === x.accountId)?.name || x.accountId) : (x.assetClass || x.name), valueBase: x.valueBase, weight: x.weight }))
   return {
     baseCurrency: base,
-    totalValueBase: summary.totalValueBase, totalCostBase: summary.totalCostBase, totalPnlBase: summary.totalPnlBase,
+    totalValueBase: summary.totalValueBase, totalNetValueBase: summary.totalNetValueBase ?? summary.totalValueBase,
+    totalGrossValueBase: summary.totalGrossValueBase ?? null, totalCashBase: summary.totalCashBase ?? null,
+    totalMarginDebtBase: summary.totalMarginDebtBase ?? null, totalMarginDebtByCurrencyBase: summary.totalMarginDebtByCurrencyBase ?? null,
+    totalCostBase: summary.totalCostBase, totalPnlBase: summary.totalPnlBase,
     pnlPct: summary.totalCostBase ? round2((summary.totalPnlBase / summary.totalCostBase) * 100) : null,
     holdingsWithoutCost: summary.holdingsWithoutCost || 0, excludedCount: summary.excludedCount || 0,
     change7d, change7dPct, change7dFrom, change7dSampleN: change7dFrom ? 2 : 0,

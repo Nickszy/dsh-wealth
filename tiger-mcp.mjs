@@ -8,7 +8,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { cashSignOf, isFlowKind } from './model.mjs'
 import { createMcpHttpClient } from './mcp-http.mjs'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 
 export const TIGER_MCP_ENDPOINT = 'https://mcp.tigerfintech.com/mcp'
 export const TIGER_OAUTH_ISSUER = 'https://openapi-oauth2.tigerfintech.com'
@@ -57,6 +57,7 @@ const VALUE_FIELDS = ['market_value', 'marketValue', 'value', 'position_value', 
 const CURRENCY_FIELDS = ['currency', 'currency_code', 'currencyCode']
 const NAME_FIELDS = ['name', 'symbol_name', 'symbolName', 'stock_name', 'stockName']
 const ASSET_TOTAL_FIELDS = ['net_liquidation', 'netLiquidation', 'total_assets', 'totalAssets', 'equity_with_loan', 'equityWithLoan', 'total_asset', 'totalAsset']
+const GROSS_VALUE_FIELDS = ['gross_position_value', 'grossPositionValue', 'gross_value', 'grossValue']
 const CASH_FIELDS = ['cash', 'cash_balance', 'cashBalance', 'available_cash', 'availableCash', 'total_cash', 'totalCash']
 const UNREALIZED_FIELDS = ['unrealized_pnl', 'unrealizedPnl', 'unrealized_profit', 'unrealizedProfit', 'profit']
 const MARKET_BY_CODE = { US: 'US', HK: 'HK', CN: 'CN', SH: 'CN', SZ: 'CN' }
@@ -361,25 +362,33 @@ function assetSummary(payload) {
   const segments = Array.isArray(payload?.segments) ? payload.segments : null
   if (segments && segments.length) {
     const cash = new Map()
-    let total = 0, hasTotal = false, unrealized = 0, hasUnrealized = false
+    const segmentCurrencies = new Set()
+    let total = 0, hasTotal = false, unrealized = 0, hasUnrealized = false, gross = 0, hasGross = false
     for (const seg of segments) {
       if (!seg || typeof seg !== 'object') continue
       const nlv = number(pick(seg, ASSET_TOTAL_FIELDS))
       if (nlv !== null) { total += nlv; hasTotal = true }
       const currency = text(pick(seg, CURRENCY_FIELDS))?.toUpperCase()
+      if (currency && /^[A-Z]{3}$/.test(currency)) segmentCurrencies.add(currency)
       const balance = number(pick(seg, CASH_FIELDS))
       // 现金允许为负（融资融券负债），不能像旧逻辑那样丢掉负值。
       if (currency && balance !== null && /^[A-Z]{3}$/.test(currency)) cash.set(currency, (cash.get(currency) || 0) + balance)
+      const grossValue = number(pick(seg, GROSS_VALUE_FIELDS))
+      if (grossValue !== null) { gross += grossValue; hasGross = true }
       const pnl = number(pick(seg, UNREALIZED_FIELDS))
       if (pnl !== null) { unrealized += pnl; hasUnrealized = true }
     }
     return {
       total: hasTotal ? total : null,
+      // segments 跨多个计价币种时毛市值不再由本层裸加（与既有 total 的
+      //  单账户单计价段假设一致由调用方以单币种段为准）。
+      gross: hasGross && segmentCurrencies.size <= 1 ? gross : null,
+      currencies: [...segmentCurrencies],
       cash: [...cash.entries()].map(([currency, balance]) => ({ currency, cash: balance })),
       unrealized: hasUnrealized ? unrealized : null,
     }
   }
-  return { total: assetTotal(payload), cash: cashRows(payload), unrealized: unrealizedTotal(payload) }
+  return { total: assetTotal(payload), gross: null, currencies: [], cash: cashRows(payload), unrealized: unrealizedTotal(payload) }
 }
 
 function cashRows(payload) {
@@ -514,13 +523,12 @@ export async function fetchTigerSnapshot(source, secrets, signal, deps = {}) {
       seen.add(key)
       holdings.push(holding)
     }
-    const summary = assets ? assetSummary(assets) : { total: null, cash: [], unrealized: null }
-    // 快照契约：qty 必须非负（与富途一致）。负现金是融资负债，不能作为持仓行，
-    // 用警告明示，来源总资产（sourceTotals）仍如实保存。
-    const cash = summary.cash.filter((row) => row.cash > 0)
-    for (const debt of summary.cash.filter((row) => row.cash < 0)) {
-      warnings.push(`TIGER_MARGIN_CASH:${debt.currency} ${debt.cash} 融资负债未计入现金行，持仓合计会比来源总资产偏高`)
-    }
+    const summary = assets ? assetSummary(assets) : { total: null, gross: null, currencies: [], cash: [], unrealized: null }
+    // 负现金是融资负债，按真实负数作为现金行入账（与 IB Flex 同一口径）：现金行合计
+    // 即净现金，持仓合计与来源总资产（net_liquidation）同口径，不再把负债丢在行外。
+    const cash = summary.cash.filter((row) => row.cash !== 0)
+    const negativeCurrencies = summary.cash.filter((row) => row.cash < 0).map((row) => row.currency)
+    if (negativeCurrencies.length) warnings.push(marginCashWarning(negativeCurrencies))
     for (const row of cash) {
       const key = 'CASH:' + row.currency
       if (seen.has(key)) continue
@@ -534,11 +542,21 @@ export async function fetchTigerSnapshot(source, secrets, signal, deps = {}) {
     const sourceTotals = {}
     if (summary.total !== null) sourceTotals.totalAsset = summary.total
     const cashCurrencies = new Set(summary.cash.map((row) => row.currency))
-    // 负现金是融资负债（已由 TIGER_MARGIN_CASH 告警说明），不能作为现金合计，否则整份快照被拒。
+    // 单币种现金合计（含负数：负合计就是该币种的融资负债净额）；多币种不裸加，
+    // 逐币种金额在现金行与 marginDebtByCurrency 里。
     const cashSum = summary.cash.reduce((sum, row) => sum + row.cash, 0)
-    if (cashCurrencies.size === 1 && cashSum >= 0) sourceTotals.cash = cashSum
+    if (cashCurrencies.size === 1) sourceTotals.cash = cashSum
     else if (cashCurrencies.size > 1) warnings.push(infoWarning('TIGER_MIXED_CURRENCY_TOTALS', `TIGER_MIXED_CURRENCY_TOTALS:现金涉及 ${[...cashCurrencies].join('/')} 多个币种，未汇总 cash`))
     if (summary.unrealized !== null) sourceTotals.holdingProfit = summary.unrealized
+    // 标准字段：netLiquidation 用券商 net_liquidation 合计，grossValue 用券商
+    // gross_position_value 合计（缺失时由 marginTotals 按单币种持仓派生）。
+    Object.assign(sourceTotals, marginTotals(holdings, {
+      // 多计价币种段时不把券商 nlv 裸加成标准 netLiquidation（totalAsset 旧字段维持原样）；
+      // 逐币种净额在现金行 / marginDebtByCurrency 里，跨币种净值由账本汇总折算。
+      netLiquidation: summary.currencies?.length <= 1 ? summary.total : null,
+      grossValue: summary.gross,
+      currency: summary.currencies?.length === 1 ? summary.currencies[0] : null,
+    }))
 
     const priced = holdings.filter((h) => h.market !== 'CASH').every((h) => h.manualPrice != null)
     if (!priced) warnings.push(infoWarning('PRICE_UNAVAILABLE', '部分证券缺少现价，按成本暂估'))

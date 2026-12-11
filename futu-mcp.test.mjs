@@ -120,6 +120,25 @@ test('single-currency account emits netAssets and cash totals', async () => {
   assert.equal(snapshot.warnings.length, 0)
 })
 
+test('snapshot records negative cash (margin debt) as a real negative cash row with standard totals', async () => {
+  const deps = snapshotDeps({
+    account_positions: () => ({ positions: [POSITIONS.positions[0]] }),
+    account_funds: () => ({ currency: 'HKD', cash: '-158.23', total_assets: '37862.02', available_funds: '-158.23', frozen_cash: '0' }),
+  })
+  const raw = await fetchFutuMcpSnapshot({ transport: 'mcp', brokerAccountId: '123456' }, SECRET, undefined, deps)
+  const snapshot = assertSnapshotContract(raw, { complete: true })
+  const cash = snapshot.holdings.find(h => h.symbol === 'CASH:HKD')
+  assert.equal(cash.qty, -158.23, '融资负债按真实负数入账，不再被 >0 过滤丢弃')
+  // 标准字段：毛市值 = 100×380.2；净值 = 毛市值 + 负现金，与券商 total_assets 一致。
+  assert.equal(snapshot.sourceTotals.grossValue, 38020)
+  assert.equal(snapshot.sourceTotals.netLiquidation, 37862.02)
+  assert.equal(snapshot.sourceTotals.cash, -158.23)
+  assert.deepEqual(snapshot.sourceTotals.marginDebtByCurrency, { HKD: -158.23 })
+  assert.equal(snapshot.sourceTotals.currency, 'HKD')
+  const warning = snapshot.warningDetails.find(w => w.code === 'NEGATIVE_CASH_INCLUDED')
+  assert.ok(warning && warning.severity === 'info' && warning.message.includes('HKD'), JSON.stringify(snapshot.warningDetails))
+})
+
 test('position without cost price is imported with avgCost null and keeps complete coverage', async () => {
   const deps = snapshotDeps({ account_positions: () => ({ positions: [
     { position_side: 'LONG', code: 'HK.00700', qty: '100', currency: 'HKD', nominal_price: '380.2', cost_price: '350.5', security_type: 'STOCK' },

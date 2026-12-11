@@ -1,7 +1,7 @@
 // Standalone read-only official SDK adapters. Verified npm tarballs:
 // futu-api@10.12.7208 (main.js, proto.js); longport@4.3.7 (index.d.ts).
 // No environment credential loading, SDK subscriptions, unlocks, or order calls.
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 export const BROKER_SDK_VERSIONS = Object.freeze({ 'futu-api': '10.12.7208', longport: '4.3.7' })
 const fail = (message) => { throw new Error(message) }
 function text(v, field) { if (typeof v !== 'string' || !v.trim()) fail(`${field} is required`); return v.trim() }
@@ -36,7 +36,8 @@ function snapshot(holdings, warnings, complete, deps, coverage) {
   else out.complete = complete
   return out
 }
-function cash(c, qty) { return { symbol: `CASH:${c}`, name: `${c} cash`, market: 'CASH', assetClass: 'cash', currency: c, qty: numeric(qty, `${c} cash (margin liabilities unsupported)`), avgCost: 1, manualPrice: 1 } }
+// 现金按 signed 读：融资账户的某币种现金可以是负数（融资负债），按真实负数出一条现金行。
+function cash(c, qty) { return { symbol: `CASH:${c}`, name: `${c} cash`, market: 'CASH', assetClass: 'cash', currency: c, qty: numeric(qty, `${c} cash`, true), avgCost: 1, manualPrice: 1 } }
 function deadline(signal, deps) {
   const controller = new AbortController(), ms = deps.timeoutMs ?? 30000
   if (!Number.isFinite(ms) || ms <= 0) fail('timeoutMs must be positive')
@@ -142,9 +143,16 @@ export async function fetchFutuSnapshot(source, secrets, signal, deps = {}) {
     if (!positions) warnings.push('POSITIONS_UNAVAILABLE: Futu GetPositionList failed; existing stock holdings must not be pruned')
     if (!fundsResponse) warnings.push('CASH_UNAVAILABLE: Futu GetFunds failed; existing cash must not be pruned')
     const funds = fundsResponse?.funds
+    let debtCash = null
     if (fundsResponse) {
       if (!funds || ftCurrency(funds.currency) !== c) fail('Futu funds currency does not match source.currency')
-      for (const key of ['debtCash', 'shortMv']) if (funds[key] != null && numeric(funds[key], key, true) !== 0) fail('Futu margin liabilities or short positions are unsupported')
+      // debtCash 不再是拒绝理由：逐币种现金余额（cashInfoList）已按真实符号入账，
+      // 融资负债就体现在某币种 cash 为负里；debtCash 是 reporting 币种的汇总，
+      // 再据此合成一行会与逐币种行双计、币种归属也无从摊分——只做数值格式校验。
+      // shortMv 仍 fail-closed：空头持仓本适配器没有映射（positionSide 已拦），
+      // 有空头市值却读不到对应行时整份快照会系统性高估，不能静默放行。
+      if (funds.debtCash != null) debtCash = numeric(funds.debtCash, 'debtCash', true)
+      if (funds.shortMv != null && numeric(funds.shortMv, 'shortMv', true) !== 0) fail('Futu short positions are unsupported')
     }
     for (const p of array(positions?.positionList ?? [], 'Futu positionList')) {
       if (p.positionSide !== 0) fail('Futu short/unknown position side is unsupported')
@@ -168,8 +176,17 @@ export async function fetchFutuSnapshot(source, secrets, signal, deps = {}) {
         warnings.push('CASH_UNAVAILABLE: native-currency cash details unavailable; converted funds.cash is not a native balance; existing cash must not be pruned')
       }
     }
+    const negativeCurrencies = holdings.filter((h) => h.assetClass === 'cash' && h.qty < 0).map((h) => h.currency)
+    if (negativeCurrencies.length) warnings.push(marginCashWarning(negativeCurrencies))
+    // debtCash 非零却没有任何负现金行：汇总与逐币种明细对不上，负债没有摊入任何现金行。
+    // 与 shortMv 同理 fail-closed：放行会让按持仓求和系统性高估净值，且 cash 段完整时
+    // mergeSnapshot 会以正现金覆盖旧负债行——整份快照拒绝，旧账原样不动。
+    if (debtCash && !negativeCurrencies.length) fail('Futu debtCash is nonzero but no negative cash row maps the margin liability')
     const out = snapshot(holdings, warnings, undefined, deps, coverage)
-    if (fundsResponse) out.sourceTotals = { totalAsset: numeric(funds.totalAssets, 'Futu totalAssets') }
+    if (fundsResponse) {
+      const totalAssets = numeric(funds.totalAssets, 'Futu totalAssets', true)
+      out.sourceTotals = { totalAsset: totalAssets, ...marginTotals(holdings, { netLiquidation: totalAssets, currency: c }) }
+    }
     return out
   })
 }
@@ -253,24 +270,36 @@ export async function fetchLongbridgeSnapshot(source, secrets, signal, deps = {}
       if (p.currentNetAssetValue == null) warnings.push(infoWarning('PRICE_UNAVAILABLE', `PRICE_UNAVAILABLE:${symbol}`))
       holdings.push({ symbol, name: typeof p.symbolName === 'string' && p.symbolName.trim() ? p.symbolName : symbol, market: 'FUND', assetClass: 'fund', currency: currency(p.currency), qty, avgCost: cost(p.costNetAssetValue, 'Longbridge fund cost'), manualPrice: p.currentNetAssetValue == null ? null : numeric(p.currentNetAssetValue, 'Longbridge fund NAV') })
     }
+    let brokerNetLiquidation = null, brokerNetCurrency = null
     if (balances) {
       const balanceRows = array(balances, 'Longbridge accountBalance'), nativeCash = new Map()
       let complete = balanceRows.length > 0
+      // netAssets 是 reporting 币种的折算总额：仅当全部行同币种时作标准 netLiquidation
+      // （只留档展示，不参与持仓求和，与既有约定一致）。
+      const balanceCurrencies = new Set(balanceRows.map((b) => { try { return currency(b.currency, 'balance currency') } catch { return null } }))
+      if (balanceRows.length && balanceCurrencies.size === 1 && !balanceCurrencies.has(null)) {
+        brokerNetLiquidation = balanceRows.reduce((sum, b) => sum + numeric(b.netAssets, 'netAssets', true), 0)
+        brokerNetCurrency = [...balanceCurrencies][0]
+      }
+      // 融资账户照常读：marginCall 只是风险提示不拒单；逐币种原生现金可为负
+      // （availableCash 为负即融资负债），按真实符号求和后出负现金行。总额读 signed。
       for (const b of balanceRows) {
         currency(b.currency, 'balance currency')
-        if (b.marginCall != null && numeric(b.marginCall, 'marginCall', true) !== 0) fail('Longbridge margin liabilities are unsupported')
-        numeric(b.totalCash, 'totalCash (negative cash/margin unsupported)')
+        if (b.marginCall != null) numeric(b.marginCall, 'marginCall', true)
+        numeric(b.totalCash, 'totalCash', true)
         const infos = array(b.cashInfos, 'balance.cashInfos')
         if (!infos.length) complete = false
         for (const info of infos) {
-          const c = currency(info.currency), available = numeric(info.availableCash, 'availableCash (margin liabilities unsupported)'), frozen = numeric(info.frozenCash, 'frozenCash'), settling = numeric(info.settlingCash, 'settlingCash', true)
+          const c = currency(info.currency), available = numeric(info.availableCash, 'availableCash', true), frozen = numeric(info.frozenCash, 'frozenCash', true), settling = numeric(info.settlingCash, 'settlingCash', true)
           // withdrawCash is an availability subset, not an additional cash asset.
-          const qty = numeric(available + frozen + settling, 'native cash (margin liabilities unsupported)')
+          const qty = numeric(available + frozen + settling, 'native cash', true)
           if (nativeCash.has(c) && nativeCash.get(c) !== qty) fail(`Conflicting native cash balances for ${c}`)
           nativeCash.set(c, qty)
         }
       }
       for (const [c, qty] of nativeCash) holdings.push(cash(c, qty))
+      const negativeCurrencies = [...nativeCash.entries()].filter(([, qty]) => qty < 0).map(([c]) => c)
+      if (negativeCurrencies.length) warnings.push(marginCashWarning(negativeCurrencies))
       if (!complete) {
         coverage.cash = 'partial'
         warnings.push('CASH_UNAVAILABLE: native cash details missing; existing holdings must not be pruned')
@@ -279,6 +308,9 @@ export async function fetchLongbridgeSnapshot(source, secrets, signal, deps = {}
       warnings.push('CASH_UNAVAILABLE: Longbridge accountBalance failed; existing cash must not be pruned')
     }
     // totalCash/netAssets are converted reporting totals; never add to components.
-    return snapshot(holdings, warnings, undefined, deps, coverage)
+    const out = snapshot(holdings, warnings, undefined, deps, coverage)
+    const standardTotals = marginTotals(out.holdings, { netLiquidation: brokerNetLiquidation, currency: brokerNetCurrency })
+    if (Object.keys(standardTotals).length) out.sourceTotals = standardTotals
+    return out
   })
 }

@@ -311,8 +311,8 @@ test('positions and balances become a contract-valid snapshot in the account cur
   // 由 symbols.normalizeSymbol 统一收敛为 OTHER，绝不猜成某个国内市场。
   assert.equal(raw.holdings.find(h => h.symbol === 'ABC').market, 'SCHWAB')
   assert.equal(snapshot.holdings.find(h => h.symbol === 'ABC').market, 'OTHER')
-  // 单一币种：不加总也不需要省略 sourceTotals（本来就没算）。
-  assert.equal(raw.sourceTotals, undefined)
+  // 标准 sourceTotals：清算净值取券商 liquidationValue，毛市值由单币种持仓派生。
+  assert.deepEqual(raw.sourceTotals, { grossValue: 1330, netLiquidation: 6500, currency: 'USD' })
 })
 
 test('multiple currencies are never summed into one total', async () => {
@@ -320,7 +320,8 @@ test('multiple currencies are never summed into one total', async () => {
   const raw = await fetchSchwabSnapshot(source, secrets, undefined, f.deps)
   // 简单保证：现金只有账户币种这一行，且没有 sourceTotals.cash 这类跨币种加总。
   assertNoCrossCurrencySum(raw, ['cash', 'totalValue'])
-  assert.equal(raw.sourceTotals, undefined)
+  assert.equal(raw.sourceTotals?.cash, undefined)
+  assert.equal(raw.sourceTotals?.netLiquidation, 6500)
 })
 
 test('a missing market price is a warning, never a fabricated zero', async () => {

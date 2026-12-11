@@ -45,16 +45,17 @@ export function apply(ctx) {
       if (!['/portfolio-preview', '/portfolio-preview/', '/portfolio-preview/index.html'].includes(path)) {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); res.end('not found'); return
       }
+      // 页面与未构建提示共用同一组安全头：错误响应同样不得被缓存、同样受 CSP 约束。
+      const securityHeaders = {
+        'cache-control': 'no-store',
+        'content-security-policy': "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-ancestors 'self'",
+      }
       if (!existsSync(PAGE)) {
-        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' })
+        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', ...securityHeaders })
         res.end('预览页尚未构建：在插件仓库运行 node scripts/preview-build.mjs')
         return
       }
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'no-store',
-        'content-security-policy': "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-ancestors 'self'",
-      })
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', ...securityHeaders })
       res.end(readFileSync(PAGE))
     },
   }), 'dsh-wealth-preview: static preview page')

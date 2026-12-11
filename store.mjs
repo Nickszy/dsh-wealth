@@ -836,7 +836,11 @@ export function applyOp(db, op, payload = {}) {
 export function summarize(db) {
   const base = db.baseCurrency || 'CNY'
   const fx = { ...db.fx, [base]: 1 }
-  const aggregate = (metadata) => ({ ...metadata, valueBase: 0, costBase: 0, pnlBase: 0, holdings: 0, excludedHoldings: 0 })
+  // 每个聚合同时拆「持仓总市值 / 现金 / 融资负债」三项（基准币折算后）：
+  // grossValueBase = 非现金持仓市值合计；cashValueBase = 现金行合计（含负现金）；
+  // marginDebtBase = 负现金行合计（≤0，即融资负债被扣减的那部分）；
+  // 恒有 netValueBase(=valueBase) = grossValueBase + cashValueBase。
+  const aggregate = (metadata) => ({ ...metadata, valueBase: 0, costBase: 0, pnlBase: 0, grossValueBase: 0, cashValueBase: 0, marginDebtBase: 0, marginDebtByCurrencyBase: {}, holdings: 0, excludedHoldings: 0 })
   // 合并开关：includeInAggregate === false 的账户不并入合并计算（默认 true）。
   // 该账户在 byAccount 里仍出现（供界面显示「未并入」），但它的持仓不计入总市值/
   // 分类/币种合计，也不产生估值警告。授权账户（46）默认置 false。
@@ -847,7 +851,8 @@ export function summarize(db) {
   const bySector = new Map()
   const byStyle = new Map()
   const warnings = [], excludedHoldings = []
-  let totalBase = 0, totalCost = 0, totalPnl = 0, holdingsWithoutCost = 0
+  let totalBase = 0, totalCost = 0, totalPnl = 0, totalGrossBase = 0, totalCashBase = 0, totalMarginDebtBase = 0, holdingsWithoutCost = 0
+  const totalMarginDebtByCurrencyBase = {}
   // 同一只证券可能存在多条历史记录（每个来源一条）：统计按统一身份取首条元数据，
   // 记录本身保持分开，汇总与分类归并到同一身份下。
   const canonicalKey = (ins) => (isFundLike(ins) ? 'F|' : '') + identityKey(ins)
@@ -895,6 +900,14 @@ export function summarize(db) {
     }
     if (h.manualPrice == null && h.quotePrice == null && h.sourcePrice == null && h.qty > 0) warnings.push({ code: 'cost-estimate-price', message: '未设置现价，使用平均成本估值（点「⟳ 更新行情」补现价后此提示自动消失）', holdingId: h.id, currency: cur })
     totalBase += valueBase
+    // 现金行（assetClass=cash，含旧账本大写写法）：负数量 = 融资负债，从净值里扣，
+    // 不进持仓总市值 gross——下游要能区分「总市值」与「扣债后净资产」。
+    const isCashRow = String(cls).toLowerCase() === 'cash'
+    const grossPart = isCashRow ? 0 : valueBase
+    const cashPart = isCashRow ? valueBase : 0
+    const marginPart = isCashRow && h.qty < 0 ? valueBase : 0
+    totalGrossBase += grossPart; totalCashBase += cashPart; totalMarginDebtBase += marginPart
+    if (marginPart) totalMarginDebtByCurrencyBase[cur] = (totalMarginDebtByCurrencyBase[cur] || 0) + marginPart
     if (hasCost) {
       totalCost += costBase
       totalPnl += pnlBase
@@ -910,14 +923,16 @@ export function summarize(db) {
     if (!bySector.has(sectorKey)) bySector.set(sectorKey, aggregate({ sector: sectorKey }))
     if (!byStyle.has(styleKey)) byStyle.set(styleKey, aggregate({ style: styleKey }))
     for (const agg of [byAccount.get(h.accountId), byClass.get(cls), byCurrency.get(cur), bySector.get(sectorKey), byStyle.get(styleKey)]) {
-      agg.valueBase += valueBase; agg.holdings++
+      agg.valueBase += valueBase; agg.grossValueBase += grossPart; agg.cashValueBase += cashPart; agg.marginDebtBase += marginPart; agg.holdings++
+      if (marginPart) agg.marginDebtByCurrencyBase[cur] = (agg.marginDebtByCurrencyBase[cur] || 0) + marginPart
       if (hasCost) { agg.costBase += costBase; agg.pnlBase += pnlBase }
     }
   }
   const round = (n) => Number(n.toFixed(2))
-  const finish = (agg) => ({ ...agg, valueBase: round(agg.valueBase), costBase: round(agg.costBase), pnlBase: round(agg.pnlBase), weight: totalBase ? agg.valueBase / totalBase : 0 })
+  const roundMap = (map) => Object.fromEntries(Object.entries(map || {}).map(([k, v]) => [k, round(v)]))
+  const finish = (agg) => ({ ...agg, valueBase: round(agg.valueBase), netValueBase: round(agg.valueBase), grossValueBase: round(agg.grossValueBase), cashValueBase: round(agg.cashValueBase), marginDebtBase: round(agg.marginDebtBase), marginDebtByCurrencyBase: roundMap(agg.marginDebtByCurrencyBase), costBase: round(agg.costBase), pnlBase: round(agg.pnlBase), weight: totalBase ? agg.valueBase / totalBase : 0 })
   return {
-    baseCurrency: base, fx, totalValueBase: round(totalBase), totalCostBase: round(totalCost), totalPnlBase: round(totalPnl), holdingsWithoutCost,
+    baseCurrency: base, fx, totalValueBase: round(totalBase), totalNetValueBase: round(totalBase), totalGrossValueBase: round(totalGrossBase), totalCashBase: round(totalCashBase), totalMarginDebtBase: round(totalMarginDebtBase), totalMarginDebtByCurrencyBase: roundMap(totalMarginDebtByCurrencyBase), totalCostBase: round(totalCost), totalPnlBase: round(totalPnl), holdingsWithoutCost,
     accounts: [...byAccount.values()].map(finish), assetClasses: [...byClass.values()].map(finish), currencies: [...byCurrency.values()].map(finish),
     sectors: [...bySector.values()].map(finish), styles: [...byStyle.values()].map(finish),
     history: [...(db.snapshots || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.baseCurrency).localeCompare(String(b.baseCurrency))),

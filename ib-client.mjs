@@ -11,7 +11,7 @@
 // Tiered advisor structures needing /portfolio/subaccounts are not supported.
 import http from 'node:http'
 import https from 'node:https'
-import { infoWarning } from './snapshot-schema.mjs'
+import { infoWarning, marginTotals, marginCashWarning } from './snapshot-schema.mjs'
 // 市场判定（listingExchange → 标准市场，币种兜底）与 Flex 通道共用同一张映射表。
 import { resolveIbMarket } from './ib-flex.mjs'
 
@@ -184,6 +184,14 @@ const unsupportedLedger = ['commoditymarketvalue', 'futuremarketvalue', 'corpora
 function cashFrom(response, accountId) {
   if (!plain(response) || !Object.keys(response).some(key => key !== 'BASE')) fail('IB ledger native currency balances are missing')
   const holdings = []
+  // BASE 行是基础货币折算口径：netliquidationvalue 即标准 netLiquidation（券商上报值，
+  // 只留档不参与求和）。字段缺失就留空由调用方按单币种派生，不猜。
+  let baseNetLiquidation = null
+  const baseRow = plain(response.BASE) ? response.BASE : null
+  if (baseRow) {
+    const raw = baseRow.netliquidationvalue ?? baseRow.netLiquidationValue ?? baseRow.equitywithloanvalue ?? baseRow.equityWithLoanValue
+    if (raw != null && raw !== '') baseNetLiquidation = numeric(raw, 'ledger base net liquidation', true)
+  }
   for (const [code, row] of Object.entries(response)) {
     if (code === 'BASE') continue
     currency(code)
@@ -204,7 +212,7 @@ function cashFrom(response, accountId) {
     // 现金余额可为负（融资负债），按真实负数入库。
     holdings.push({ symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: numeric(row.cashbalance, 'ledger cashbalance', true), avgCost: 1, manualPrice: 1, externalId: `cash:${code}` })
   }
-  return holdings
+  return { holdings, baseNetLiquidation }
 }
 
 /** Fails closed on unsupported/missing financial data; never returns truncated
@@ -235,9 +243,14 @@ export async function fetchIbSnapshot(source, secrets = {}, signal, deps = {}) {
       if (rows.length < 100) { finished = true; break }
     }
     if (!finished) fail('IB positions page limit reached; no truncated snapshot returned')
-    holdings.push(...cashFrom(await get(`/portfolio/${encodeURIComponent(accountId)}/ledger`), accountId))
+    const { holdings: cashHoldings, baseNetLiquidation } = cashFrom(await get(`/portfolio/${encodeURIComponent(accountId)}/ledger`), accountId)
+    holdings.push(...cashHoldings)
+    const negativeCurrencies = cashHoldings.filter((h) => h.qty < 0).map((h) => h.currency)
+    if (negativeCurrencies.length) warnings.push(marginCashWarning(negativeCurrencies))
+    const accountCurrency = typeof account.currency === 'string' && /^[A-Z]{3}$/.test(account.currency.trim().toUpperCase()) ? account.currency.trim().toUpperCase() : null
+    const standardTotals = marginTotals(holdings, { netLiquidation: baseNetLiquidation, currency: accountCurrency })
     // v2.2: positions (stock/ETF/fund) and the ledger (cash) are distinct segments. Any call
     // failure still rejects the whole snapshot, so success always means every segment is full.
-    return { holdings, coverage: { stock: 'full', fund: 'full', cash: 'full' }, warnings, queriedAt: new Date().toISOString(), uploadedAt: null, quoteDate: null }
+    return { holdings, coverage: { stock: 'full', fund: 'full', cash: 'full' }, warnings, queriedAt: new Date().toISOString(), uploadedAt: null, quoteDate: null, ...(Object.keys(standardTotals).length ? { sourceTotals: standardTotals } : {}) }
   })
 }
