@@ -44,6 +44,7 @@ import { createHistoryService } from './history.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
 import { activeGrantsForGrantee, isActive, setGrantInclude } from './grants.mjs'
 import { appendAudit } from './audit.mjs'
+import { readMcpRequests } from './mcp-request-log.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -778,6 +779,16 @@ export function createPortfolioRouter({ ctx = {}, config = {} } = {}) {
         const kicked = refresh.ensureFresh({ wait: false })
         const horizon = Math.min(30, Math.max(1, Number(url.searchParams.get('days')) || 7))
         send(res, 200, { ok: true, ...buildDigest(load(), { horizonDays: horizon, sources: sync.list().sources }), refreshed: (await kicked).refreshed })
+        return
+      }
+      if (path === 'api/mcp-requests') {
+        if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+        // MCP 请求记录（摘要行，见 mcp-request-log.mjs）：分页 + 按工具名/状态过滤；
+        // 只返回打码后的摘要字段。记录文件与 sources.json 同目录（本路由的数据目录）。
+        const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 50))
+        const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0)
+        const result = readMcpRequests(dataDir, { limit, offset, tool: url.searchParams.get('tool') || undefined, status: url.searchParams.get('status') || undefined })
+        send(res, 200, { ok: true, entries: result.entries, total: result.total, limit, offset })
         return
       }
       if (path === 'api/bills') {
