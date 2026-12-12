@@ -609,6 +609,13 @@ test('inline fxRateToBase is persisted on position and cash rows with its base c
   const snapshot = assertSnapshotContract(raw, { complete: true })
   assert.equal(snapshot.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK').fxRateToBase, 0.097)
   assert.equal(snapshot.holdings.find(h => h.symbol === '00700').fxRateToBaseCurrency, 'USD')
+  // 报表基础币种拿不到（没有 AccountInformation、来源配置也没填币种）时不落盘行内汇率：
+  // 账本侧分不清它折到哪个币种，采信会把 SEK→USD 的 0.097 当成 SEK→本位币。
+  const noBase = fixture({ statement: statementXml({ positions: [openPosition(111, { currency: 'HKD', fxRateToBase: '0.14', listingExchange: 'SEHK', symbol: '00700' })], cash: [baseSummaryRow(), cashCurrencyRow('SEK', '-100', 'Currency', { fxRateToBase: '0.097' })] }) })
+  const rawNoBase = await fetchIbFlexSnapshot(source, secrets, undefined, noBase.deps)
+  assert.equal(rawNoBase.holdings.find(h => h.currency === 'SEK').fxRateToBase, undefined)
+  assert.equal(rawNoBase.holdings.find(h => h.symbol === '00700').fxRateToBase, undefined)
+  assert.equal(rawNoBase.sourceTotals?.currency, undefined)
 })
 
 test('field edge cases: empty-string attributes fall back and parse cleanly; -0 cash is normalized', async () => {

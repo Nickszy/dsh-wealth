@@ -474,11 +474,12 @@ function fxRateOf(row) {
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? n : null
 }
-/** 落盘到持仓行的行内汇率字段（fxRateToBase + 计价的基础币种）；行里没有就不写。 */
+/** 落盘到持仓行的行内汇率字段（fxRateToBase + 计价的报表基础币种）。行里没有汇率、或
+ * 报表基础币种拿不到时都不写：分不清折到哪个币种的汇率账本侧不采信，不落盘、回落手工表。 */
 function fxFieldsOf(row, baseCurrency) {
   const fx = fxRateOf(row)
-  if (fx === null) return {}
-  return { fxRateToBase: fx, ...(baseCurrency ? { fxRateToBaseCurrency: baseCurrency } : {}) }
+  if (fx === null || !baseCurrency) return {}
+  return { fxRateToBase: fx, fxRateToBaseCurrency: baseCurrency }
 }
 function position(row, account, warnings, baseCurrency = null) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')

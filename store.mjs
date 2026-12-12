@@ -62,14 +62,15 @@ export const SNAPSHOT_SCHEMA_VERSION = 2
 /** 把一条已存快照的口径指纹归一出来；老快照能从 accounts/warnings 推导的尽量推导，
  * 推导不出的分量为 null（调用方据此跳过对应断点登记，而不是猜）。 */
 export function snapshotFingerprintOf(snapshot) {
-  const empty = { schemaVersion: null, includedAccountIds: null, excludedCurrencies: null, marginDebtIncluded: null }
+  const empty = { schemaVersion: null, includedAccountIds: null, excludedCurrencies: null, marginDebtCurrencies: null }
   if (!snapshot || typeof snapshot !== 'object') return empty
+  const currenciesOf = (list) => [...new Set(list.map((c) => String(c).toUpperCase()))].sort()
   if (typeof snapshot.schemaVersion === 'number' && snapshot.schemaVersion >= 2 && Array.isArray(snapshot.includedAccountIds)) {
     return {
       schemaVersion: snapshot.schemaVersion,
       includedAccountIds: snapshot.includedAccountIds.map(String).sort(),
-      excludedCurrencies: Array.isArray(snapshot.excludedCurrencies) ? [...new Set(snapshot.excludedCurrencies.map((c) => String(c).toUpperCase()))].sort() : null,
-      marginDebtIncluded: typeof snapshot.marginDebtIncluded === 'boolean' ? snapshot.marginDebtIncluded : null,
+      excludedCurrencies: Array.isArray(snapshot.excludedCurrencies) ? currenciesOf(snapshot.excludedCurrencies) : null,
+      marginDebtCurrencies: Array.isArray(snapshot.marginDebtCurrencies) ? currenciesOf(snapshot.marginDebtCurrencies) : null,
     }
   }
   const accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : null
@@ -79,10 +80,14 @@ export function snapshotFingerprintOf(snapshot) {
   const excludedCurrencies = Array.isArray(snapshot.warnings)
     ? [...new Set(snapshot.warnings.filter((w) => w && w.code === 'missing-fx' && w.currency).map((w) => String(w.currency).toUpperCase()))].sort()
     : null
-  // 老快照的账户行带 marginDebtBase 字段（≥ 负现金拆分上线后）时，当时的代码已把负现金
-  // 计入总额，字段在即视为「包含负债」；字段整体不存在则无从判断（null）。
-  const marginDebtIncluded = accounts && accounts.some((a) => a && typeof a.marginDebtBase === 'number') ? true : null
-  return { schemaVersion: typeof snapshot.schemaVersion === 'number' ? snapshot.schemaVersion : 1, includedAccountIds, excludedCurrencies, marginDebtIncluded }
+  // 已计入总额的负债币种：老快照的账户行带 marginDebtByCurrencyBase（负现金拆分上线后才有），
+  // 全部账户行都带该字段时按「值为负的币种」推导——与新快照同一判据；任一账户行缺字段则
+  // 无从判断（null），对应断点跳过。布尔值 marginDebtIncluded 只用于展示，不在这里推导、不驱动断点：
+  // 它把「部分币种的负现金没计入」与「负债整体没计入」混在一起，老新两种写法的判据也对不上。
+  const marginDebtCurrencies = accounts && accounts.every((a) => a && typeof a === 'object' && a.marginDebtByCurrencyBase && typeof a.marginDebtByCurrencyBase === 'object' && !Array.isArray(a.marginDebtByCurrencyBase))
+    ? currenciesOf(accounts.flatMap((a) => Object.entries(a.marginDebtByCurrencyBase).filter(([, v]) => typeof v === 'number' && Number.isFinite(v) && v < 0).map(([c]) => c)))
+    : null
+  return { schemaVersion: typeof snapshot.schemaVersion === 'number' ? snapshot.schemaVersion : 1, includedAccountIds, excludedCurrencies, marginDebtCurrencies }
 }
 
 /** 快照上的断点调整条目（老快照没有该字段时视为空数组）。条目形状见 computeSnapshotAdjustments 头注释。 */
@@ -105,9 +110,13 @@ export function adjustmentSum(snapshot) {
  * - currency：currency-* / margin-debt-* 条目为持仓原币种；account-* 条目为本位币。
  * - accountId：account-* 条目为对应账户；汇总型条目（currency/margin）聚合在持续纳入账户上，为 null。
  * - 同一跳变只登记一次：账户进出按整户价值登记，其后币种/负债条目只算持续纳入账户的部分，
- *   避免账户并入与币种纳入对同一笔资产重复登记。
- * curr 为本次 summarize 的结果（save 传入）；prev 为已存的上一张同本位币快照（可为老格式）。
- * 无上一张、或(prev 指纹分量不可判定时)对应条目跳过，返回空数组/部分条目，不猜金额。
+ *   避免账户并入与币种纳入对同一笔资产重复登记；已由 currency-* 条目承载的币种不再登记 margin-debt-*。
+ * - 负债口径按「已计入总额的负债币种集合」（marginDebtCurrencies）的差登记，不看布尔值：
+ *   集合新增的币种若已由 currency-included 承载（币种整体纳入）则跳过；集合移除的币种若已由
+ *   currency-excluded 承载（币种整体被排除）则跳过，且只在「该币种有负现金行本次确实被排除」
+ *   时登记 margin-debt-excluded——负债还清、持仓行被移除是真实业务，不是口径变化。
+ * curr 为本次 summarize 的结果（save 传入，带 rowDetail 行级明细）；prev 为已存的上一张同本位币
+ * 快照（可为老格式）。无上一张、或 prev 指纹分量不可判定时对应条目跳过，返回空数组/部分条目，不猜金额。
  */
 export function computeSnapshotAdjustments(prevSnapshot, curr) {
   if (!prevSnapshot || !curr) return []
@@ -116,23 +125,24 @@ export function computeSnapshotAdjustments(prevSnapshot, curr) {
   const entries = []
   const push = (type, amountBase, currency, accountId, note) => {
     const amt = round2(amountBase)
-    if (!Number.isFinite(amt) || Math.abs(amt) < 0.005) return
+    if (!Number.isFinite(amt) || Math.abs(amt) < 0.005) return false
     entries.push({ type, amountBase: amt, currency: currency ?? null, accountId: accountId ?? null, note })
+    return true
   }
   const base = curr.baseCurrency || prevSnapshot.baseCurrency || 'CNY'
   const currIncluded = Array.isArray(curr.includedAccountIds) ? curr.includedAccountIds.map(String) : []
   const prevIncluded = prev.includedAccountIds
   const continuing = new Set(prevIncluded ? currIncluded.filter((id) => prevIncluded.includes(id)) : currIncluded)
-  const currAccountValue = (id) => (curr.accounts || []).find((a) => String(a.accountId || a.id) === String(id))?.valueBase
-  const prevAccountValue = (id) => (prevSnapshot.accounts || []).find((a) => String(a.accountId || a.id) === String(id))?.valueBase
+  const inContinuing = (id) => continuing.has(String(id))
+  const accountValue = (snapshot, id) => (snapshot.accounts || []).find((a) => String(a.accountId || a.id) === String(id))?.valueBase
   // 1) 账户进出（整户口径）
   if (prevIncluded) {
     for (const id of currIncluded.filter((x) => !prevIncluded.includes(x))) {
-      const v = currAccountValue(id)
+      const v = accountValue(curr, id)
       if (typeof v === 'number' && Number.isFinite(v)) push('account-included', v, base, id, '账户首次并入合并计算，其资产为资本存量而非当日盈亏')
     }
     for (const id of prevIncluded.filter((x) => !currIncluded.includes(x))) {
-      const v = prevAccountValue(id)
+      const v = accountValue(prevSnapshot, id)
       if (typeof v === 'number' && Number.isFinite(v)) push('account-removed', -v, base, id, '账户退出合并计算，其存量资产离场而非当日亏损')
     }
   }
@@ -141,43 +151,81 @@ export function computeSnapshotAdjustments(prevSnapshot, curr) {
   const sumCross = (currency, field) => cross
     .filter((r) => r.currency === currency && continuing.has(String(r.accountId)))
     .reduce((s, r) => s + (typeof r[field] === 'number' && Number.isFinite(r[field]) ? r[field] : 0), 0)
-  // 2) 币种进出（此前缺汇率被排除 → 补汇率纳入；反之亦然）
-  const coveredCurrencies = new Set()
-  if (prev.excludedCurrencies && Array.isArray(curr.excludedCurrencies)) {
-    for (const ccy of prev.excludedCurrencies.filter((c) => !curr.excludedCurrencies.includes(c))) {
-      push('currency-included', sumCross(ccy, 'valueBase'), ccy, null, '此前缺汇率被排除的币种已纳入折算，其存量价值为口径补全而非当日盈亏')
-      coveredCurrencies.add(ccy)
+  // 行级口径：行内汇率可以逐行生效，同一币种里可能一部分行已计入、另一部分行仍因缺汇率被排除。
+  // 「本次新纳入」的准确范围 = 上一张快照因缺汇率被排除（warnings 带 holdingId）、本次已计入的那些行；
+  // 同币种此前已计入的行与今天新买入的行都不是口径跳变。行级明细由 summarize({ rowDetail: true })
+  // 给出（save 传入）；没有明细时退回整币种口径（币种级汇率下两者等价）。
+  const rows = Array.isArray(curr.includedRows) ? curr.includedRows : null
+  const excludedDebtRows = Array.isArray(curr.excludedNegativeCash) ? curr.excludedNegativeCash : null
+  const currExcluded = Array.isArray(curr.excludedCurrencies) ? curr.excludedCurrencies : null
+  const prevExcludedIds = (ccy) => new Set((Array.isArray(prevSnapshot.warnings) ? prevSnapshot.warnings : [])
+    .filter((w) => w && w.code === 'missing-fx' && String(w.currency).toUpperCase() === ccy && w.holdingId != null).map((w) => String(w.holdingId)))
+  const rowsOf = (ccy) => (rows || []).filter((r) => r.currency === ccy && inContinuing(r.accountId))
+  const wasExcluded = (r) => prevExcludedIds(r.currency).has(String(r.id))
+  // 已计入总额的负债币种集合差
+  const debtAdded = [], debtRemoved = []
+  if (prev.marginDebtCurrencies && Array.isArray(curr.marginDebtCurrencies)) {
+    for (const c of curr.marginDebtCurrencies) if (!prev.marginDebtCurrencies.includes(c)) debtAdded.push(c)
+    for (const c of prev.marginDebtCurrencies) if (!curr.marginDebtCurrencies.includes(c)) debtRemoved.push(c)
+  }
+  const carried = new Set() // 本次纳入/排除跳变已整币种由 currency-* 条目承载的币种
+  // 2) 纳入方向：上一张因缺汇率被排除、本次已计入的行（有行级明细时逐行；没有则按整币种）
+  if (prev.excludedCurrencies && currExcluded) {
+    const currencies = rows
+      ? [...new Set([...rows.filter((r) => wasExcluded(r)).map((r) => r.currency), ...prev.excludedCurrencies.filter((c) => !currExcluded.includes(c) && !prevExcludedIds(c).size)])]
+      : prev.excludedCurrencies.filter((c) => !currExcluded.includes(c))
+    for (const ccy of currencies) {
+      const jumped = rowsOf(ccy).filter(wasExcluded)
+      // 上一张的警告没带行 id 时无从逐行判断，退回整币种口径（币种级汇率下等价）
+      const whole = rows && !prevExcludedIds(ccy).size && !currExcluded.includes(ccy)
+      // 币种整体纳入时 currency-included 承载全部新纳入的行（含负现金行），margin-debt-included 不再重复；
+      // 币种只是部分纳入（仍在排除名单）时，新纳入的负现金行留给 margin-debt-included，这里只登记其余行。
+      const forMargin = (r) => r.negativeCash && debtAdded.includes(ccy) && currExcluded.includes(ccy)
+      const amount = !rows || whole ? sumCross(ccy, 'valueBase') : jumped.filter((r) => !forMargin(r)).reduce((s, r) => s + r.valueBase, 0)
+      if (push('currency-included', amount, ccy, null, '此前缺汇率被排除的持仓已纳入折算，其存量价值为口径补全而非当日盈亏') && !currExcluded.includes(ccy)) carried.add(ccy)
     }
-    for (const ccy of curr.excludedCurrencies.filter((c) => !prev.excludedCurrencies.includes(c))) {
+    // 排除方向：币种新进入排除名单。该币种已没有任何行计入时，上一张的币种价值就是离开的那部分；
+    // 仍有行计入（行内汇率逐行生效）时，快照里拆不出离开的那些行上一张的价值，不猜、不登记。
+    for (const ccy of currExcluded.filter((c) => !prev.excludedCurrencies.includes(c))) {
+      if (rows && rowsOf(ccy).length) continue
       const prevValue = (prevSnapshot.currencies || []).find((c) => String(c.currency).toUpperCase() === ccy)?.valueBase
-      if (typeof prevValue === 'number' && Number.isFinite(prevValue)) push('currency-excluded', -prevValue, ccy, null, '币种汇率缺失后被排除，其此前计入的价值移出总额而非当日亏损')
+      if (typeof prevValue === 'number' && Number.isFinite(prevValue) && push('currency-excluded', -prevValue, ccy, null, '持仓因缺汇率被排除，其此前计入的价值移出总额而非当日亏损')) carried.add(ccy)
     }
   }
-  // 3) 融资负债口径翻转（此前被排除的负现金首次确认入账；已被币种条目覆盖的币种不重复登记）
-  if (prev.marginDebtIncluded === false && curr.marginDebtIncluded === true) {
-    const byCcy = {}
-    for (const r of cross) {
-      if (!continuing.has(String(r.accountId)) || coveredCurrencies.has(r.currency)) continue
-      if (typeof r.marginDebtBase === 'number' && r.marginDebtBase < 0) byCcy[r.currency] = (byCcy[r.currency] || 0) + r.marginDebtBase
+  // 3) 已计入总额的负债币种集合差（marginDebtCurrencies）
+  if (prev.marginDebtCurrencies && Array.isArray(curr.marginDebtCurrencies)) {
+    // 新增币种：只剩「币种仍只是部分纳入、其负现金行靠行级汇率先计入」的情形（整币种纳入已由
+    // currency-included 承载）。币种此前从未被排除时，新增负现金是新借的融资（真实业务），不登记。
+    for (const ccy of debtAdded) {
+      if (!currExcluded?.includes(ccy) || !prevExcludedIds(ccy).size) continue
+      const amount = rows
+        ? rowsOf(ccy).filter((r) => wasExcluded(r) && r.negativeCash).reduce((s, r) => s + r.valueBase, 0)
+        : sumCross(ccy, 'marginDebtBase')
+      push('margin-debt-included', amount, ccy, null, '融资负债此前因缺汇率未计入总额、本次首次确认入账，其金额为口径补全而非当日亏损')
     }
-    for (const [ccy, amt] of Object.entries(byCcy)) push('margin-debt-included', amt, ccy, null, '融资负债此前未计入总额、本次首次确认入账，其金额为口径补全而非当日亏损')
-  } else if (prev.marginDebtIncluded === true && curr.marginDebtIncluded === false) {
-    const byCcy = {}
-    for (const a of prevSnapshot.accounts || []) {
-      if (!continuing.has(String(a.accountId || a.id))) continue
-      for (const [ccy, v] of Object.entries(a.marginDebtByCurrencyBase || {})) {
-        if (typeof v === 'number' && Number.isFinite(v) && v < 0) byCcy[ccy] = (byCcy[ccy] || 0) + v
-      }
+    // 移除币种：整币种被排除的情况已由 currency-excluded 承载；其余只在「该币种的负现金行本次
+    // 确实被排除」时登记。负债还清、持仓行被移除会让币种自然离开集合，那是真实业务，不登记。
+    for (const ccy of debtRemoved) {
+      if (carried.has(ccy)) continue
+      const excludedNow = excludedDebtRows
+        ? excludedDebtRows.some((r) => r.currency === ccy && inContinuing(r.accountId))
+        : Boolean(currExcluded?.includes(ccy))
+      if (!excludedNow) continue
+      const debt = (prevSnapshot.accounts || [])
+        .filter((a) => inContinuing(a.accountId || a.id))
+        .reduce((s, a) => s + Object.entries(a.marginDebtByCurrencyBase || {})
+          .filter(([c, v]) => c === ccy && typeof v === 'number' && Number.isFinite(v) && v < 0)
+          .reduce((t, [, v]) => t + v, 0), 0)
+      push('margin-debt-excluded', -debt, ccy, null, '融资负债本次起被排除在总额之外，其此前已计入的负债移出而非当日盈利')
     }
-    for (const [ccy, amt] of Object.entries(byCcy)) push('margin-debt-excluded', -amt, ccy, null, '融资负债本次起被排除在总额之外，其此前已计入的负债移出而非当日盈利')
   }
   return entries
 }
 
 /**
  * 折算率解析（summarize 与各口径共用）。优先级：
- * 行内 fxRateToBase（券商持仓行自带，计价币种 fxRateToBaseCurrency 缺省为本位币；
- * 计价币种不是本位币时用手工表把该币种折到本位币作第二段）> 手工 db.fx 表 >
+ * 行内 fxRateToBase（券商持仓行自带；fxRateToBaseCurrency 是它的计价币种，必须带且合法，
+ * 否则不采信；计价币种不是本位币时用手工表把该币种折到本位币作第二段）> 手工 db.fx 表 >
  * 自动汇率表插槽 db.fxAuto（预留：手工值优先于自动值见下）> 缺失（返回 null，整行排除）。
  * 本位币本身恒为 1。注意行内汇率是同步时刻的报表汇率，只适用于当前持仓行。
  */
@@ -189,8 +237,10 @@ export function resolveFxRate(db, holding, currency) {
   const valid = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null)
   const inlineRaw = holding?.fxRateToBase
   const inline = inlineRaw == null || (typeof inlineRaw === 'string' && inlineRaw.trim() === '') ? null : valid(Number(inlineRaw))
-  if (inline != null) {
-    const inlineBase = String(holding?.fxRateToBaseCurrency || '').trim().toUpperCase() || base
+  // 行内汇率必须带合法的计价币种才采信：没有它分不清折到哪个币种，当成本位币汇率会差出
+  // 整段交叉汇率（如 SEK→USD 的 0.097 被当成 SEK→CNY），不采信、回落手工表。
+  const inlineBase = String(holding?.fxRateToBaseCurrency || '').trim().toUpperCase()
+  if (inline != null && /^[A-Z]{3}$/.test(inlineBase)) {
     if (inlineBase === base) return inline
     const leg = valid(db.fx?.[inlineBase])
     if (leg != null) return inline * leg
@@ -207,7 +257,7 @@ export function save(db, dir = DATA_DIR) {
   const file = ledgerFile(dir)
   ensureDir(dir)
   db.updatedAt = new Date().toISOString()
-  const summary = summarize(db)
+  const summary = summarize(db, { rowDetail: true })
   const snapshot = {
     date: db.updatedAt.slice(0, 10), recordedAt: db.updatedAt, baseCurrency: summary.baseCurrency,
     totalValueBase: summary.totalValueBase, totalCostBase: summary.totalCostBase,
@@ -219,7 +269,9 @@ export function save(db, dir = DATA_DIR) {
     // 供 digest/analytics 计算日变化时扣减，避免把补计负债/新纳入币种误读为盈亏。
     schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     includedAccountIds: summary.includedAccountIds,
+    // marginDebtIncluded 仅供展示（纳入范围内的负现金是否全部计入）；断点登记看 marginDebtCurrencies。
     marginDebtIncluded: summary.marginDebtIncluded,
+    marginDebtCurrencies: summary.marginDebtCurrencies,
     excludedCurrencies: summary.excludedCurrencies,
     totalGrossValueBase: summary.totalGrossValueBase,
     totalCashBase: summary.totalCashBase,
@@ -234,9 +286,10 @@ export function save(db, dir = DATA_DIR) {
     baseCurrency: snapshot.baseCurrency,
     includedAccountIds: snapshot.includedAccountIds,
     excludedCurrencies: snapshot.excludedCurrencies,
-    marginDebtIncluded: snapshot.marginDebtIncluded,
+    marginDebtCurrencies: snapshot.marginDebtCurrencies,
     accounts: summary.accounts, currencies: summary.currencies,
     byAccountCurrency: summary.byAccountCurrency,
+    includedRows: summary.includedRows, excludedNegativeCash: summary.excludedNegativeCash,
   })
   const previous = db.snapshots.findIndex((s) => s.date === snapshot.date && s.baseCurrency === snapshot.baseCurrency)
   if (previous < 0) db.snapshots.push(snapshot)
@@ -1011,7 +1064,9 @@ export function applyOp(db, op, payload = {}) {
 }
 
 // Valuation helper shared by the dashboard and CLI. Only known conversions enter totals.
-export function summarize(db) {
+// rowDetail=true 时额外带行级明细（includedRows / excludedNegativeCash），只供 save 登记断点用；
+// 默认不带，避免每次状态读取都多出一份逐行载荷。
+export function summarize(db, { rowDetail = false } = {}) {
   const base = db.baseCurrency || 'CNY'
   const fx = { ...db.fx, [base]: 1 }
   // 每个聚合同时拆「持仓总市值 / 现金 / 融资负债」三项（基准币折算后）：
@@ -1043,11 +1098,12 @@ export function summarize(db) {
     const ins = db.instruments.find((i) => i.id === id)
     return ins ? (canonical.get(canonicalKey(ins)) || ins) : null
   }
-  // 口径指纹原料：缺汇率排除的币种集合、是否有「纳入范围内的负现金被排除」
-  //（融资负债未计入总额的判据）、账户×币种交叉贡献（断点金额按持续账户归集用）。
+  // 口径指纹原料：缺汇率排除的币种集合、是否有「纳入范围内的负现金被排除」（仅供展示的
+  // marginDebtIncluded）、账户×币种交叉贡献（断点金额按持续账户归集用），以及 rowDetail 下的行级明细。
   const excludedCurrenciesSet = new Set()
   let hasExcludedNegativeCash = false
   const byAccountCurrencyMap = new Map()
+  const includedRows = [], excludedNegativeCash = []
   const exclude = (h, currency, reason, message) => {
     excludedHoldings.push({ holdingId: h.id, accountId: h.accountId, instrumentId: h.instrumentId, currency, reason })
     warnings.push({ code: reason, message, holdingId: h.id, currency })
@@ -1056,7 +1112,10 @@ export function summarize(db) {
     if (reason === 'missing-fx') excludedCurrenciesSet.add(String(currency).toUpperCase())
     if (!excludedAccountIds.has(h.accountId) && byAccount.has(h.accountId) && Number(h.qty) < 0) {
       const ins = db.instruments.find((i) => i.id === h.instrumentId)
-      if (String(ins?.assetClass || '').toLowerCase() === 'cash') hasExcludedNegativeCash = true
+      if (String(ins?.assetClass || '').toLowerCase() === 'cash') {
+        hasExcludedNegativeCash = true
+        if (rowDetail && reason === 'missing-fx') excludedNegativeCash.push({ id: h.id, accountId: h.accountId, currency: String(currency).toUpperCase() })
+      }
     }
   }
   for (const h of db.holdings) {
@@ -1120,20 +1179,25 @@ export function summarize(db) {
     if (!byAccountCurrencyMap.has(crossKey)) byAccountCurrencyMap.set(crossKey, { accountId: h.accountId, currency: cur, valueBase: 0, marginDebtBase: 0 })
     const cross = byAccountCurrencyMap.get(crossKey)
     cross.valueBase += valueBase; cross.marginDebtBase += marginPart
+    if (rowDetail) includedRows.push({ id: h.id, accountId: h.accountId, currency: cur, valueBase, negativeCash: marginPart < 0 })
   }
   const round = (n) => Number(n.toFixed(2))
   const roundMap = (map) => Object.fromEntries(Object.entries(map || {}).map(([k, v]) => [k, round(v)]))
   const finish = (agg) => ({ ...agg, valueBase: round(agg.valueBase), netValueBase: round(agg.valueBase), grossValueBase: round(agg.grossValueBase), cashValueBase: round(agg.cashValueBase), marginDebtBase: round(agg.marginDebtBase), marginDebtByCurrencyBase: roundMap(agg.marginDebtByCurrencyBase), costBase: round(agg.costBase), pnlBase: round(agg.pnlBase), weight: totalBase ? agg.valueBase / totalBase : 0 })
+  const roundedMarginByCurrency = roundMap(totalMarginDebtByCurrencyBase)
   return {
-    baseCurrency: base, fx, totalValueBase: round(totalBase), totalNetValueBase: round(totalBase), totalGrossValueBase: round(totalGrossBase), totalCashBase: round(totalCashBase), totalMarginDebtBase: round(totalMarginDebtBase), totalMarginDebtByCurrencyBase: roundMap(totalMarginDebtByCurrencyBase), totalCostBase: round(totalCost), totalPnlBase: round(totalPnl), holdingsWithoutCost,
+    baseCurrency: base, fx, totalValueBase: round(totalBase), totalNetValueBase: round(totalBase), totalGrossValueBase: round(totalGrossBase), totalCashBase: round(totalCashBase), totalMarginDebtBase: round(totalMarginDebtBase), totalMarginDebtByCurrencyBase: roundedMarginByCurrency, totalCostBase: round(totalCost), totalPnlBase: round(totalPnl), holdingsWithoutCost,
     accounts: [...byAccount.values()].map(finish), assetClasses: [...byClass.values()].map(finish), currencies: [...byCurrency.values()].map(finish),
     sectors: [...bySector.values()].map(finish), styles: [...byStyle.values()].map(finish),
     // 口径指纹（供 save 写快照与断点登记）：纳入合并计算的账户、缺汇率排除的币种、
-    // 融资负债是否已计入总额；账户×币种交叉值只服务于断点金额归集。
+    // 已计入总额的负债币种（取与快照账户行同一份四舍五入后的逐币种负债，值为负的币种）；
+    // marginDebtIncluded 仅供展示。账户×币种交叉值只服务于断点金额归集。
     includedAccountIds: db.accounts.filter((a) => a.includeInAggregate !== false).map((a) => String(a.id)).sort(),
     excludedCurrencies: [...excludedCurrenciesSet].sort(),
     marginDebtIncluded: !hasExcludedNegativeCash,
+    marginDebtCurrencies: Object.keys(roundedMarginByCurrency).filter((c) => roundedMarginByCurrency[c] < 0).sort(),
     byAccountCurrency: [...byAccountCurrencyMap.values()].map((r) => ({ ...r, valueBase: round(r.valueBase), marginDebtBase: round(r.marginDebtBase) })),
+    ...(rowDetail ? { includedRows, excludedNegativeCash } : {}),
     history: [...(db.snapshots || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.baseCurrency).localeCompare(String(b.baseCurrency))),
     warnings, excludedHoldings, excludedCount: excludedHoldings.length,
   }
