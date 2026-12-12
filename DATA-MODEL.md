@@ -358,6 +358,28 @@ IB Gateway（`cashbalance` + BASE 行净值）、老虎（`cash_balance` 段合�
 趋势/分布只读 snapshots，不重算历史；来源官方总额（sourceTotals）随来源同步展示，
 不进 snapshots 求和。
 
+快照口径指纹与断点调整（schemaVersion=2，save 时写入；老快照无这些字段时按无指纹/无调整
+向后兼容，不改写历史）：
+
+- 指纹字段：`schemaVersion`、`includedAccountIds`（纳入合并计算的账户 id，排序）、
+  `marginDebtIncluded`（纳入范围内的负现金是否已计入总额）、`excludedCurrencies`
+  （因缺汇率被排除的币种，排序）；另带 `totalGrossValueBase` / `totalCashBase` /
+  `totalMarginDebtBase` 三个总额拆分。
+- `adjustments[]`：口径切换日相对上一张同本位币快照登记的非盈亏跳变，条目形状
+  `{ type, amountBase, currency, accountId, note }`，type ∈ account-included /
+  account-removed / currency-included / currency-excluded / margin-debt-included /
+  margin-debt-excluded；`amountBase` 为有符号本位币金额（已折算，不再乘汇率），
+  currency-*/margin-* 条目的 currency 为原币种、accountId 为 null，account-* 条目
+  currency 为本位币、accountId 为对应账户。同一跳变只登记一次（账户进出按整户登记，
+  币种/负债条目只算持续纳入账户的部分）。
+- 消费方：digest 的 snapshotChange、analytics 的区间涨跌/TWR/XIRR/最大回撤、
+  performance 重构净值的最佳/最差日、MCP 的近 7 天变化，计算日变化时都减去相应
+  adjustments；账户进出型与 TWR 既有 accountDeltas（含流水残差去重）同段时只计后者防重复。
+- 行内汇率：连接器快照行可带 `fxRateToBase` + `fxRateToBaseCurrency`（IBKR Flex 的
+  fxRateToBase 与其报表基础币种），同步落盘到持仓行；summarize 折算优先级为
+  行内汇率（计价币种非本位币时经手工表作第二段链式折算）> 手工 db.fx >
+  自动汇率表插槽 db.fxAuto（预留，无现成获取路径）> 缺失排除。
+
 ## 6. 分析层（已实现：analytics.mjs）
 
 分析层是纯函数、只读、绝不修改账本。`analyze(db)` 返回一份完整报告（index.js 暴露于

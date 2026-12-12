@@ -54,6 +54,155 @@ export function load(dir = DATA_DIR) {
   }
 }
 
+// ── 快照口径指纹与断点调整（snapshot schema v2）────────────────────────────────
+// 老快照没有这些字段（schemaVersion 缺失、adjustments 缺失）时一律按「无指纹、无调整」
+// 向后兼容处理：不报错、不改写历史快照（见 snapshotFingerprintOf / adjustmentsOf）。
+export const SNAPSHOT_SCHEMA_VERSION = 2
+
+/** 把一条已存快照的口径指纹归一出来；老快照能从 accounts/warnings 推导的尽量推导，
+ * 推导不出的分量为 null（调用方据此跳过对应断点登记，而不是猜）。 */
+export function snapshotFingerprintOf(snapshot) {
+  const empty = { schemaVersion: null, includedAccountIds: null, excludedCurrencies: null, marginDebtIncluded: null }
+  if (!snapshot || typeof snapshot !== 'object') return empty
+  if (typeof snapshot.schemaVersion === 'number' && snapshot.schemaVersion >= 2 && Array.isArray(snapshot.includedAccountIds)) {
+    return {
+      schemaVersion: snapshot.schemaVersion,
+      includedAccountIds: snapshot.includedAccountIds.map(String).sort(),
+      excludedCurrencies: Array.isArray(snapshot.excludedCurrencies) ? [...new Set(snapshot.excludedCurrencies.map((c) => String(c).toUpperCase()))].sort() : null,
+      marginDebtIncluded: typeof snapshot.marginDebtIncluded === 'boolean' ? snapshot.marginDebtIncluded : null,
+    }
+  }
+  const accounts = Array.isArray(snapshot.accounts) ? snapshot.accounts : null
+  const includedAccountIds = accounts
+    ? accounts.filter((a) => a && typeof a === 'object' && a.includeInAggregate !== false).map((a) => String(a.accountId || a.id || '')).filter(Boolean).sort()
+    : null
+  const excludedCurrencies = Array.isArray(snapshot.warnings)
+    ? [...new Set(snapshot.warnings.filter((w) => w && w.code === 'missing-fx' && w.currency).map((w) => String(w.currency).toUpperCase()))].sort()
+    : null
+  // 老快照的账户行带 marginDebtBase 字段（≥ 负现金拆分上线后）时，当时的代码已把负现金
+  // 计入总额，字段在即视为「包含负债」；字段整体不存在则无从判断（null）。
+  const marginDebtIncluded = accounts && accounts.some((a) => a && typeof a.marginDebtBase === 'number') ? true : null
+  return { schemaVersion: typeof snapshot.schemaVersion === 'number' ? snapshot.schemaVersion : 1, includedAccountIds, excludedCurrencies, marginDebtIncluded }
+}
+
+/** 快照上的断点调整条目（老快照没有该字段时视为空数组）。条目形状见 computeSnapshotAdjustments 头注释。 */
+export function adjustmentsOf(snapshot) {
+  if (!Array.isArray(snapshot?.adjustments)) return []
+  return snapshot.adjustments.filter((e) => e && typeof e.amountBase === 'number' && Number.isFinite(e.amountBase))
+}
+/** 单张快照的断点调整合计（本位币口径，已折算，见条目规范）。 */
+export function adjustmentSum(snapshot) {
+  return adjustmentsOf(snapshot).reduce((sum, e) => sum + e.amountBase, 0)
+}
+
+/**
+ * 由相邻两张快照的指纹差登记口径断点调整条目。条目规范（与投资顾问脚本对齐的接口）：
+ *   { type, amountBase, currency, accountId, note }
+ * - type ∈ account-included | account-removed | currency-included | currency-excluded |
+ *          margin-debt-included | margin-debt-excluded
+ * - amountBase：有符号金额，单位为快照本位币（baseCurrency），已按当日折算率折好（不要再乘汇率）；
+ *   它是「相对上一张快照、使总净值变化中不属于投资盈亏的那部分」——当日变化扣掉它才是经济变化。
+ * - currency：currency-* / margin-debt-* 条目为持仓原币种；account-* 条目为本位币。
+ * - accountId：account-* 条目为对应账户；汇总型条目（currency/margin）聚合在持续纳入账户上，为 null。
+ * - 同一跳变只登记一次：账户进出按整户价值登记，其后币种/负债条目只算持续纳入账户的部分，
+ *   避免账户并入与币种纳入对同一笔资产重复登记。
+ * curr 为本次 summarize 的结果（save 传入）；prev 为已存的上一张同本位币快照（可为老格式）。
+ * 无上一张、或(prev 指纹分量不可判定时)对应条目跳过，返回空数组/部分条目，不猜金额。
+ */
+export function computeSnapshotAdjustments(prevSnapshot, curr) {
+  if (!prevSnapshot || !curr) return []
+  const prev = snapshotFingerprintOf(prevSnapshot)
+  const round2 = (n) => Number(n.toFixed(2))
+  const entries = []
+  const push = (type, amountBase, currency, accountId, note) => {
+    const amt = round2(amountBase)
+    if (!Number.isFinite(amt) || Math.abs(amt) < 0.005) return
+    entries.push({ type, amountBase: amt, currency: currency ?? null, accountId: accountId ?? null, note })
+  }
+  const base = curr.baseCurrency || prevSnapshot.baseCurrency || 'CNY'
+  const currIncluded = Array.isArray(curr.includedAccountIds) ? curr.includedAccountIds.map(String) : []
+  const prevIncluded = prev.includedAccountIds
+  const continuing = new Set(prevIncluded ? currIncluded.filter((id) => prevIncluded.includes(id)) : currIncluded)
+  const currAccountValue = (id) => (curr.accounts || []).find((a) => String(a.accountId || a.id) === String(id))?.valueBase
+  const prevAccountValue = (id) => (prevSnapshot.accounts || []).find((a) => String(a.accountId || a.id) === String(id))?.valueBase
+  // 1) 账户进出（整户口径）
+  if (prevIncluded) {
+    for (const id of currIncluded.filter((x) => !prevIncluded.includes(x))) {
+      const v = currAccountValue(id)
+      if (typeof v === 'number' && Number.isFinite(v)) push('account-included', v, base, id, '账户首次并入合并计算，其资产为资本存量而非当日盈亏')
+    }
+    for (const id of prevIncluded.filter((x) => !currIncluded.includes(x))) {
+      const v = prevAccountValue(id)
+      if (typeof v === 'number' && Number.isFinite(v)) push('account-removed', -v, base, id, '账户退出合并计算，其存量资产离场而非当日亏损')
+    }
+  }
+  // 持续账户 × 币种交叉贡献（curr 由 summarize 给出）
+  const cross = Array.isArray(curr.byAccountCurrency) ? curr.byAccountCurrency : []
+  const sumCross = (currency, field) => cross
+    .filter((r) => r.currency === currency && continuing.has(String(r.accountId)))
+    .reduce((s, r) => s + (typeof r[field] === 'number' && Number.isFinite(r[field]) ? r[field] : 0), 0)
+  // 2) 币种进出（此前缺汇率被排除 → 补汇率纳入；反之亦然）
+  const coveredCurrencies = new Set()
+  if (prev.excludedCurrencies && Array.isArray(curr.excludedCurrencies)) {
+    for (const ccy of prev.excludedCurrencies.filter((c) => !curr.excludedCurrencies.includes(c))) {
+      push('currency-included', sumCross(ccy, 'valueBase'), ccy, null, '此前缺汇率被排除的币种已纳入折算，其存量价值为口径补全而非当日盈亏')
+      coveredCurrencies.add(ccy)
+    }
+    for (const ccy of curr.excludedCurrencies.filter((c) => !prev.excludedCurrencies.includes(c))) {
+      const prevValue = (prevSnapshot.currencies || []).find((c) => String(c.currency).toUpperCase() === ccy)?.valueBase
+      if (typeof prevValue === 'number' && Number.isFinite(prevValue)) push('currency-excluded', -prevValue, ccy, null, '币种汇率缺失后被排除，其此前计入的价值移出总额而非当日亏损')
+    }
+  }
+  // 3) 融资负债口径翻转（此前被排除的负现金首次确认入账；已被币种条目覆盖的币种不重复登记）
+  if (prev.marginDebtIncluded === false && curr.marginDebtIncluded === true) {
+    const byCcy = {}
+    for (const r of cross) {
+      if (!continuing.has(String(r.accountId)) || coveredCurrencies.has(r.currency)) continue
+      if (typeof r.marginDebtBase === 'number' && r.marginDebtBase < 0) byCcy[r.currency] = (byCcy[r.currency] || 0) + r.marginDebtBase
+    }
+    for (const [ccy, amt] of Object.entries(byCcy)) push('margin-debt-included', amt, ccy, null, '融资负债此前未计入总额、本次首次确认入账，其金额为口径补全而非当日亏损')
+  } else if (prev.marginDebtIncluded === true && curr.marginDebtIncluded === false) {
+    const byCcy = {}
+    for (const a of prevSnapshot.accounts || []) {
+      if (!continuing.has(String(a.accountId || a.id))) continue
+      for (const [ccy, v] of Object.entries(a.marginDebtByCurrencyBase || {})) {
+        if (typeof v === 'number' && Number.isFinite(v) && v < 0) byCcy[ccy] = (byCcy[ccy] || 0) + v
+      }
+    }
+    for (const [ccy, amt] of Object.entries(byCcy)) push('margin-debt-excluded', -amt, ccy, null, '融资负债本次起被排除在总额之外，其此前已计入的负债移出而非当日盈利')
+  }
+  return entries
+}
+
+/**
+ * 折算率解析（summarize 与各口径共用）。优先级：
+ * 行内 fxRateToBase（券商持仓行自带，计价币种 fxRateToBaseCurrency 缺省为本位币；
+ * 计价币种不是本位币时用手工表把该币种折到本位币作第二段）> 手工 db.fx 表 >
+ * 自动汇率表插槽 db.fxAuto（预留：手工值优先于自动值见下）> 缺失（返回 null，整行排除）。
+ * 本位币本身恒为 1。注意行内汇率是同步时刻的报表汇率，只适用于当前持仓行。
+ */
+export function resolveFxRate(db, holding, currency) {
+  const base = (db && db.baseCurrency) || 'CNY'
+  const cur = String(currency || '').trim().toUpperCase()
+  if (!cur) return null
+  if (cur === base) return 1
+  const valid = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null)
+  const inlineRaw = holding?.fxRateToBase
+  const inline = inlineRaw == null || (typeof inlineRaw === 'string' && inlineRaw.trim() === '') ? null : valid(Number(inlineRaw))
+  if (inline != null) {
+    const inlineBase = String(holding?.fxRateToBaseCurrency || '').trim().toUpperCase() || base
+    if (inlineBase === base) return inline
+    const leg = valid(db.fx?.[inlineBase])
+    if (leg != null) return inline * leg
+    // 第二段汇率缺失则行内汇率不可用，回落手工表（不猜测跨币种链路）
+  }
+  const manual = valid(db.fx?.[cur])
+  if (manual != null) return manual
+  // 自动更新汇率的接口位置：未来接入外部汇率源时写入 db.fxAuto（币种→本位币折算率），
+  // 时机须在手工表之后、缺失排除之前——即手工值优先于自动更新值。当前无现成汇率获取路径，不发明外部服务。
+  return valid(db.fxAuto?.[cur])
+}
+
 export function save(db, dir = DATA_DIR) {
   const file = ledgerFile(dir)
   ensureDir(dir)
@@ -66,9 +215,29 @@ export function save(db, dir = DATA_DIR) {
     warnings: summary.warnings, accounts: summary.accounts,
     assetClasses: summary.assetClasses, currencies: summary.currencies,
     sectors: summary.sectors, styles: summary.styles,
+    // 口径指纹 + 断点调整（schema v2）：当日相对上一张同本位币快照的口径切换登记在 adjustments，
+    // 供 digest/analytics 计算日变化时扣减，避免把补计负债/新纳入币种误读为盈亏。
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+    includedAccountIds: summary.includedAccountIds,
+    marginDebtIncluded: summary.marginDebtIncluded,
+    excludedCurrencies: summary.excludedCurrencies,
+    totalGrossValueBase: summary.totalGrossValueBase,
+    totalCashBase: summary.totalCashBase,
+    totalMarginDebtBase: summary.totalMarginDebtBase,
+    adjustments: [],
   }
   // A day can contain different reporting currencies; never overwrite another unit.
   db.snapshots ||= []
+  const priors = db.snapshots.filter((s) => s.date < snapshot.date && s.baseCurrency === snapshot.baseCurrency)
+  const prevSnapshot = priors.length ? [...priors].sort((a, b) => String(a.date).localeCompare(String(b.date))).at(-1) : null
+  snapshot.adjustments = computeSnapshotAdjustments(prevSnapshot, {
+    baseCurrency: snapshot.baseCurrency,
+    includedAccountIds: snapshot.includedAccountIds,
+    excludedCurrencies: snapshot.excludedCurrencies,
+    marginDebtIncluded: snapshot.marginDebtIncluded,
+    accounts: summary.accounts, currencies: summary.currencies,
+    byAccountCurrency: summary.byAccountCurrency,
+  })
   const previous = db.snapshots.findIndex((s) => s.date === snapshot.date && s.baseCurrency === snapshot.baseCurrency)
   if (previous < 0) db.snapshots.push(snapshot)
   else db.snapshots[previous] = snapshot
@@ -388,6 +557,12 @@ export function applyOp(db, op, payload = {}) {
       const manualPrice = numeric(p.manualPrice, 'manualPrice', { optional: true, nullable: true })
       // 行情价由「更新行情」写入；模型与手工路径不应伪造，允许显式清除。
       const quotePrice = numeric(p.quotePrice, 'quotePrice', { optional: true, nullable: true })
+      // 行内汇率（券商行自带 fxRateToBase）：落盘到持仓行；null 表示清除（如同步快照不再给出该行汇率）。
+      const fxRateToBase = numeric(p.fxRateToBase, 'fxRateToBase', { optional: true, nullable: true, positive: true })
+      let fxRateToBaseCurrency = p.fxRateToBaseCurrency === undefined ? undefined
+        : p.fxRateToBaseCurrency === null || String(p.fxRateToBaseCurrency).trim() === '' ? null
+          : String(p.fxRateToBaseCurrency).trim().toUpperCase()
+      if (fxRateToBaseCurrency != null && !/^[A-Z]{3}$/.test(fxRateToBaseCurrency)) throw new OpError('bad-request', 'fxRateToBaseCurrency 必须是三字母币种代码')
       const quoteSource = p.quoteSource === undefined ? undefined : String(p.quoteSource).slice(0, 40) || null
       let quoteAt = p.quoteAt === undefined ? undefined : p.quoteAt === null ? null : String(p.quoteAt)
       if (quoteAt !== undefined && quoteAt !== null && !/^\d{4}-\d{2}-\d{2}(T[\d:.]+Z?)?$/.test(quoteAt)) throw new OpError('bad-request', 'quoteAt 必须是 ISO 时间或日期')
@@ -402,6 +577,8 @@ export function applyOp(db, op, payload = {}) {
         if (quotePrice !== undefined) holding.quotePrice = quotePrice
         if (quoteAt !== undefined) holding.quoteAt = quoteAt
         if (quoteSource !== undefined) holding.quoteSource = quoteSource
+        if (fxRateToBase !== undefined) holding.fxRateToBase = fxRateToBase
+        if (fxRateToBaseCurrency !== undefined) holding.fxRateToBaseCurrency = fxRateToBaseCurrency
         if (p.currency !== undefined) holding.currency = normCurrency(p.currency, holding.currency)
         if (p.note !== undefined) holding.note = String(p.note)
         holding.updatedAt = nowISO()
@@ -411,6 +588,7 @@ export function applyOp(db, op, payload = {}) {
           qty: qty ?? 0, avgCost: avgCost === undefined ? 0 : avgCost,
           currency: normCurrency(p.currency, instrument.currency),
           manualPrice: manualPrice ?? null, quotePrice: quotePrice ?? null, quoteAt: quoteAt ?? null, quoteSource: quoteSource ?? null,
+          fxRateToBase: fxRateToBase ?? null, fxRateToBaseCurrency: fxRateToBaseCurrency ?? null,
           note: String(p.note || ''), updatedAt: nowISO(),
         }
         db.holdings.push(holding)
@@ -865,11 +1043,21 @@ export function summarize(db) {
     const ins = db.instruments.find((i) => i.id === id)
     return ins ? (canonical.get(canonicalKey(ins)) || ins) : null
   }
+  // 口径指纹原料：缺汇率排除的币种集合、是否有「纳入范围内的负现金被排除」
+  //（融资负债未计入总额的判据）、账户×币种交叉贡献（断点金额按持续账户归集用）。
+  const excludedCurrenciesSet = new Set()
+  let hasExcludedNegativeCash = false
+  const byAccountCurrencyMap = new Map()
   const exclude = (h, currency, reason, message) => {
     excludedHoldings.push({ holdingId: h.id, accountId: h.accountId, instrumentId: h.instrumentId, currency, reason })
     warnings.push({ code: reason, message, holdingId: h.id, currency })
     const account = byAccount.get(h.accountId)
     if (account) account.excludedHoldings++
+    if (reason === 'missing-fx') excludedCurrenciesSet.add(String(currency).toUpperCase())
+    if (!excludedAccountIds.has(h.accountId) && byAccount.has(h.accountId) && Number(h.qty) < 0) {
+      const ins = db.instruments.find((i) => i.id === h.instrumentId)
+      if (String(ins?.assetClass || '').toLowerCase() === 'cash') hasExcludedNegativeCash = true
+    }
   }
   for (const h of db.holdings) {
     const ins = instrumentOf(h.instrumentId)
@@ -881,8 +1069,9 @@ export function summarize(db) {
     // 估值优先级：手填价 > 行情价 > 券商快照价 > 平均成本；与券商价相同的手填价视为同步写入，不挡行情。
     const price = valuationPrice(h)
     if (price == null) { exclude(h, cur, 'no-price', '没有价格且成本未知，无法估值'); continue }
-    const rate = fx[cur]
-    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) {
+    // 折算率优先级：行内 fxRateToBase > 手工 db.fx > 自动表插槽 > 缺失排除（resolveFxRate）。
+    const rate = resolveFxRate(db, h, cur)
+    if (rate === null) {
       exclude(h, cur, 'missing-fx', '缺少有效汇率: ' + cur); continue
     }
     const cls = ins.assetClass || 'other'
@@ -927,6 +1116,10 @@ export function summarize(db) {
       if (marginPart) agg.marginDebtByCurrencyBase[cur] = (agg.marginDebtByCurrencyBase[cur] || 0) + marginPart
       if (hasCost) { agg.costBase += costBase; agg.pnlBase += pnlBase }
     }
+    const crossKey = h.accountId + '|' + cur
+    if (!byAccountCurrencyMap.has(crossKey)) byAccountCurrencyMap.set(crossKey, { accountId: h.accountId, currency: cur, valueBase: 0, marginDebtBase: 0 })
+    const cross = byAccountCurrencyMap.get(crossKey)
+    cross.valueBase += valueBase; cross.marginDebtBase += marginPart
   }
   const round = (n) => Number(n.toFixed(2))
   const roundMap = (map) => Object.fromEntries(Object.entries(map || {}).map(([k, v]) => [k, round(v)]))
@@ -935,6 +1128,12 @@ export function summarize(db) {
     baseCurrency: base, fx, totalValueBase: round(totalBase), totalNetValueBase: round(totalBase), totalGrossValueBase: round(totalGrossBase), totalCashBase: round(totalCashBase), totalMarginDebtBase: round(totalMarginDebtBase), totalMarginDebtByCurrencyBase: roundMap(totalMarginDebtByCurrencyBase), totalCostBase: round(totalCost), totalPnlBase: round(totalPnl), holdingsWithoutCost,
     accounts: [...byAccount.values()].map(finish), assetClasses: [...byClass.values()].map(finish), currencies: [...byCurrency.values()].map(finish),
     sectors: [...bySector.values()].map(finish), styles: [...byStyle.values()].map(finish),
+    // 口径指纹（供 save 写快照与断点登记）：纳入合并计算的账户、缺汇率排除的币种、
+    // 融资负债是否已计入总额；账户×币种交叉值只服务于断点金额归集。
+    includedAccountIds: db.accounts.filter((a) => a.includeInAggregate !== false).map((a) => String(a.id)).sort(),
+    excludedCurrencies: [...excludedCurrenciesSet].sort(),
+    marginDebtIncluded: !hasExcludedNegativeCash,
+    byAccountCurrency: [...byAccountCurrencyMap.values()].map((r) => ({ ...r, valueBase: round(r.valueBase), marginDebtBase: round(r.marginDebtBase) })),
     history: [...(db.snapshots || [])].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.baseCurrency).localeCompare(String(b.baseCurrency))),
     warnings, excludedHoldings, excludedCount: excludedHoldings.length,
   }

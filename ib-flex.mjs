@@ -467,7 +467,20 @@ const POSITION_LODS = new Set(['summary', 'positions'])
 // SUMMARY 口径下成本字段（costBasisPrice / costBasisMoney / openPrice / fifoPnlUnrealized）
 // 带标签但恒为 0（实机报文核实），不是真实的零成本；当 0 采信会让成本基数变 0、盈亏等于全部市值。
 const COST_UNAVAILABLE_SUMMARY_LOD = 'COST_UNAVAILABLE_SUMMARY_LOD'
-function position(row, account, warnings) {
+/** 行内汇率：Flex 行自带的 fxRateToBase（原币种 → 报表基础币种）。非法/缺失返回 null，不猜。 */
+function fxRateOf(row) {
+  const raw = row?.fxRateToBase
+  if (raw == null || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim())) return null
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+/** 落盘到持仓行的行内汇率字段（fxRateToBase + 计价的基础币种）；行里没有就不写。 */
+function fxFieldsOf(row, baseCurrency) {
+  const fx = fxRateOf(row)
+  if (fx === null) return {}
+  return { fxRateToBase: fx, ...(baseCurrency ? { fxRateToBaseCurrency: baseCurrency } : {}) }
+}
+function position(row, account, warnings, baseCurrency = null) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
   const lod = (given(row.levelOfDetail) ?? 'SUMMARY').toLowerCase()
@@ -515,7 +528,7 @@ function position(row, account, warnings) {
   return {
     symbol, name: [row.description, row.symbol, symbol].find(nonempty)?.trim() || symbol,
     market: market.market, assetClass: classes[category], currency: ccy,
-    qty, avgCost, manualPrice, externalId: `IBKR:${conid}`,
+    qty, avgCost, manualPrice, externalId: `IBKR:${conid}`, ...fxFieldsOf(row, baseCurrency),
   }
 }
 /** 现金章节的折算汇总行（currency="BASE_SUMMARY" / levelOfDetail="BaseCurrency"）不是真币种：
@@ -529,7 +542,7 @@ function isBaseSummaryRow(row) {
  * 保证金账户的负现金是融资负债，按真实负数入账：现金合计就是净值（含融资负债），
  * 总资产相应下降是预期口径。数量允许负号对所有类别都成立（snapshot-schema.mjs 的
  * quantity() 与 store.mjs holding.upsert 同一口径），股票空头行同理。 */
-function cashRow(row, account) {
+function cashRow(row, account, baseCurrency = null) {
   if (!plain(row)) fail('IB Flex 现金汇总行格式无效')
   const code = currency(String(row.currency ?? '').trim())
   // 多账户查询下汇总行必须带账户号且一致，避免把别的账户现金记进本账户。
@@ -538,7 +551,7 @@ function cashRow(row, account) {
   // ending 可能是 -0：数值上等于 0，但 Object.is(-0, 0) 为 false，会让按值比对的对账逻辑别扭
   // ——归一化成 +0（schema 层的 quantity() 是第二道闸，两处都归一化）。
   const balance = ending === 0 ? 0 : ending
-  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}` }
+  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}`, ...fxFieldsOf(row, baseCurrency) }
 }
 export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async (run, settings) => {
@@ -552,18 +565,18 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     const toDate = flexDate(statement.attrs.toDate)
     if (!toDate) fail('IB Flex 报表缺少有效的期末日期（toDate）')
     const holdings = [], warnings = [], ids = new Set(), keys = new Set()
+    // 报表基础货币先定出来：行内 fxRateToBase 是「原币种 → 这个基础币种」，落盘字段必须带上它，
+    // 否则账本侧分不清该汇率折到哪个币种（见 fxFieldsOf / store.resolveFxRate）。
+    // 基础货币优先 AccountInformation 的 reporting currency，其次来源配置里显式填的币种。
+    const information = statement.rows.AccountInformation.find(row => /^[A-Z]{3}$/.test(String(row.currency ?? '').trim()))
+    const configured = typeof settings.config?.currency === 'string' && /^[A-Z]{3}$/.test(settings.config.currency.trim().toUpperCase()) ? settings.config.currency.trim().toUpperCase() : null
+    const baseCurrency = information ? String(information.currency).trim().toUpperCase() : configured
     // 标准 sourceTotals 的基础货币口径：持仓总市值按行内 fxRateToBase 折到基础货币，
     // 现金用 BASE_SUMMARY 折算行（券商已算好的总现金，含各币种正负额折算）。任一
     // 必要折算缺失就只写 marginDebtByCurrency（逐币种原额），不写标量总额、不猜汇率。
-    const fxRateOf = (row) => {
-      const raw = row?.fxRateToBase
-      if (raw == null || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim())) return null
-      const n = Number(raw)
-      return Number.isFinite(n) && n > 0 ? n : null
-    }
     let grossInBase = 0, grossComputable = true
     for (const row of statement.rows.OpenPosition) {
-      const holding = position(row, account, warnings)
+      const holding = position(row, account, warnings, baseCurrency)
       if (!holding) continue
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 持仓存在重复合约或代码歧义；未返回任何快照')
@@ -585,7 +598,7 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
         if (raw != null && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim()) && Number.isFinite(Number(raw))) baseSummaryCash = Number(raw)
         continue // 折算汇总行不是真币种，跳过
       }
-      const holding = cashRow(row, account)
+      const holding = cashRow(row, account, baseCurrency)
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 现金存在重复币种行；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
@@ -599,10 +612,6 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     // isAuthFailure 的认证措辞（不写凭据/授权类字眼）。
     if (negativeCash.length) warnings.push(marginCashWarning(negativeCash))
     if (!holdings.length) fail('IB Flex 报表没有返回任何持仓或现金；请确认查询包含 Positions 与 Cash Report 章节、报告已生成且账户内有资产')
-    // 基础货币：优先 AccountInformation 的 reporting currency，其次来源配置里显式填的币种。
-    const information = statement.rows.AccountInformation.find(row => /^[A-Z]{3}$/.test(String(row.currency ?? '').trim()))
-    const configured = typeof settings.config?.currency === 'string' && /^[A-Z]{3}$/.test(settings.config.currency.trim().toUpperCase()) ? settings.config.currency.trim().toUpperCase() : null
-    const baseCurrency = information ? String(information.currency).trim().toUpperCase() : configured
     const baseCash = baseSummaryCash ?? (cashFxComplete ? cashInBase : null)
     const standardTotals = marginTotals(holdings, {
       grossValue: grossComputable && baseCurrency && baseCash !== null ? grossInBase : null,

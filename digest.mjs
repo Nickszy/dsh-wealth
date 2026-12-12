@@ -1,6 +1,6 @@
 // 每日摘要：把净资产、快照变化、近期到期支出、本月生活账单与数据提示汇总成
 // 一段可直接展示 / 交给 AI 复述的文字。只读账本，不推断缺失数据。
-import { summarize } from './store.mjs'
+import { summarize, adjustmentsOf, adjustmentSum } from './store.mjs'
 import { forecast } from './forecast.mjs'
 import { billSummary } from './bills.mjs'
 import { reconcileSummary } from './reconcile.mjs'
@@ -26,7 +26,11 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7, sources =
   const history = (summary.history || []).filter((s) => s.baseCurrency === base && Number.isFinite(s.totalValueBase))
   const latest = history.at(-1) || null
   const previous = history.length > 1 ? history[history.length - 2] : null
-  const snapshotChange = latest && previous ? round2(latest.totalValueBase - previous.totalValueBase) : null
+  // 日变化剔除最新快照登记的口径断点调整（补计负债/新纳入币种等非盈亏跳变）：
+  // snapshotChange 为经济变化，snapshotChangeRaw 为账面差，差额即 snapshotAdjustmentBase。
+  const snapshotChangeRaw = latest && previous ? round2(latest.totalValueBase - previous.totalValueBase) : null
+  const snapshotAdjustmentBase = latest ? round2(adjustmentSum(latest)) : 0
+  const snapshotChange = snapshotChangeRaw !== null ? round2(snapshotChangeRaw - snapshotAdjustmentBase) : null
   const forecastResult = forecast(db, { today: new Date(todayISO), days: 30 })
   const horizonEnd = addDays(todayISO, horizonDays)
   const upcoming = forecastResult.series
@@ -45,7 +49,7 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7, sources =
   const freshness = assessFreshness(sources, { now: (today instanceof Date ? today : new Date(today)).getTime() })
   const lines = []
   const netWorth = round2(assets - liabilities)
-  lines.push('净资产 ' + fmt(netWorth) + ' ' + base + (snapshotChange !== null ? '，较上次快照 ' + (snapshotChange >= 0 ? '+' : '') + fmt(snapshotChange) : '，尚无对比快照'))
+  lines.push('净资产 ' + fmt(netWorth) + ' ' + base + (snapshotChange !== null ? '，较上次快照 ' + (snapshotChange >= 0 ? '+' : '') + fmt(snapshotChange) + (snapshotAdjustmentBase ? '（已剔除口径调整 ' + (snapshotAdjustmentBase >= 0 ? '+' : '') + fmt(snapshotAdjustmentBase) + '，非当日盈亏）' : '') : '，尚无对比快照'))
   const dueOut = upcoming.filter((u) => !u.inflow)
   if (dueOut.length) lines.push(horizonDays + ' 天内预计支出 ' + fmt(dueOut.reduce((s, u) => s + Math.abs(u.amountBase), 0)) + ' ' + base + '：' + dueOut.map((u) => u.label + ' ' + u.date.slice(5) + ' ' + fmt(Math.abs(u.amountBase))).join('、'))
   else lines.push(horizonDays + ' 天内没有识别到周期性支出')
@@ -58,7 +62,8 @@ export function buildDigest(db, { today = new Date(), horizonDays = 7, sources =
   for (const item of freshness.staleItems) { const line = freshnessLine(item); if (line) lines.push('数据过期：' + line) }
   return {
     date: todayISO, baseCurrency: base,
-    netWorth, totalValue: summary.totalValueBase, snapshotChange,
+    netWorth, totalValue: summary.totalValueBase, snapshotChange, snapshotChangeRaw, snapshotAdjustmentBase,
+    snapshotAdjustments: latest ? adjustmentsOf(latest) : [],
     upcoming,
     bills: { out: bills.totals.out, in: bills.totals.in, net: bills.totals.net, count: bills.totals.count, uncategorized: bills.uncategorized },
     budgets: bills.budgetStatus || [],

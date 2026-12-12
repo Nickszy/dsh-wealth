@@ -5,6 +5,7 @@ import { maxDrawdown } from './analytics.mjs'
 import { valuationPrice } from './quotes.mjs'
 import { klineTarget, loadDailyCloses } from './klines.mjs'
 import { reconstructTimeline, mergeTimelines } from './timeline.mjs'
+import { adjustmentsOf } from './store.mjs'
 
 const addDays = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10)
 const round2 = (n) => Number(n.toFixed(2))
@@ -113,9 +114,20 @@ export function buildPerformance(db, timeline, { prices, fx, baseCurrency = db.b
   const startValue = values[0], endValue = values[values.length - 1]
   const change = endValue - startValue
   const drawdown = maxDrawdown(series)
-  let best = null, worst = null
+  // 快照口径断点（本位币）按日期登记：重构净值本身不消费快照，但流水不完整时同日会出现
+  // 台阶、并被误标成最佳/最差交易日。best/worst 的当日变化同步扣掉当日期登记的 adjustments；
+  // 无登记（绝大多数情形）时与原差值一致。金额为快照本位币口径，与净值序列同币种才扣减。
+  const adjustmentByDate = new Map()
+  for (const s of db.snapshots || []) {
+    if ((s.baseCurrency || baseCurrency) !== baseCurrency) continue
+    const sum = adjustmentsOf(s).reduce((acc, e) => acc + e.amountBase, 0)
+    if (sum) adjustmentByDate.set(String(s.date), (adjustmentByDate.get(String(s.date)) || 0) + sum)
+  }
+  let best = null, worst = null, excludedJumpBase = 0
   for (let i = 1; i < series.length; i++) {
-    const diff = values[i] - values[i - 1]
+    const jump = adjustmentByDate.get(series[i].date) || 0
+    excludedJumpBase += jump
+    const diff = values[i] - values[i - 1] - jump
     if (!best || diff > best.change) best = { date: series[i].date, change: round2(diff) }
     if (!worst || diff < worst.change) worst = { date: series[i].date, change: round2(diff) }
   }
@@ -126,7 +138,7 @@ export function buildPerformance(db, timeline, { prices, fx, baseCurrency = db.b
       startValue: round2(startValue), endValue: round2(endValue),
       change: round2(change), changePct: startValue > 0 ? Number((change / startValue * 100).toFixed(2)) : null,
       maxDrawdown: drawdown && drawdown.value !== null ? drawdown : null,
-      bestDay: best, worstDay: worst, days: series.length, unpricedDays: unpriced,
+      bestDay: best, worstDay: worst, excludedJumpBase: round2(excludedJumpBase), days: series.length, unpricedDays: unpriced,
       cashEstimated,
     },
     warnings: [...new Set(warnings)],

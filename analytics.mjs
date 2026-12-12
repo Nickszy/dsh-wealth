@@ -8,7 +8,7 @@
 // - 数据质量先于结论：缺价、缺汇率、流水覆盖不完整时，指标带 complete=false 与原因，
 //   绝不填 0 或伪造（Beancount 的 assertion 思路）。
 // - 不重建历史净值：只用已保存的快照；快照不足时明说样本不足。
-import { summarize } from './store.mjs'
+import { summarize, adjustmentsOf, adjustmentSum } from './store.mjs'
 import { reconcileSummary } from './reconcile.mjs'
 import { KIND_NAMES, FLOW_KINDS, cashSignOf, kindLabel } from './model.mjs'
 
@@ -31,7 +31,11 @@ export function scopeLedger(db, accountIds) {
     if (!Array.isArray(s.accounts)) return []
     const acc = s.accounts.filter(keep)
     if (!acc.length) return []
-    return [{ ...s, accounts: acc, totalValueBase: sum(acc, 'valueBase'), totalCostBase: sum(acc, 'costBase'), totalPnlBase: sum(acc, 'pnlBase'), assetClasses: undefined, currencies: undefined }]
+    // 子集口径下断点调整只保留「账户进出」且账户在子集内的条目；currency/margin 这类
+    // 聚合条目无法按账户分拆，带进来会误剔除子集的真实盈亏，故不带入（保守口径）。
+    const scopedAdjustments = adjustmentsOf(s).filter((e) =>
+      (e.type === 'account-included' || e.type === 'account-removed') && e.accountId && ids.has(String(e.accountId)))
+    return [{ ...s, accounts: acc, totalValueBase: sum(acc, 'valueBase'), totalCostBase: sum(acc, 'costBase'), totalPnlBase: sum(acc, 'pnlBase'), assetClasses: undefined, currencies: undefined, adjustments: scopedAdjustments, includedAccountIds: acc.map((a) => String(a.accountId || a.id)) }]
   })
   return {
     ...db,
@@ -53,6 +57,16 @@ function snapshotSeries(db) {
     byDate.set(String(s.date), s) // 同日多次保存时后者覆盖（store 已按日归一）
   }
   return [...byDate.values()].sort((a, b) => String(a.date).localeCompare(String(b.date)))
+}
+
+// 累计口径调整后的可比净值序列：首张快照为原口径锚点，其后每张把它自身登记的
+// adjustments（口径断点，非盈亏）累计扣除。老快照没有 adjustments 时累计为 0、与原序列一致。
+export function adjustedSeries(series) {
+  let cum = 0
+  return (series || []).map((s, i) => {
+    if (i > 0) cum += adjustmentSum(s)
+    return { date: s.date, totalValueBase: s.totalValueBase, adjustmentBase: round(adjustmentSum(s)), cumAdjustmentBase: round(cum), adjustedTotalValueBase: round(s.totalValueBase - cum) }
+  })
 }
 
 // 把历史归档流水与旧版 trades 统一成 {date, kind, cashAmount, currency, accountId} 视图。
@@ -146,7 +160,7 @@ const hasAccountDetail = (s) => Array.isArray(s?.accounts)
 export function timeWeightedReturn(series, rows) {
   if (series.length < 2) return { value: null, complete: false, periods: 0, reason: '快照不足两个，无法计算时间加权收益' }
   let factor = 1, periods = 0, unknownCashPeriods = 0, accountChanged = false, noAccountDetail = 0
-  const appearing = [], disappearing = []
+  const appearing = [], disappearing = [], allAdjustments = []
   for (let i = 1; i < series.length; i++) {
     const prev = series[i - 1], cur = series[i]
     const from = String(prev.date), to = String(cur.date)
@@ -175,13 +189,22 @@ export function timeWeightedReturn(series, rows) {
       appearing.push(...delta.appearing.map((a) => ({ ...a, date: to })))
       disappearing.push(...delta.disappearing.map((a) => ({ ...a, date: to })))
     } else noAccountDetail++
-    const v0 = prev.totalValueBase, v1 = cur.totalValueBase, base = v0 + known + added - removed
+    // 口径断点调整（cur 快照登记的 adjustments）：账户进出型已由上面的 accountDeltas
+    // （含与流水的残差去重）覆盖，两端都有账户明细时只叠加币种/负债型，避免重复计入；
+    // 无账户明细时快照本身的全部 adjustments 就是唯一的进出解释，按全额计入。
+    const adjEntries = adjustmentsOf(cur)
+    const bothDetail = hasAccountDetail(prev) && hasAccountDetail(cur)
+    const adjustmentBase = bothDetail
+      ? adjEntries.filter((e) => e.type !== 'account-included' && e.type !== 'account-removed').reduce((s, e) => s + e.amountBase, 0)
+      : adjustmentSum(cur)
+    allAdjustments.push(...adjEntries.map((e) => ({ ...e, date: to })))
+    const v0 = prev.totalValueBase, v1 = cur.totalValueBase, base = v0 + known + added - removed + adjustmentBase
     if (!(base > 0)) continue
     // Modified Dietz with the flow counted at period start: 1 + r = V1 / (V0 + F).
     factor *= v1 / base
     periods++
   }
-  if (!periods) return { value: null, complete: false, periods: 0, accountDetail: noAccountDetail === 0, accountChanged, appearing, disappearing, reason: '没有可计算的区间（快照起点资产为零或缺少有效快照）' }
+  if (!periods) return { value: null, complete: false, periods: 0, accountDetail: noAccountDetail === 0, accountChanged, appearing, disappearing, adjustments: allAdjustments, adjustmentTotalBase: round(allAdjustments.reduce((s, e) => s + e.amountBase, 0)), reason: '没有可计算的区间（快照起点资产为零或缺少有效快照）' }
   const reasons = []
   if (unknownCashPeriods) reasons.push('部分出入金没有金额，收益为下限估算')
   if (noAccountDetail) reasons.push(`${noAccountDetail} 个区间缺少账户明细，无法剔除账户进出，收益口径不完整`)
@@ -194,6 +217,8 @@ export function timeWeightedReturn(series, rows) {
     accountChanged,
     appearing,
     disappearing,
+    adjustments: allAdjustments,
+    adjustmentTotalBase: round(allAdjustments.reduce((s, e) => s + e.amountBase, 0)),
     reason: reasons.length ? reasons.join('；') : null,
   }
 }
@@ -205,6 +230,9 @@ export function xirr(series, rows, { guess = 0.1 } = {}) {
   const first = series[0], last = series[series.length - 1]
   const t0 = dayNumber(String(first.date)), t1 = dayNumber(String(last.date))
   if (!(t1 > t0)) return { value: null, complete: false, reason: '快照区间不足一天，无法计算资金加权收益' }
+  // 期末值剔除区间内的口径断点（非现金流的确认/纳入跳变不是投资者盈亏），期初为首张快照原值。
+  const cumAdjustment = series.slice(1).reduce((s, x) => s + adjustmentSum(x), 0)
+  const lastAdjusted = last.totalValueBase - cumAdjustment
   const flows = [{ t: 0, amount: -first.totalValueBase }]
   let unknown = 0
   for (const r of rows) {
@@ -215,7 +243,7 @@ export function xirr(series, rows, { guess = 0.1 } = {}) {
     // 入金对投资者是现金流出（负数），出金是现金流入（正数）；cashAmount 存的是账户视角的符号，故取反。
     flows.push({ t, amount: -r.cashAmount })
   }
-  flows.push({ t: t1 - t0, amount: last.totalValueBase })
+  flows.push({ t: t1 - t0, amount: lastAdjusted })
   if (flows.length < 3) return { value: null, complete: false, reason: '区间内没有出入金，资金加权收益与时间加权收益等价，无需单独计算' }
   const npv = (rate) => flows.reduce((sum, f) => sum + f.amount / Math.pow(1 + rate, f.t / 365), 0)
   let lo = -0.9999, hi = 10
@@ -240,8 +268,11 @@ export function xirr(series, rows, { guess = 0.1 } = {}) {
 
 export function maxDrawdown(series) {
   if (series.length < 2) return { value: null, peakDate: null, troughDate: null, reason: '快照不足两个' }
-  let peak = series[0], worst = 0, troughDate = null, peakAtTrough = series[0]
-  for (const s of series) {
+  // 回撤在累计剔除口径断点后的可比序列上算，补计负债那天不再被记成一次暴跌；
+  // 无 adjustments 的序列（老快照/重构净值）adjustedTotalValueBase 即原总净值。
+  const levels = adjustedSeries(series).map((s) => ({ date: s.date, totalValueBase: s.adjustedTotalValueBase ?? s.totalValueBase }))
+  let peak = levels[0], worst = 0, troughDate = null, peakAtTrough = levels[0]
+  for (const s of levels) {
     if (s.totalValueBase > peak.totalValueBase) peak = s
     const dd = peak.totalValueBase > 0 ? (s.totalValueBase - peak.totalValueBase) / peak.totalValueBase : 0
     if (dd < worst) { worst = dd; troughDate = s.date; peakAtTrough = peak }
@@ -268,8 +299,13 @@ export function analyze(db, options = {}) {
   const rows = flowRows(db)
   const flows = flowSummary(rows)
   const first = series[0] || null, last = series[series.length - 1] || null
-  const change = first && last ? last.totalValueBase - first.totalValueBase : null
+  // 区间涨跌剔除口径断点：原始变化减去首张之后各快照登记的 adjustments 合计，剩下的才是经济变化；
+  // 原始差值另以 changeRaw 保留在 netWorth 里，供页面对账展示。
+  const adjustmentsTotalBase = series.slice(1).reduce((s, x) => s + adjustmentSum(x), 0)
+  const changeRaw = first && last ? last.totalValueBase - first.totalValueBase : null
+  const change = changeRaw != null ? changeRaw - adjustmentsTotalBase : null
   const changePct = first && first.totalValueBase > 0 && change != null ? (change / first.totalValueBase) * 100 : null
+  const adjSeries = adjustedSeries(series)
 
   // 数据质量：缺价、缺汇率、流水覆盖不完整都进入 quality，而不是静默通过。
   // unpriced 只统计「没有任何现价（手填/行情/券商），但成本已知」的持仓——它们按成本估值。
@@ -298,15 +334,18 @@ export function analyze(db, options = {}) {
     const names = [...twr.appearing, ...twr.disappearing].map((a) => a.name || a.accountId)
     warnings.push(`区间内有 ${names.length} 个账户加入或移除（${names.slice(0, 3).join('、')}${names.length > 3 ? ' 等' : ''}），其资产按资本进出处理，未计入收益`)
   }
+  if (twr.adjustments?.length) {
+    warnings.push(`区间内有 ${twr.adjustments.length} 笔口径调整（补计融资负债/新纳入币种/账户进出等，合计 ${round(adjustmentsTotalBase)} ${summary.baseCurrency}）已从涨跌与收益中剔除，它不是当日盈亏`)
+  }
   return {
     version: 1,
     generatedAt: new Date().toISOString(),
     baseCurrency: summary.baseCurrency,
     netWorth: {
-      series: series.map((s) => ({ date: s.date, totalValueBase: round(s.totalValueBase), totalCostBase: round(s.totalCostBase), totalPnlBase: round(s.totalPnlBase), excludedCount: s.excludedCount ?? 0 })),
+      series: series.map((s, i) => ({ date: s.date, totalValueBase: round(s.totalValueBase), adjustedTotalValueBase: adjSeries[i]?.adjustedTotalValueBase ?? round(s.totalValueBase), adjustmentBase: adjSeries[i]?.adjustmentBase ?? 0, cumAdjustmentBase: adjSeries[i]?.cumAdjustmentBase ?? 0, totalCostBase: round(s.totalCostBase), totalPnlBase: round(s.totalPnlBase), excludedCount: s.excludedCount ?? 0 })),
       first: first ? { date: first.date, totalValueBase: round(first.totalValueBase) } : null,
       last: last ? { date: last.date, totalValueBase: round(last.totalValueBase) } : null,
-      change: round(change), changePct: round(changePct, 2),
+      change: round(change), changeRaw: round(changeRaw), adjustmentsTotalBase: round(adjustmentsTotalBase), changePct: round(changePct, 2),
       snapshotCount: series.length,
       spanDays: series.length > 1 ? Math.round(dayNumber(String(last.date)) - dayNumber(String(first.date))) : 0,
     },

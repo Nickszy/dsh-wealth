@@ -43,9 +43,9 @@ const corpRow = (id, extra) => row('CorporateAction', {
   accountId: 'U999', currency: 'USD', type: 'Stock Split', amount: '10', dateTime: '20260120;080000',
   description: '2-for-1 fixture split', transactionID: id, symbol: 'ABC111', conid: '111',
 }, extra)
-const cashCurrencyRow = (code, endingCash, levelOfDetail = 'Currency') => row('CashReportCurrency', {
+const cashCurrencyRow = (code, endingCash, levelOfDetail = 'Currency', extra = {}) => row('CashReportCurrency', {
   accountId: 'U999', currency: code, levelOfDetail, fromDate: FROM, toDate: TO, startingCash: '1000', endingCash,
-})
+}, extra)
 // 现金章节第一行永远是折算汇总：currency="BASE_SUMMARY" levelOfDetail="BaseCurrency"。
 const baseSummaryRow = (endingCash = '9999') => cashCurrencyRow('BASE_SUMMARY', endingCash, 'BaseCurrency')
 
@@ -584,6 +584,31 @@ test('standard sourceTotals: base-currency net liquidation, gross holdings value
   for (const [ccy, amount] of Object.entries(snapshot.sourceTotals.marginDebtByCurrency)) {
     assert.equal(snapshot.holdings.find(h => h.assetClass === 'cash' && h.currency === ccy).qty, amount, ccy)
   }
+})
+
+test('inline fxRateToBase is persisted on position and cash rows with its base currency', async () => {
+  // 行内汇率落盘：持仓行与现金行的 fxRateToBase 原样进快照，并带上计价的报表基础币种（USD），
+  // 供账本侧 summarize 按「行内 > 手工表」折算（链式经手工 USD 汇率）。缺行内汇率的行不写该字段。
+  const f = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [openPosition(111, { currency: 'HKD', position: '100', markPrice: '400', costBasisPrice: '350', fxRateToBase: '0.14', listingExchange: 'SEHK', symbol: '00700' }), openPosition(222)],
+      cash: [baseSummaryRow('4400'), cashCurrencyRow('SEK', '-18465.82', 'Currency', { fxRateToBase: '0.097' }), cashCurrencyRow('USD', '100')],
+    }),
+  })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  const sekCash = raw.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK')
+  assert.equal(sekCash.fxRateToBase, 0.097)
+  assert.equal(sekCash.fxRateToBaseCurrency, 'USD', '报表基础币种（AccountInformation）随行落盘')
+  const hkd = raw.holdings.find(h => h.symbol === '00700')
+  assert.equal(hkd.fxRateToBase, 0.14)
+  assert.equal(hkd.fxRateToBaseCurrency, 'USD')
+  const usdCash = raw.holdings.find(h => h.assetClass === 'cash' && h.currency === 'USD')
+  assert.equal(usdCash.fxRateToBase, undefined, '行里没给 fxRateToBase 就不写，不猜')
+  // 归一化后字段保留（schema allowlist 放行），同步落盘才不丢。
+  const snapshot = assertSnapshotContract(raw, { complete: true })
+  assert.equal(snapshot.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK').fxRateToBase, 0.097)
+  assert.equal(snapshot.holdings.find(h => h.symbol === '00700').fxRateToBaseCurrency, 'USD')
 })
 
 test('field edge cases: empty-string attributes fall back and parse cleanly; -0 cash is normalized', async () => {

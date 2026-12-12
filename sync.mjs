@@ -257,6 +257,10 @@ export function mergeSnapshot(db, source, input) {
     if (seen.has(holding.id)) throw bad('多个来源持仓映射到相同本地标的，请拆分账户')
     seen.add(holding.id)
     Object.assign(holding, { syncSourceId: source.id, externalHoldingKey: holdingKey, sourcePrice: brokerPrice, sourceQueriedAt: snapshot.queriedAt, sourceUploadedAt: snapshot.uploadedAt, sourceQuoteDate: snapshot.quoteDate })
+    // 行内汇率以本次快照为准：快照行没带 fxRateToBase 就清掉旧值，免得券商停报后陈旧汇率
+    // 继续压过手工汇率表（holding.upsert 已随 position 落盘有值的情况，这里是「缺失=清除」的收尾）。
+    holding.fxRateToBase = row.fxRateToBase ?? null
+    holding.fxRateToBaseCurrency = row.fxRateToBaseCurrency ?? null
   }
   // v1 无 coverage：complete 才全量删除。v2 有 coverage：只有段落为 full 的消失持仓可删，
   // 标的缺失时无法判段，永不删除。
