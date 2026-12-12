@@ -29,6 +29,7 @@ import { analyze, scopeLedger } from './analytics.mjs'
 import { buildDigest } from './digest.mjs'
 import { valuationPrice } from './quotes.mjs'
 import { MCP_TOOLS } from './mcp-keys.mjs'
+import { appendMcpRequest, summarizeResult } from './mcp-request-log.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -297,7 +298,9 @@ async function runTool(router, name, args = {}, auth = null) {
 //
 // 第三参 auth（可选）：service.token / owner 会话不传（null，全量路径，行为不变）；
 // agent key 时由 service.mjs 传入 { keyId, keyName, scopes, accountIds, loopback, ip, audit }。
-export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
+// dataDir（可选）：MCP 请求记录（mcp-requests.jsonl）的目录，缺省走数据目录约定
+// （见 mcp-request-log.mjs；可用 DSH_MCP_REQUESTS_FILE 覆盖）。记录只记摘要，写失败不影响工具调用。
+export function createLedgerMcpHandler({ router, version = VERSION, dataDir } = {}) {
   const sessions = new Map() // sessionId -> lastSeen
   const touch = (id) => { if (id) sessions.set(id, Date.now()) }
 
@@ -329,8 +332,15 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
     if (method === 'tools/call') {
       const name = params && params.name
       const args = (params && params.arguments) || {}
+      const startedAt = Date.now()
+      // 请求记录（只记摘要，见 mcp-request-log.mjs）：每次 tools/call 都落一行，
+      // 写失败在记录模块内部吞掉，绝不影响工具调用成败。
+      const logCall = (ok, errorCode, error, data) => {
+        try { appendMcpRequest(dataDir, { tool: String(name || ''), params: args, ok, errorCode, error, durationMs: Date.now() - startedAt, resultSummary: data ? summarizeResult(data) : null }) } catch { /* 记录失败不阻断响应 */ }
+      }
       // key 的 scopes 只允许四个只读工具的子集；范围外的工具一律拒绝（不执行）。
       if (auth && Array.isArray(auth.scopes) && !auth.scopes.includes(name)) {
+        logCall(false, 'forbidden-scope', '该接入密钥无权调用工具 ' + name)
         return json(res, 200, {
           jsonrpc: '2.0', id,
           result: { content: [{ type: 'text', text: '该接入密钥无权调用工具 ' + name + '（授权范围: ' + auth.scopes.join('/') + '）' }], isError: true },
@@ -339,6 +349,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
       const scope = resolveMcpAccounts(args, auth)
       try {
         const data = await runTool(router, name, args, auth)
+        logCall(true, null, null, data)
         // 审计只在响应发出前写：哪个 key、哪个工具、账户范围（null=全部）、回环还是局域网。
         if (auth && typeof auth.audit === 'function') {
           auth.audit({ keyId: auth.keyId, keyName: auth.keyName, tool: String(name || ''), accounts: scope.restricted ? scope.ids : null, loopback: auth.loopback !== false, ip: auth.ip })
@@ -348,6 +359,7 @@ export function createLedgerMcpHandler({ router, version = VERSION } = {}) {
           result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: false },
         }, sessionHeaders)
       } catch (error) {
+        logCall(false, String(error?.code || 'tool-error'), String(error?.message || error))
         if (auth && typeof auth.audit === 'function') {
           auth.audit({ keyId: auth.keyId, keyName: auth.keyName, tool: String(name || ''), accounts: scope.restricted ? scope.ids : null, loopback: auth.loopback !== false, ip: auth.ip, error: String(error?.message || error).slice(0, 200) })
         }

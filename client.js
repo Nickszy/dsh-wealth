@@ -448,7 +448,7 @@ window.__ModuleLoader__.load({
       primary: [
         { id: 'data', label: '数据', subs: ['dashboard', 'accounts', 'holdings', 'trades', 'analysis'] },
         { id: 'manual', label: '补录', subs: ['manual', 'history'] },
-        { id: 'settings', label: '授权与设置', subs: ['connections', 'members', 'audit', 'life', 'advanced'] },
+        { id: 'settings', label: '授权与设置', subs: ['connections', 'members', 'audit', 'mcp-requests', 'life', 'advanced'] },
       ],
     }
     function primaryOfSub(sub) {
@@ -528,11 +528,11 @@ window.__ModuleLoader__.load({
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, (NAV_PATHS[id] || []).map((d, i) => h('path', { key: i, d })))
     }
 
-    const SUB_LABELS = { dashboard: '仪表盘', accounts: '账户', holdings: '持仓', trades: '流水', analysis: '分析', manual: '补录', history: '历史流水', connections: '券商连接与授权', members: '成员与跨账户授权', audit: '审计', life: '生活账单', advanced: '高级设置' }
+    const SUB_LABELS = { dashboard: '仪表盘', accounts: '账户', holdings: '持仓', trades: '流水', analysis: '分析', manual: '补录', history: '历史流水', connections: '券商连接与授权', members: '成员与跨账户授权', audit: '审计', 'mcp-requests': 'MCP 请求记录', life: '生活账单', advanced: '高级设置' }
     const SUB_HINTS = {
       dashboard: '我的数据中枢仪表盘', accounts: '账户账本', holdings: '持仓账本', trades: '流水账本',
       analysis: '分析（含高级指标）', manual: '人工补录与批量导入', history: '历史流水回补',
-      connections: '券商连接与授权', members: '成员与跨账户授权 · 对外 MCP 接入密钥', audit: '访问审计', life: '生活账单与预算', advanced: '行情源 / 汇率 / 重分析',
+      connections: '券商连接与授权', members: '成员与跨账户授权 · 对外 MCP 接入密钥', audit: '访问审计', 'mcp-requests': 'MCP 请求记录（每次工具调用的摘要）', life: '生活账单与预算', advanced: '行情源 / 汇率 / 重分析',
     }
     function PortfolioPage() {
       const t = palette()
@@ -606,6 +606,7 @@ window.__ModuleLoader__.load({
         : tab === 'connections' ? h(DataSources, { t, state, call, busy, reload, openAccounts: () => setTab('accounts'), openHistory: () => setTab('history'), onReauth: goReauth })
         : tab === 'members' ? h('div', null, h(Members, { t }), h(SharingSection, { t, state }), h(ExternalMcpSection, { t, state }))
         : tab === 'audit' ? h(SharingSection, { t, state })
+        : tab === 'mcp-requests' ? h(McpRequestsPage, { t })
         : tab === 'life' ? h(LifeBills, { t, state })
         : h(Settings, { t, state, call, busy, reload })
 
@@ -1449,6 +1450,78 @@ window.__ModuleLoader__.load({
             h('span', null, e.accounts && e.accounts.length ? '限 ' + e.accounts.map(acctName).join('、') : '全部账户'),
             h('span', null, e.loopback === false ? '局域网' : '本机'),
             h('span', { style: { marginLeft: 'auto' } }, String(e.at).replace('T', ' ').slice(0, 19))))) : null,
+      )
+    }
+
+    // MCP 请求记录：每次 tools/call 落一行摘要（见 mcp-request-log.mjs）。列表展示
+    // 时间 / 工具 / 成败 / 耗时，参数与结果摘要在行内展开——参数已在服务端打码
+    // （令牌、密钥、账号类字段不落盘），这里只展示服务端返回的摘要字段。
+    // 数据端点：/api/mcp-requests（独立服务，owner 专用）；取不到时回落插件路由
+    // /portfolio/api/mcp-requests。支持按工具名/状态过滤与分页。
+    function McpRequestsPage({ t }) {
+      const PAGE_SIZE = 50
+      const [entries, setEntries] = React.useState(null)
+      const [total, setTotal] = React.useState(0)
+      const [offset, setOffset] = React.useState(0)
+      const [toolFilter, setToolFilter] = React.useState('')
+      const [statusFilter, setStatusFilter] = React.useState('')
+      const [note, setNote] = React.useState(null)
+      const load = React.useCallback(async (off) => {
+        const qs = 'limit=' + PAGE_SIZE + '&offset=' + off
+          + (toolFilter ? '&tool=' + encodeURIComponent(toolFilter) : '')
+          + (statusFilter ? '&status=' + encodeURIComponent(statusFilter) : '')
+        const tryPath = async (path) => {
+          const r = await fetch(path + '?' + qs, { headers: { accept: 'application/json' } })
+          return { status: r.status, d: await r.json().catch(() => null) }
+        }
+        try {
+          let res = await tryPath('/api/mcp-requests')
+          if (res.status === 403) { setEntries([]); setNote({ ok: false, text: (res.d && res.d.error && res.d.error.message) || '仅默认账户可查看 MCP 请求记录' }); return }
+          if (!res.d || !res.d.ok) res = await tryPath('/portfolio/api/mcp-requests')
+          if (res.d && res.d.ok) { setEntries(res.d.entries || []); setTotal(res.d.total || 0); setOffset(off); setNote(null) }
+          else { setEntries([]); setNote({ ok: false, text: (res.d && res.d.error && res.d.error.message) || '读取 MCP 请求记录失败' }) }
+        } catch (e) { setEntries([]); setNote({ ok: false, text: '无法读取 MCP 请求记录：' + e.message }) }
+      }, [toolFilter, statusFilter])
+      React.useEffect(() => { load(0) }, [load])
+      const fmtTime = (v) => (v ? String(v).replace('T', ' ').slice(0, 19) : '—')
+      const resultBrief = (r) => {
+        if (!r || typeof r !== 'object') return null
+        const bits = []
+        if (typeof r.holdings === 'number') bits.push('持仓 ' + r.holdings)
+        if (typeof r.accountsBrief === 'number') bits.push('账户 ' + r.accountsBrief)
+        if (typeof r.bytes === 'number') bits.push('约 ' + r.bytes + ' 字节')
+        return bits.length ? bits.join(' · ') : null
+      }
+      return h('div', { style: T.card(t) },
+        h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', marginBottom: 6 } },
+          h('strong', { style: { fontSize: 14 } }, 'MCP 请求记录'),
+          h('span', { style: { fontSize: 11, color: t.sub } }, entries === null ? '正在读取…' : '共 ' + total + ' 条 · 最近的在最上面')),
+        h('p', { style: { color: t.sub, fontSize: 11.5, lineHeight: 1.65, margin: '0 0 10px' } },
+          'Agent 每次调用只读 MCP 工具（state / summary / analysis / digest）都会在这里记一行摘要：时间、工具、成败、耗时。参数只保存打码后的摘要（令牌、密钥、账号类字段一律打码），不保存响应正文。'),
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(150px,1fr))', gap: 8, marginBottom: 10, alignItems: 'end' } },
+          h('div', null, h('label', { style: T.label(t) }, '工具'), h('select', { value: toolFilter, onChange: (e) => setToolFilter(e.target.value), style: T.input(t) },
+            h('option', { value: '' }, '全部工具'), h('option', { value: 'state' }, 'state'), h('option', { value: 'summary' }, 'summary'), h('option', { value: 'analysis' }, 'analysis'), h('option', { value: 'digest' }, 'digest'))),
+          h('div', null, h('label', { style: T.label(t) }, '状态'), h('select', { value: statusFilter, onChange: (e) => setStatusFilter(e.target.value), style: T.input(t) },
+            h('option', { value: '' }, '全部状态'), h('option', { value: 'ok' }, '成功'), h('option', { value: 'error' }, '失败'))),
+          h('div', null, h('button', { style: T.btn(t, false), onClick: () => load(offset) }, '刷新'))),
+        note ? h('div', { role: note.ok ? 'status' : 'alert', style: { marginBottom: 8, fontSize: 11.5, color: note.ok ? t.green : t.red } }, note.text) : null,
+        entries === null ? h('div', { style: { fontSize: 11.5, color: t.sub } }, '正在读取…')
+          : !entries.length ? h('div', { style: { fontSize: 11.5, color: t.sub } }, '还没有 MCP 调用记录。Agent 调用只读工具后，记录会出现在这里。')
+          : entries.map((e, i) => h('div', { key: (e.at || '') + ':' + e.tool + ':' + i, style: { display: 'flex', gap: 10, padding: '8px 0', fontSize: 11.5, color: t.sub, flexWrap: 'wrap', alignItems: 'baseline', borderTop: '1px solid ' + t.border } },
+            h('span', { style: { color: t.text, fontFamily: 'ui-monospace,Menlo,monospace' } }, e.tool || '—'),
+            h('span', { style: { fontSize: 11, color: e.ok ? t.green : t.red, border: '1px solid ' + t.border, borderRadius: 6, padding: '1px 6px' } }, e.ok ? '● 成功' : '○ 失败'),
+            e.ok ? null : h('span', null, (e.errorCode || 'error') + (e.error ? '：' + e.error : '')),
+            h('span', null, (typeof e.durationMs === 'number' ? e.durationMs + 'ms' : '—')),
+            resultBrief(e.result) ? h('span', null, resultBrief(e.result)) : null,
+            h('span', { style: { marginLeft: 'auto' } }, fmtTime(e.at)),
+            h('details', { style: { flexBasis: '100%', marginTop: 2 } },
+              h('summary', { style: { fontSize: 11, color: t.sub, cursor: 'pointer' } }, '参数与结果摘要'),
+              h('pre', { style: { fontSize: 11, background: 'rgba(0,0,0,0.04)', padding: 8, borderRadius: 8, overflowX: 'auto', whiteSpace: 'pre-wrap', margin: '6px 0 0' } },
+                JSON.stringify({ params: e.params || {}, result: e.result || null, ...(e.error ? { error: e.error } : {}) }, null, 2))))),
+        entries && entries.length ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 12, paddingTop: 12, borderTop: '1px solid ' + t.border } },
+          h('button', { style: { ...T.btn(t, false), padding: '3px 10px', minHeight: 26 }, disabled: offset <= 0, onClick: () => load(Math.max(0, offset - PAGE_SIZE)) }, '← 上一页'),
+          h('span', { style: { fontSize: 11, color: t.sub } }, '第 ' + (Math.floor(offset / PAGE_SIZE) + 1) + ' 页 · 已显示 ' + entries.length + ' / ' + total),
+          h('button', { style: { ...T.btn(t, false), padding: '3px 10px', minHeight: 26 }, disabled: offset + entries.length >= total, onClick: () => load(offset + PAGE_SIZE) }, '下一页 →')) : null,
       )
     }
 

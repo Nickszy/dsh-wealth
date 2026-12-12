@@ -23,6 +23,7 @@ import { userDataDir, DEFAULT_OWNER_ID } from './tenancy.mjs'
 import { createGrant, revokeGrant, listGrantsForOwner, listGrantsForGrantee, isActive } from './grants.mjs'
 import { readAudit } from './audit.mjs'
 import { issueMcpKey, revokeMcpKey, listMcpKeys, findActiveMcpKey, touchMcpKeyUsage, appendMcpAudit, readMcpAudit, buildRegistration, MCP_TOOLS } from './mcp-keys.mjs'
+import { readMcpRequests } from './mcp-request-log.mjs'
 
 const VERSION = (() => {
   try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version } catch { return '0.0.0' }
@@ -183,7 +184,7 @@ export async function startService(options = {}) {
   const sessions = createUserSessionStore()
 
   // 只读 MCP 入口：绑定默认用户账本（令牌身份），挂在同一端口（见 mcp-ledger.mjs）。
-  const mcpHandler = options.mcpHandler || createLedgerMcpHandler({ router: ownerRouter })
+  const mcpHandler = options.mcpHandler || createLedgerMcpHandler({ router: ownerRouter, dataDir: root })
 
   const token = loadOrCreateServiceToken(options.dataDir || DATA_DIR)
   const isToken = (req) => tokenMatches(req.headers.authorization, token)
@@ -400,6 +401,18 @@ export async function startService(options = {}) {
       const offset = Math.max(0, Number(q.get('offset')) || 0)
       const keyId = q.get('keyId') || undefined
       const result = readMcpAudit(root, { keyId, limit, offset })
+      sendJson(res, 200, { ok: true, entries: result.entries, total: result.total, limit, offset })
+      return
+    }
+    // --- MCP 请求记录（每次 tools/call 一行摘要，见 mcp-request-log.mjs）：仅默认账户可查，
+    // 支持分页与按工具名/状态过滤；只返回打码后的摘要字段，绝不含令牌/密钥原文。---
+    if (path === '/api/mcp-requests') {
+      if (userId !== DEFAULT_OWNER_ID) { sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: '仅默认账户可查看 MCP 请求记录' } }); return }
+      if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+      const q = new URL(req.url || '/', 'http://127.0.0.1').searchParams
+      const limit = Math.min(500, Math.max(1, Number(q.get('limit')) || 50))
+      const offset = Math.max(0, Number(q.get('offset')) || 0)
+      const result = readMcpRequests(root, { limit, offset, tool: q.get('tool') || undefined, status: q.get('status') || undefined })
       sendJson(res, 200, { ok: true, entries: result.entries, total: result.total, limit, offset })
       return
     }
