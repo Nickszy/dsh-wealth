@@ -358,6 +358,57 @@ IB Gateway（`cashbalance` + BASE 行净值）、老虎（`cash_balance` 段合�
 趋势/分布只读 snapshots，不重算历史；来源官方总额（sourceTotals）随来源同步展示，
 不进 snapshots 求和。
 
+快照口径指纹与断点调整（schemaVersion=2，save 时写入；老快照无这些字段时按无指纹/无调整
+向后兼容，不改写历史）：
+
+- 指纹字段：`schemaVersion`、`includedAccountIds`（纳入合并计算的账户 id，排序）、
+  `marginDebtCurrencies`（已计入总额的融资负债币种，排序：各纳入账户
+  `marginDebtByCurrencyBase` 里值为负的币种）、`excludedCurrencies`（因缺汇率被排除的
+  币种，排序）；另带 `totalGrossValueBase` / `totalCashBase` / `totalMarginDebtBase`
+  三个总额拆分。`marginDebtIncluded`（布尔）只供展示，表示纳入范围内的负现金是否全部
+  计入，**不驱动断点登记**——它分不清「部分币种的负债没计入」与「负债整体没计入」。
+- `adjustments[]`：口径切换日相对上一张同本位币快照登记的非盈亏跳变，条目形状
+  `{ type, amountBase, currency, accountId, note }`，type ∈ account-included /
+  account-removed / currency-included / currency-excluded / margin-debt-included /
+  margin-debt-excluded；`amountBase` 为有符号本位币金额（已折算，不再乘汇率），
+  currency-*/margin-* 条目的 currency 为原币种、accountId 为 null，account-* 条目
+  currency 为本位币、accountId 为对应账户。同一跳变只登记一次（账户进出按整户登记，
+  币种/负债条目只算持续纳入账户的部分）。
+- 登记规则：
+  - 账户：`includedAccountIds` 的新增/移除按整户价值登记 account-included / account-removed。
+  - 币种（纳入按行）：上一张因缺汇率被排除、本次已计入的那些行（行内汇率可以逐行生效），
+    按币种汇总登记 currency-included——币种整体纳入时它承载全部新纳入的行（含负现金行）；
+    币种仍只是部分纳入（还在排除名单里）时，新纳入的负现金行留给 margin-debt-included，
+    这里只登记其余行。同币种此前已计入的行与当天新买入的行不算。
+  - 币种（排除）：币种新进入 `excludedCurrencies` 且该币种已没有任何行计入时登记
+    currency-excluded，金额为上一张该币种的价值；仍有行计入时不登记（见下方已知限制）。
+  - 负债：按 `marginDebtCurrencies` 的集合差登记。新增币种若已由 currency-included 承载
+    则不重复登记；其余只在该币种此前确有被排除的行时登记 margin-debt-included（只算其中
+    新纳入的负现金行）。移除币种若已由 currency-excluded 承载则不重复登记；其余只在该
+    币种有负现金行本次被排除时登记 margin-debt-excluded。新借融资、还清融资、持仓行被
+    移除都是真实业务，不登记。
+  - 老快照（无指纹字段）：`includedAccountIds` 从账户行、`excludedCurrencies` 从 missing-fx
+    警告、`marginDebtCurrencies` 从账户行 `marginDebtByCurrencyBase` 推导，与新快照同一判据；
+    推导不出的分量保持 null 并跳过对应登记，不猜。
+- 已知限制：
+  - 部分排除不登记：币种新进入排除名单但仍有行计入时，离开的那些行在上一张的价值没有
+    逐行记录（快照只有币种合计），拆不出来就不登记；要精确需要把依赖行级汇率的行价值落进
+    快照。缺价、数值无效等非缺汇率原因的排除也不登记。
+  - 纳入金额用的是行当天的价值：切换窗口内该行若有出入金或买卖，这部分与流水（TWR 的外部
+    现金流）可能重复计入。
+- 口径约定：TWR 把调整当作期初重述（与账户并入同一约定：期初基数 = 上期净值 + 流水 + 调整）；
+  区间涨跌 change、XIRR、最大回撤是把期末值扣掉累计调整、还原到首张快照的口径。两者在切换
+  当期有盈亏时会相差「当期收益率 × 调整额」。
+- 消费方：digest 的 snapshotChange、analytics 的区间涨跌/TWR/XIRR/最大回撤、MCP 的近 7 天
+  变化，计算日变化时都减去相应 adjustments；账户进出型与 TWR 既有 accountDeltas（含流水残差
+  去重）同段时只计后者防重复。performance 的重构净值是流水逆推出来的，不读快照，也不扣
+  adjustments（在平线上减一笔调整会凭空造出最佳/最差日）。
+- 行内汇率：连接器快照行可带 `fxRateToBase` + `fxRateToBaseCurrency`（IBKR Flex 的
+  fxRateToBase 与其报表基础币种），同步落盘到持仓行；报表基础币种拿不到时连接器不落盘，
+  账本侧对没有合法计价币种的行内汇率也不采信（分不清折到哪个币种）。summarize 折算优先级为
+  行内汇率（计价币种非本位币时经手工表作第二段链式折算）> 手工 db.fx >
+  自动汇率表插槽 db.fxAuto（预留，无现成获取路径）> 缺失排除。
+
 ## 6. 分析层（已实现：analytics.mjs）
 
 分析层是纯函数、只读、绝不修改账本。`analyze(db)` 返回一份完整报告（index.js 暴露于
@@ -380,7 +431,7 @@ IB Gateway（`cashbalance` + BASE 行净值）、老虎（`cash_balance` 段合�
 
 ```jsonc
 {
-  "netWorth": { "series": [{date, totalValueBase, totalCostBase, totalPnlBase, excludedCount}], "first": …, "last": …, "change": …, "changePct": …, "snapshotCount": …, "spanDays": … },
+  "netWorth": { "series": [{date, totalValueBase, totalCostBase, totalPnlBase, excludedCount, adjustmentBase, cumAdjustmentBase, adjustedTotalValueBase}], "first": …, "last": …, "change": …, "changeRaw": …, "adjustmentsTotalBase": …, "changePct": …, "snapshotCount": …, "spanDays": … },
   "allocation": { "byClass": […], "byAccount": […], "byCurrency": […], "concentration": {hhi, top1, top3, count} },
   "flows": { "byKind": […], "byYear": […], "totals": {externalIn, externalOut, netExternal, dividends, interest, fees, taxes}, "unknownCashRows": … },
   "performance": { "twr": {value, complete, periods, reason}, "xirr": {value, complete, reason}, "maxDrawdown": {value, peakDate, troughDate}, "note": … },

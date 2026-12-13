@@ -113,6 +113,9 @@ export function buildPerformance(db, timeline, { prices, fx, baseCurrency = db.b
   const startValue = values[0], endValue = values[values.length - 1]
   const change = endValue - startValue
   const drawdown = maxDrawdown(series)
+  // 这条序列是流水逆推出来的（当前持仓与现金倒推历史、静态汇率），完全不读 snapshots，
+  // 口径切换不会在这里形成台阶——所以不按日期去减快照的 adjustments：在一条平线上减去
+  // 一个调整额会凭空造出「最佳/最差日」。重构净值始终是未调整的原始口径。
   let best = null, worst = null
   for (let i = 1; i < series.length; i++) {
     const diff = values[i] - values[i - 1]

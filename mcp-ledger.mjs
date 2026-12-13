@@ -24,7 +24,7 @@
 // （请求里的 accounts 与 key 的过滤取交集，full:true 也只在过滤后的账本里展开），
 // 并把每次 tools/call 写进 mcp-audit（keyName / 工具 / 账户范围 / 回环或局域网）。
 import { readFileSync } from 'node:fs'
-import { load, summarize } from './store.mjs'
+import { load, summarize, resolveFxRate, adjustmentSum } from './store.mjs'
 import { analyze, scopeLedger } from './analytics.mjs'
 import { buildDigest } from './digest.mjs'
 import { valuationPrice } from './quotes.mjs'
@@ -87,7 +87,6 @@ const round2 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Number(n.to
 // 让 agent 不必再拉 instruments / 自己算汇率。纯函数、只读。
 function buildHoldings(db, { accounts = [], includeInstruments = false } = {}) {
   const base = db.baseCurrency || 'CNY'
-  const fx = { ...db.fx, [base]: 1 }
   const scope = new Set(accounts)
   const inScope = (accountId) => !scope.size || scope.has(accountId)
   const instruments = new Map((db.instruments || []).map((i) => [i.id, i]))
@@ -97,7 +96,8 @@ function buildHoldings(db, { accounts = [], includeInstruments = false } = {}) {
     .map((h) => {
       const ins = instruments.get(h.instrumentId) || null
       const cur = h.currency || ins?.currency || base
-      const rate = typeof fx[cur] === 'number' && Number.isFinite(fx[cur]) ? fx[cur] : null
+      // 与 summarize 同一折算率解析：行内 fxRateToBase 优先于手工表（SEK 负现金等无手工汇率的行按行内纳入）
+      const rate = resolveFxRate(db, h, cur)
       const price = valuationPrice(h) ?? null
       const hasCost = h.avgCost != null
       const value = price != null ? h.qty * price : null
@@ -121,13 +121,12 @@ function buildHoldings(db, { accounts = [], includeInstruments = false } = {}) {
 // 账户简报：id/name/type/币种/是否合并 + 该账户的基准币市值/成本/盈亏，够 agent 定位账户即可。
 function buildAccountsBrief(db) {
   const base = db.baseCurrency || 'CNY'
-  const fx = { ...db.fx, [base]: 1 }
   const instruments = new Map((db.instruments || []).map((i) => [i.id, i]))
   const valueByAccount = new Map()
   for (const h of db.holdings || []) {
     const ins = instruments.get(h.instrumentId)
     const cur = h.currency || ins?.currency || base
-    const rate = typeof fx[cur] === 'number' && Number.isFinite(fx[cur]) ? fx[cur] : null
+    const rate = resolveFxRate(db, h, cur)
     const price = valuationPrice(h)
     const agg = valueByAccount.get(h.accountId) || { valueBase: 0, costBase: 0, pnlBase: 0, grossValueBase: 0, cashValueBase: 0, marginDebtBase: 0, marginDebtByCurrency: {}, holdings: 0 }
     if (price != null && rate != null) {
@@ -176,8 +175,11 @@ function buildMetrics(db, summary, accountsBrief) {
       if (Number.isFinite(ms) && latestMs - ms >= 7 * 86400000) ref = s // 最近一条至少 7 天前的
     }
     if (ref) {
-      change7d = round2(latest.totalValueBase - ref.totalValueBase)
-      change7dPct = ref.totalValueBase > 0 ? round2(((latest.totalValueBase - ref.totalValueBase) / ref.totalValueBase) * 100) : null
+      // 近 7 天变化剔除区间内的口径断点调整（登记在 ref 之后快照的 adjustments 上）
+      const jump = snapshots.filter((s) => String(s.date) > String(ref.date) && String(s.date) <= String(latest.date)).reduce((sum, s) => sum + adjustmentSum(s), 0)
+      const rawChange = latest.totalValueBase - ref.totalValueBase
+      change7d = round2(rawChange - jump)
+      change7dPct = ref.totalValueBase > 0 ? round2((change7d / ref.totalValueBase) * 100) : null
       change7dFrom = ref.date
     }
   }

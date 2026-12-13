@@ -106,6 +106,21 @@ function identity(row, field) {
   if (!CLASSES.has(result.assetClass)) fail(`${field}.assetClass is unsupported`)
   if (!/^[A-Z]{3}$/.test(result.currency)) fail(`${field}.currency must be a three-letter code`)
   if (row.externalId !== undefined) result.externalId = text(row.externalId, `${field}.externalId`)
+  // 行内汇率（IBKR Flex fxRateToBase）：券商在持仓/现金行自带的「原币种 → 报表基础币种」折算率。
+  // fxRateToBaseCurrency 是它的计价币种（报表基础币种）。账本侧只采信带合法计价币种的行内汇率
+  // （见 store.resolveFxRate）：分不清折到哪个币种的汇率当成本位币汇率会差出整段交叉汇率。
+  // 有值必须是有限正数；币种必须是三字母码。这两项是估值辅助信息、不是持仓经济内容，
+  // 不进内容哈希（哈希口径保持不变）。
+  if (row.fxRateToBase !== undefined && row.fxRateToBase !== null) {
+    const rate = number(row.fxRateToBase, `${field}.fxRateToBase`)
+    if (rate <= 0) fail(`${field}.fxRateToBase must be positive`)
+    result.fxRateToBase = rate
+  }
+  if (row.fxRateToBaseCurrency !== undefined && row.fxRateToBaseCurrency !== null && String(row.fxRateToBaseCurrency).trim() !== '') {
+    const ccy = text(row.fxRateToBaseCurrency, `${field}.fxRateToBaseCurrency`).toUpperCase()
+    if (!/^[A-Z]{3}$/.test(ccy)) fail(`${field}.fxRateToBaseCurrency must be a three-letter currency`)
+    result.fxRateToBaseCurrency = ccy
+  }
   return result
 }
 const TOTAL_KEYS = ['cash', 'totalValue', 'totalAsset', 'netAssets', 'totalCost', 'totalLiability', 'investedPct', 'holdingProfit', 'dayProfit', 'transferIn', 'transferOut', 'assetProfit', 'assetBonus', 'assetStart', 'assetEnd', 'netLiquidation', 'grossValue']

@@ -45,6 +45,28 @@ test('buildPerformance values each day from reconstructed positions and historic
   assert.deepEqual(result.warnings, [])
 })
 
+test('buildPerformance never invents a best/worst day out of snapshot adjustments (its series is flow-reconstructed, not snapshot-based)', () => {
+  const db = ledger()
+  // 10 万现金入金；之后按成本价买入 1 万元 ETF（现金 → 持仓，总额不变）：重构序列是一条 100000 的平线。
+  db.holdings = [
+    { id: 'H1', accountId: 'A', instrumentId: 'I1', qty: 100, avgCost: 100, manualPrice: 100, currency: 'CNY' },
+    { id: 'H2', accountId: 'A', instrumentId: 'CASH', qty: 90000, currency: 'CNY' },
+  ]
+  db.historyEvents = [
+    { id: 'E0', accountId: 'A', kind: 'deposit', date: '2026-01-04', cashAmount: 100000, currency: 'CNY' },
+    { id: 'E1', accountId: 'A', kind: 'buy', date: '2026-02-02', symbol: '510300', market: 'CN', qty: 100, price: 100, cashAmount: -10000, currency: 'CNY' },
+  ]
+  // 某天的快照登记了一笔口径调整（如补计融资负债）。重构序列完全不读快照，
+  // 按日期去减这笔调整会凭空造出一个 +11800 的最佳/最差日。
+  db.snapshots = [{ date: '2026-02-02', baseCurrency: 'CNY', totalValueBase: 88200, accounts: [], warnings: [], adjustments: [{ type: 'currency-included', amountBase: -11800, currency: 'SEK', accountId: null, note: 'fixture' }] }]
+  const timeline = reconstructTimeline(db, { accountId: 'A', today: new Date('2026-02-04T00:00:00Z') })
+  const result = buildPerformance(db, timeline, { prices: new Map(), fx: db.fx, days: 730, today: '2026-02-04' })
+  assert.deepEqual(result.series.map(s => [s.date, s.totalValueBase]), [['2026-01-04', 100000], ['2026-02-02', 100000]])
+  assert.deepEqual(result.metrics.bestDay, { date: '2026-02-02', change: 0 })
+  assert.deepEqual(result.metrics.worstDay, { date: '2026-02-02', change: 0 })
+  assert.equal(result.metrics.excludedJumpBase, undefined)
+})
+
 test('buildPerformance falls back to a flat price with an explicit warning', () => {
   const db = ledger()
   const timeline = reconstructTimeline(db, { accountId: 'A', today: new Date('2026-02-04T00:00:00Z') })
