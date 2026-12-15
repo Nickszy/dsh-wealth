@@ -110,6 +110,22 @@ test('summary: once SEK negative cash has a report rate it leaves missing-fx, co
   assert.equal(digest.snapshotChange, 0, '口径补全不算当日盈亏')
 })
 
+test('report base is HKD: SEK cash chains through db.fx[HKD] and lands negative in cashValueBase', () => {
+  // 报表基础币种不是账本本位币：SEK 现金行带的是 SEK→HKD 的报表汇率，账本侧再乘手工
+  // db.fx[HKD] 折到 CNY。直接断言 currencies 里 SEK 的 cashValueBase 符号与数值。
+  const db = baseDb()
+  db.fx = { CNY: 1, HKD: 0.9 }
+  Object.assign(holdingRow(db, 'POS_SEK'), { fxRateToBase: 0.8, fxRateToBaseCurrency: 'HKD' })
+  const summary = summarize(db)
+  const sek = summary.currencies.find(c => c.currency === 'SEK')
+  assert.ok(sek, 'SEK 应出现在 currencies 里')
+  const expected = Number((-18465.819567 * 0.8 * 0.9).toFixed(2))
+  assert.ok(expected < 0)
+  assert.equal(sek.cashValueBase, expected, '负现金按负数计入现金合计')
+  assert.equal(summary.excludedCount, 0)
+  assert.equal(summary.totalCashBase, expected)
+})
+
 test('holding.upsert persists inline fx fields and rejects invalid ones', () => {
   const db = baseDb()
   const h = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'CASH:SEK', market: 'CASH', assetClass: 'cash', currency: 'SEK', qty: -5, avgCost: 1, manualPrice: 1, fxRateToBase: 0.097, fxRateToBaseCurrency: 'usd' }).holding

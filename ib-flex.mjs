@@ -482,42 +482,51 @@ function fxRateOf(row) {
  * null。只接受币种合法、日期与报表期末一致（缺省视为报表当期）、方向指向报表基础币种的行；
  * 不猜反向汇率、不跨报表、不引外部数据。优先 FxRate（currency→base），其次
  * ConversionRate（fromCurrency→toCurrency，仅当 toCurrency 就是基础币种），最后用同币种
- * OpenPosition 行自带的行内汇率兜底。 */
-function reportFxMap(statement, toDate, baseCurrency) {
+ * OpenPosition 行自带的行内汇率兜底。多账户报表里只采信本次同步账户的行：带其它 accountId
+ * 的汇率会与目标账户的本位币口径无关，一律不采信。 */
+function reportFxMap(statement, toDate, baseCurrency, account) {
   const base = String(baseCurrency ?? '').trim().toUpperCase()
   if (!/^[A-Z]{3}$/.test(base)) return new Map()
   const map = new Map()
+  const sameAccount = row => row?.accountId == null || String(row.accountId).trim() === '' || String(row.accountId).trim() === account
   const samePeriod = row => {
     const raw = row?.reportDate
     if (raw == null || String(raw).trim() === '') return true
     return flexDate(raw) === toDate
   }
+  const usable = row => sameAccount(row) && samePeriod(row)
   const put = (code, rate) => {
     const ccy = String(code ?? '').trim().toUpperCase()
-    if (!/^[A-Z]{3}$/.test(ccy) || rate === null || map.has(ccy)) return
+    // 本位币恒为 1，既不写进行的 fxRateToBase，也不收进兜底表：报表若给了 base→base 的
+    // 非 1 值（如 USD→USD=2）一律忽略，避免污染净值。
+    if (!/^[A-Z]{3}$/.test(ccy) || ccy === base || rate === null || map.has(ccy)) return
     map.set(ccy, rate)
   }
   for (const row of statement.rows.FxRate || []) {
-    if (samePeriod(row)) put(row.currency, fxRateOf(row))
+    // 官方文档未证实 FxRate 的属性名，currency / fromCurrency 两种写法都接受；currency 优先。
+    if (usable(row)) put(row.currency ?? row.fromCurrency, fxRateOf(row))
   }
   for (const row of statement.rows.ConversionRate || []) {
-    if (!samePeriod(row)) continue
+    if (!usable(row)) continue
     const to = String(row.toCurrency ?? '').trim().toUpperCase()
     if (to !== base) continue
     put(row.fromCurrency, positiveRate(row.rate))
   }
   for (const row of statement.rows.OpenPosition || []) {
-    if (samePeriod(row)) put(row.currency, fxRateOf(row))
+    if (usable(row)) put(row.currency, fxRateOf(row))
   }
   return map
 }
 /** 落盘到持仓行的行内汇率字段（fxRateToBase + 计价的报表基础币种）。行里没有汇率时用同一份
  * 报表的汇率表兜底；报表基础币种拿不到时都不写：分不清折到哪个币种的汇率账本侧不采信，
- * 不落盘、回落手工表。 */
-function fxFieldsOf(row, baseCurrency, fallbackRate = null) {
+ * 不落盘、回落手工表。本位币行永远不写（账本侧按 1 处理），行内给了 base→base 也一样忽略。 */
+function fxFieldsOf(row, baseCurrency, rowCurrency, fallbackRate = null) {
+  const base = String(baseCurrency ?? '').trim().toUpperCase()
+  const cur = String(rowCurrency ?? '').trim().toUpperCase()
+  if (!base || cur === base) return {}
   const fx = fxRateOf(row) ?? (typeof fallbackRate === 'number' && Number.isFinite(fallbackRate) && fallbackRate > 0 ? fallbackRate : null)
-  if (fx === null || !baseCurrency) return {}
-  return { fxRateToBase: fx, fxRateToBaseCurrency: baseCurrency }
+  if (fx === null) return {}
+  return { fxRateToBase: fx, fxRateToBaseCurrency: base }
 }
 function position(row, account, warnings, baseCurrency = null, fallbackRate = null) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
@@ -567,7 +576,7 @@ function position(row, account, warnings, baseCurrency = null, fallbackRate = nu
   return {
     symbol, name: [row.description, row.symbol, symbol].find(nonempty)?.trim() || symbol,
     market: market.market, assetClass: classes[category], currency: ccy,
-    qty, avgCost, manualPrice, externalId: `IBKR:${conid}`, ...fxFieldsOf(row, baseCurrency, fallbackRate),
+    qty, avgCost, manualPrice, externalId: `IBKR:${conid}`, ...fxFieldsOf(row, baseCurrency, ccy, fallbackRate),
   }
 }
 /** 现金章节的折算汇总行（currency="BASE_SUMMARY" / levelOfDetail="BaseCurrency"）不是真币种：
@@ -590,7 +599,7 @@ function cashRow(row, account, baseCurrency = null, fallbackRate = null) {
   // ending 可能是 -0：数值上等于 0，但 Object.is(-0, 0) 为 false，会让按值比对的对账逻辑别扭
   // ——归一化成 +0（schema 层的 quantity() 是第二道闸，两处都归一化）。
   const balance = ending === 0 ? 0 : ending
-  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}`, ...fxFieldsOf(row, baseCurrency, fallbackRate) }
+  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}`, ...fxFieldsOf(row, baseCurrency, code, fallbackRate) }
 }
 export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async (run, settings) => {
@@ -612,7 +621,7 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     const baseCurrency = information ? String(information.currency).trim().toUpperCase() : configured
     // 同一份报表里的折算率表（FxRates / ConversionRates / 同币种持仓行）。现金行常常不带
     // fxRateToBase，靠这张表补齐；没有对应币种就留空，仍由账本侧按缺汇率排除，不硬编码。
-    const reportFx = reportFxMap(statement, toDate, baseCurrency)
+    const reportFx = reportFxMap(statement, toDate, baseCurrency, account)
     // 标准 sourceTotals 的基础货币口径：持仓总市值按行内 fxRateToBase 折到基础货币，
     // 现金用 BASE_SUMMARY 折算行（券商已算好的总现金，含各币种正负额折算）。任一
     // 必要折算缺失就只写 marginDebtByCurrency（逐币种原额），不写标量总额、不猜汇率。

@@ -669,6 +669,80 @@ test('report fx lookup never guesses across direction or report period; a row wi
   assert.equal(sek.fxRateToBaseCurrency, undefined)
 })
 
+test('report fx rows from another account are never used to supplement this account', async () => {
+  // 多账户 Flex 报表：U888 的 SEK→USD 0.18 不能拿来给 U999 的 SEK 现金行兜底。
+  const f = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [],
+      cash: [baseSummaryRow('0'), cashCurrencyRow('SEK', '-100')],
+      fxRates: [{ accountId: 'U888', currency: 'SEK', fxRateToBase: '0.18' }],
+      conversionRates: [{ accountId: 'U888', fromCurrency: 'SEK', toCurrency: 'USD', rate: '0.18' }],
+    }),
+  })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  const sek = raw.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK')
+  assert.equal(sek.fxRateToBase, undefined, '异账户汇率不采信')
+  assert.equal(sek.fxRateToBaseCurrency, undefined)
+})
+
+test('base→base rows are ignored and never written to the base-currency cash row', async () => {
+  // 报表若给了 USD→USD=2（本位币折本位币应恒为 1），不能写进 USD 现金行、也不能进兜底表。
+  const f = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [],
+      cash: [baseSummaryRow('18.8'), cashCurrencyRow('USD', '100')],
+      fxRates: [{ currency: 'USD', fxRateToBase: '2' }],
+      conversionRates: [{ fromCurrency: 'USD', toCurrency: 'USD', rate: '2' }],
+    }),
+  })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  const usd = raw.holdings.find(h => h.assetClass === 'cash' && h.currency === 'USD')
+  assert.equal(usd.fxRateToBase, undefined, '本位币行永远不写 fxRateToBase')
+  assert.equal(raw.sourceTotals.netLiquidation, 18.8, 'base→base 的非 1 值不得污染净值')
+})
+
+test('same-currency FxRate rows are first-wins; a missing reportDate is treated as the current period', async () => {
+  const firstWins = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [],
+      cash: [baseSummaryRow('0'), cashCurrencyRow('SEK', '-100')],
+      fxRates: [{ currency: 'SEK', fxRateToBase: '0.097' }, { currency: 'SEK', fxRateToBase: '0.5' }],
+      conversionRates: [],
+    }),
+  })
+  const rawFirst = await fetchIbFlexSnapshot(source, secrets, undefined, firstWins.deps)
+  assert.equal(rawFirst.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK').fxRateToBase, 0.097, '同币种多条 FxRate 首条胜出')
+  const noDate = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [],
+      cash: [baseSummaryRow('0'), cashCurrencyRow('SEK', '-100')],
+      fxRates: [{ currency: 'SEK', fxRateToBase: '0.097', reportDate: undefined }],
+      conversionRates: [],
+    }),
+  })
+  const rawNoDate = await fetchIbFlexSnapshot(source, secrets, undefined, noDate.deps)
+  assert.equal(rawNoDate.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK').fxRateToBase, 0.097, '缺 reportDate 视为当期')
+})
+
+test('FxRate accepts either currency or fromCurrency as the source-currency attribute', async () => {
+  // 官方文档未证实 FxRate 的属性名，两种写法都接受；currency 优先于 fromCurrency。
+  const f = fixture({
+    statement: statementXml({
+      information: 'yes',
+      positions: [],
+      cash: [baseSummaryRow('0'), cashCurrencyRow('SEK', '-100')],
+      fxRates: [{ fromCurrency: 'SEK', fxRateToBase: '0.097' }],
+      conversionRates: [],
+    }),
+  })
+  const raw = await fetchIbFlexSnapshot(source, secrets, undefined, f.deps)
+  assert.equal(raw.holdings.find(h => h.assetClass === 'cash' && h.currency === 'SEK').fxRateToBase, 0.097)
+})
+
 test('field edge cases: empty-string attributes fall back and parse cleanly; -0 cash is normalized', async () => {
   // 真实报文里未填的字段会写成 attr=""。assetCategory="" 必须回落到兼容别名，而不是报「资产类别 不受支持」。
   const alias = fixture({ statement: statementXml({ positions: [openPosition(111, { assetCategory: '', assetClass: 'ETF' })] }) })
