@@ -83,6 +83,33 @@ test('SEK negative cash is included via inline fx (chained), excluded without it
   assert.deepEqual(after.totalMarginDebtByCurrencyBase, { SEK: Number(expectedSek.toFixed(2)) })
 })
 
+test('summary: once SEK negative cash has a report rate it leaves missing-fx, counts negative, and registers one currency-included', () => {
+  // 线上形状：SEK 负现金是账户里唯一的 SEK 行，前一天因缺汇率被排除（excludedCount 1）。
+  // 拿到同一份报表的汇率后：不再排除、负现金按负数计入 cashValueBase/valueBase，
+  // 口径跳变只登记一条 currency-included（不能重复登记成别的类型）。
+  const db = baseDb()
+  save(db, directory)
+  assert.equal(db.snapshots.at(-1).excludedCount, 1)
+  assert.deepEqual(db.snapshots.at(-1).excludedCurrencies, ['SEK'])
+  rollPrev(db)
+  Object.assign(holdingRow(db, 'POS_SEK'), { fxRateToBase: 0.097, fxRateToBaseCurrency: 'USD' })
+  save(db, directory)
+  const snap = db.snapshots.at(-1)
+  const expectedSek = Number((-18465.819567 * 0.097 * 7).toFixed(2))
+  assert.equal(snap.excludedCount, 0, 'SEK 不再被 missing-fx 排除')
+  assert.deepEqual(snap.excludedCurrencies, [])
+  assert.ok(expectedSek < 0)
+  assert.equal(snap.totalCashBase, expectedSek, '负现金以负数计入现金合计')
+  assert.ok(Math.abs(snap.totalValueBase - (36000 + expectedSek)) < 0.02, '净值 = 股票市值 + 负现金')
+  assert.deepEqual(snap.marginDebtCurrencies, ['SEK'])
+  const entries = adjustmentsOf(snap)
+  assert.equal(entries.length, 1, 'SEK 纳入只登记一条调整')
+  assert.deepEqual([entries[0].type, entries[0].currency, entries[0].amountBase], ['currency-included', 'SEK', expectedSek])
+  const digest = buildDigest(db, { today: new Date() })
+  assert.ok(Math.abs(digest.snapshotChangeRaw - expectedSek) < 0.02)
+  assert.equal(digest.snapshotChange, 0, '口径补全不算当日盈亏')
+})
+
 test('holding.upsert persists inline fx fields and rejects invalid ones', () => {
   const db = baseDb()
   const h = applyOp(db, 'holding.upsert', { accountId: 'a', symbol: 'CASH:SEK', market: 'CASH', assetClass: 'cash', currency: 'SEK', qty: -5, avgCost: 1, manualPrice: 1, fxRateToBase: 0.097, fxRateToBaseCurrency: 'usd' }).holding
