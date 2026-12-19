@@ -38,7 +38,7 @@ const MAX_WINDOWS = 64
 // 现金行：真实报表用 CashReport > CashReportCurrency；CurrencySummary 是早期夹具/旧文档
 // 里的写法，保留为别名，两种都收（见 CASH_ROW_TAGS）。
 const CASH_ROW_TAGS = ['CashReportCurrency', 'CurrencySummary']
-const ROW_TAGS = ['OpenPosition', ...CASH_ROW_TAGS, 'Trade', 'CashTransaction', 'CorporateAction', 'AccountInformation']
+const ROW_TAGS = ['OpenPosition', ...CASH_ROW_TAGS, 'Trade', 'CashTransaction', 'CorporateAction', 'AccountInformation', 'FxRate', 'ConversionRate']
 // 现金章节的折算汇总行（BASE_SUMMARY / BaseCurrency）不是真币种，跳过不记账也不告警。
 const BASE_SUMMARY_CURRENCIES = new Set(['BASE_SUMMARY'])
 const BASE_SUMMARY_LOD = 'basecurrency'
@@ -468,20 +468,67 @@ const POSITION_LODS = new Set(['summary', 'positions'])
 // 带标签但恒为 0（实机报文核实），不是真实的零成本；当 0 采信会让成本基数变 0、盈亏等于全部市值。
 const COST_UNAVAILABLE_SUMMARY_LOD = 'COST_UNAVAILABLE_SUMMARY_LOD'
 /** 行内汇率：Flex 行自带的 fxRateToBase（原币种 → 报表基础币种）。非法/缺失返回 null，不猜。 */
-function fxRateOf(row) {
-  const raw = row?.fxRateToBase
+function positiveRate(raw) {
   if (raw == null || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim())) return null
   const n = Number(raw)
   return Number.isFinite(n) && n > 0 ? n : null
 }
-/** 落盘到持仓行的行内汇率字段（fxRateToBase + 计价的报表基础币种）。行里没有汇率、或
- * 报表基础币种拿不到时都不写：分不清折到哪个币种的汇率账本侧不采信，不落盘、回落手工表。 */
-function fxFieldsOf(row, baseCurrency) {
-  const fx = fxRateOf(row)
-  if (fx === null || !baseCurrency) return {}
-  return { fxRateToBase: fx, fxRateToBaseCurrency: baseCurrency }
+function fxRateOf(row) {
+  return positiveRate(row?.fxRateToBase)
 }
-function position(row, account, warnings, baseCurrency = null) {
+/** 报表内汇率表：把同一份报表里带明确币种与方向的汇率收成「原币种 → 报表基础币种」。
+ * 现金章节（CashReportCurrency）常常不带 fxRateToBase，但报表的 FxRates / ConversionRates
+ * 章节会给同一份报表的折算率——此前扫描器不收集这两类行，于是这批汇率被丢弃、现金行落成
+ * null。只接受币种合法、日期与报表期末一致（缺省视为报表当期）、方向指向报表基础币种的行；
+ * 不猜反向汇率、不跨报表、不引外部数据。优先 FxRate（currency→base），其次
+ * ConversionRate（fromCurrency→toCurrency，仅当 toCurrency 就是基础币种），最后用同币种
+ * OpenPosition 行自带的行内汇率兜底。多账户报表里只采信本次同步账户的行：带其它 accountId
+ * 的汇率会与目标账户的本位币口径无关，一律不采信。 */
+function reportFxMap(statement, toDate, baseCurrency, account) {
+  const base = String(baseCurrency ?? '').trim().toUpperCase()
+  if (!/^[A-Z]{3}$/.test(base)) return new Map()
+  const map = new Map()
+  const sameAccount = row => row?.accountId == null || String(row.accountId).trim() === '' || String(row.accountId).trim() === account
+  const samePeriod = row => {
+    const raw = row?.reportDate
+    if (raw == null || String(raw).trim() === '') return true
+    return flexDate(raw) === toDate
+  }
+  const usable = row => sameAccount(row) && samePeriod(row)
+  const put = (code, rate) => {
+    const ccy = String(code ?? '').trim().toUpperCase()
+    // 本位币恒为 1，既不写进行的 fxRateToBase，也不收进兜底表：报表若给了 base→base 的
+    // 非 1 值（如 USD→USD=2）一律忽略，避免污染净值。
+    if (!/^[A-Z]{3}$/.test(ccy) || ccy === base || rate === null || map.has(ccy)) return
+    map.set(ccy, rate)
+  }
+  for (const row of statement.rows.FxRate || []) {
+    // 官方文档未证实 FxRate 的属性名，currency / fromCurrency 两种写法都接受；currency 优先。
+    if (usable(row)) put(row.currency ?? row.fromCurrency, fxRateOf(row))
+  }
+  for (const row of statement.rows.ConversionRate || []) {
+    if (!usable(row)) continue
+    const to = String(row.toCurrency ?? '').trim().toUpperCase()
+    if (to !== base) continue
+    put(row.fromCurrency, positiveRate(row.rate))
+  }
+  for (const row of statement.rows.OpenPosition || []) {
+    if (usable(row)) put(row.currency, fxRateOf(row))
+  }
+  return map
+}
+/** 落盘到持仓行的行内汇率字段（fxRateToBase + 计价的报表基础币种）。行里没有汇率时用同一份
+ * 报表的汇率表兜底；报表基础币种拿不到时都不写：分不清折到哪个币种的汇率账本侧不采信，
+ * 不落盘、回落手工表。本位币行永远不写（账本侧按 1 处理），行内给了 base→base 也一样忽略。 */
+function fxFieldsOf(row, baseCurrency, rowCurrency, fallbackRate = null) {
+  const base = String(baseCurrency ?? '').trim().toUpperCase()
+  const cur = String(rowCurrency ?? '').trim().toUpperCase()
+  if (!base || cur === base) return {}
+  const fx = fxRateOf(row) ?? (typeof fallbackRate === 'number' && Number.isFinite(fallbackRate) && fallbackRate > 0 ? fallbackRate : null)
+  if (fx === null) return {}
+  return { fxRateToBase: fx, fxRateToBaseCurrency: base }
+}
+function position(row, account, warnings, baseCurrency = null, fallbackRate = null) {
   if (!plain(row)) fail('IB Flex 持仓行格式无效')
   if (row.accountId != null && String(row.accountId).trim() !== account) fail('IB Flex 持仓行账户与所选账户不一致')
   const lod = (given(row.levelOfDetail) ?? 'SUMMARY').toLowerCase()
@@ -529,7 +576,7 @@ function position(row, account, warnings, baseCurrency = null) {
   return {
     symbol, name: [row.description, row.symbol, symbol].find(nonempty)?.trim() || symbol,
     market: market.market, assetClass: classes[category], currency: ccy,
-    qty, avgCost, manualPrice, externalId: `IBKR:${conid}`, ...fxFieldsOf(row, baseCurrency),
+    qty, avgCost, manualPrice, externalId: `IBKR:${conid}`, ...fxFieldsOf(row, baseCurrency, ccy, fallbackRate),
   }
 }
 /** 现金章节的折算汇总行（currency="BASE_SUMMARY" / levelOfDetail="BaseCurrency"）不是真币种：
@@ -543,7 +590,7 @@ function isBaseSummaryRow(row) {
  * 保证金账户的负现金是融资负债，按真实负数入账：现金合计就是净值（含融资负债），
  * 总资产相应下降是预期口径。数量允许负号对所有类别都成立（snapshot-schema.mjs 的
  * quantity() 与 store.mjs holding.upsert 同一口径），股票空头行同理。 */
-function cashRow(row, account, baseCurrency = null) {
+function cashRow(row, account, baseCurrency = null, fallbackRate = null) {
   if (!plain(row)) fail('IB Flex 现金汇总行格式无效')
   const code = currency(String(row.currency ?? '').trim())
   // 多账户查询下汇总行必须带账户号且一致，避免把别的账户现金记进本账户。
@@ -552,7 +599,7 @@ function cashRow(row, account, baseCurrency = null) {
   // ending 可能是 -0：数值上等于 0，但 Object.is(-0, 0) 为 false，会让按值比对的对账逻辑别扭
   // ——归一化成 +0（schema 层的 quantity() 是第二道闸，两处都归一化）。
   const balance = ending === 0 ? 0 : ending
-  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}`, ...fxFieldsOf(row, baseCurrency) }
+  return { symbol: `CASH:${code}`, name: `${code} cash`, market: 'CASH', assetClass: 'cash', currency: code, qty: balance, avgCost: 1, manualPrice: 1, externalId: `cash:${code}`, ...fxFieldsOf(row, baseCurrency, code, fallbackRate) }
 }
 export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {}) {
   return operation(source, secrets, signal, deps, async (run, settings) => {
@@ -572,17 +619,21 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
     const information = statement.rows.AccountInformation.find(row => /^[A-Z]{3}$/.test(String(row.currency ?? '').trim()))
     const configured = typeof settings.config?.currency === 'string' && /^[A-Z]{3}$/.test(settings.config.currency.trim().toUpperCase()) ? settings.config.currency.trim().toUpperCase() : null
     const baseCurrency = information ? String(information.currency).trim().toUpperCase() : configured
+    // 同一份报表里的折算率表（FxRates / ConversionRates / 同币种持仓行）。现金行常常不带
+    // fxRateToBase，靠这张表补齐；没有对应币种就留空，仍由账本侧按缺汇率排除，不硬编码。
+    const reportFx = reportFxMap(statement, toDate, baseCurrency, account)
     // 标准 sourceTotals 的基础货币口径：持仓总市值按行内 fxRateToBase 折到基础货币，
     // 现金用 BASE_SUMMARY 折算行（券商已算好的总现金，含各币种正负额折算）。任一
     // 必要折算缺失就只写 marginDebtByCurrency（逐币种原额），不写标量总额、不猜汇率。
     let grossInBase = 0, grossComputable = true
     for (const row of statement.rows.OpenPosition) {
-      const holding = position(row, account, warnings, baseCurrency)
+      const code = String(row.currency ?? '').trim().toUpperCase()
+      const holding = position(row, account, warnings, baseCurrency, reportFx.get(code) ?? null)
       if (!holding) continue
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 持仓存在重复合约或代码歧义；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
-      const fx = fxRateOf(row), price = holding.manualPrice ?? holding.avgCost
+      const fx = holding.fxRateToBase ?? (holding.currency === baseCurrency ? 1 : null), price = holding.manualPrice ?? holding.avgCost
       if (fx === null || price == null) grossComputable = false
       else grossInBase += holding.qty * price * fx
     }
@@ -599,12 +650,13 @@ export async function fetchIbFlexSnapshot(source, secrets = {}, signal, deps = {
         if (raw != null && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim()) && Number.isFinite(Number(raw))) baseSummaryCash = Number(raw)
         continue // 折算汇总行不是真币种，跳过
       }
-      const holding = cashRow(row, account, baseCurrency)
+      const holdingCurrency = String(row.currency ?? '').trim().toUpperCase()
+      const holding = cashRow(row, account, baseCurrency, reportFx.get(holdingCurrency) ?? null)
       const key = JSON.stringify([holding.market, holding.symbol, holding.currency])
       if (ids.has(holding.externalId) || keys.has(key)) fail('IB Flex 现金存在重复币种行；未返回任何快照')
       ids.add(holding.externalId); keys.add(key); holdings.push(holding)
       if (holding.qty < 0) negativeCash.push(holding.currency)
-      const fx = fxRateOf(row)
+      const fx = holding.fxRateToBase ?? (holding.currency === baseCurrency ? 1 : null)
       if (fx === null) cashFxComplete = false
       else cashInBase += holding.qty * fx
     }
